@@ -67,7 +67,7 @@ int source_read(void *context, void *buffer, uint32_t bytes)
         uint64_t left = s->image->parts[s->part].bytes - s->offset;
         UINT n = left < bytes ? (UINT)left : bytes;
         UINT got = n;
-        FRESULT result = fast ? f_read_fast(&file, out, n) : f_read(&file, out, n, &got);
+        FRESULT result = f_read(&file, out, n, &got);
         if (result != FR_OK || got != n) {
             close_part(s);
             return 1;

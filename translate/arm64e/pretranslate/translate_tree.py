@@ -229,7 +229,7 @@ def _machos(volume: Path, caches: list[Path]) -> list[Path]:
             continue
         for name in names:
             p = Path(root) / name
-            if not p.is_symlink() and is_macho(p):
+            if not p.is_symlink() and p.is_file() and is_macho(p):
                 machos.append(p)
     return machos
 
@@ -288,7 +288,10 @@ def main() -> None:
         rel = src.relative_to(args.volume)
         dst = out / 'files' / rel
         in_sha = hashing.sha256_file(src)
-        record = work / (str(rel).replace('/', '_') + '.json')
+        rec_name = str(rel).replace('/', '_') + '.json'
+        if len(rec_name) > 200:
+            rec_name = hashlib.sha256(str(rel).encode()).hexdigest() + '.json'
+        record = work / rec_name
         file_edits = edits_by_path.get('/' + str(rel), [])
         edit_sha = _edit_sha(file_edits)
         if memo:

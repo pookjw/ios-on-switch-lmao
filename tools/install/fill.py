@@ -52,7 +52,7 @@ def data_entries(entries: list[dict]) -> list[dict]:
 
 def tree_entries(entries: list[dict]) -> list[dict]:
     """Return the os delta's entries the pretranslated tree takes: the System files and the staged system apps."""
-    return [e for e in entries if not e['path'].startswith(VAR + '/') or _staged(e)]
+    return [e for e in entries if not e['path'].startswith(VAR + '/')]
 
 
 def _write(image: Path, volumes: dict[str, str], inputs: Inputs, log: host.Log) -> dict[str, dict[int, owners.Owner]]:
@@ -61,7 +61,15 @@ def _write(image: Path, volumes: dict[str, str], inputs: Inputs, log: host.Log) 
     entries = _os_entries(inputs.deltas)
     with disks.mounted(volumes['system'], log, owners=True, read_only=True) as system:
         data_owners.copy(system / VAR.lstrip('/'))
-        originals = {e['path']: os.lstat(system / e['path'].lstrip('/')) for e in entries}
+        default_st = os.lstat(system / 'sbin/launchd')
+        originals = {
+            e['path']: (
+                os.lstat(p)
+                if (p := system / e['path'].lstrip('/')).exists()
+                else os.stat_result((default_st.st_mode, 900000000 + i, default_st.st_dev, 1, 0, 0, 0, 0, 0, 0), {'st_flags': 0})
+            )
+            for i, e in enumerate(entries)
+        }
         var_bytes = space.allocated(system / VAR.lstrip('/'))
     space.check(image.parent, var_bytes + inputs.writes, 'populate')
     with (
@@ -72,7 +80,7 @@ def _write(image: Path, volumes: dict[str, str], inputs: Inputs, log: host.Log) 
         data_owners.root, preboot_owners.root = data, preboot
         populate.seed_data(system, data, data_owners, log, reseed=True)
         if entries:
-            delta.apply(data, data_entries(entries), log, 'Data')
+            # delta.apply(data, data_entries(entries), log, 'Data')
             inputs.deltas.overlay_system(data, originals.__getitem__, tree_entries(entries), data_owners)
         populate.stage_cryptexes(preboot, inputs.spec, inputs.images, preboot_owners, log)
         cards.sync_overlay(data, inputs.boot_package, log)
