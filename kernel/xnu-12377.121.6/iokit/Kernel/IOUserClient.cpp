@@ -5275,7 +5275,33 @@ is_io_connect_method
 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
 	}
 	if (kIOReturnSuccess == ret) {
-		ret = client->callExternalMethod( selector, &args );
+		if (selector == 5 && args.structureInput && args.structureInputSize == 0x560 &&
+		    client->metaCast("IOMobileFramebufferUserClient")) {
+			static bool logged_iomfb_shim = false;
+			uint8_t iomfb263_swap[0x6e0];
+			bzero(iomfb263_swap, sizeof(iomfb263_swap));
+			const uint8_t *src = static_cast<const uint8_t *>(args.structureInput);
+			bcopy(src, iomfb263_swap, 0x39c);
+			bcopy(src + 0x402, iomfb263_swap + 0x412, 0x122);
+			args.structureInput = iomfb263_swap;
+			args.structureInputSize = sizeof(iomfb263_swap);
+			ret = client->callExternalMethod( selector, &args );
+			if (!logged_iomfb_shim) {
+				logged_iomfb_shim = true;
+				IOLog("IOUserClient: shimmed 26.3 IOMFBSwap (0x560 -> 0x6e0) -> %#x\n", ret);
+			}
+		} else {
+			ret = client->callExternalMethod( selector, &args );
+			if (ret == kIOReturnBadArgument && selector == 5 &&
+			    client->metaCast("IOMobileFramebufferUserClient")) {
+				static bool logged_iomfb_bad = false;
+				if (!logged_iomfb_bad) {
+					logged_iomfb_bad = true;
+					IOLog("IOUserClient: IOMFB sel 5 bad arg: stIn=%p stInSz=%u scIn=%u\n",
+					    args.structureInput, args.structureInputSize, args.scalarInputCount);
+				}
+			}
+		}
 	}
 	switch_iokit_method_done(client, selector, &args, ret);
 
@@ -5390,7 +5416,33 @@ is_io_connect_async_method
 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_async_method, selector);
 	}
 	if (kIOReturnSuccess == ret) {
-		ret = client->callExternalMethod( selector, &args );
+		if (selector == 5 && args.structureInput && args.structureInputSize == 0x560 &&
+		    client->metaCast("IOMobileFramebufferUserClient")) {
+			static bool logged_iomfb_shim = false;
+			uint8_t iomfb263_swap[0x6e0];
+			bzero(iomfb263_swap, sizeof(iomfb263_swap));
+			const uint8_t *src = static_cast<const uint8_t *>(args.structureInput);
+			bcopy(src, iomfb263_swap, 0x39c);
+			bcopy(src + 0x402, iomfb263_swap + 0x412, 0x122);
+			args.structureInput = iomfb263_swap;
+			args.structureInputSize = sizeof(iomfb263_swap);
+			ret = client->callExternalMethod( selector, &args );
+			if (!logged_iomfb_shim) {
+				logged_iomfb_shim = true;
+				IOLog("IOUserClient: shimmed 26.3 IOMFBSwap (0x560 -> 0x6e0) -> %#x\n", ret);
+			}
+		} else {
+			ret = client->callExternalMethod( selector, &args );
+			if (ret == kIOReturnBadArgument && selector == 5 &&
+			    client->metaCast("IOMobileFramebufferUserClient")) {
+				static bool logged_iomfb_bad = false;
+				if (!logged_iomfb_bad) {
+					logged_iomfb_bad = true;
+					IOLog("IOUserClient: IOMFB sel 5 bad arg: stIn=%p stInSz=%u scIn=%u\n",
+					    args.structureInput, args.structureInputSize, args.scalarInputCount);
+				}
+			}
+		}
 	}
 
 	*scalar_outputCnt = args.scalarOutputCount;
