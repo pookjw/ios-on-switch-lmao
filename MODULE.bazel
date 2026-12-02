@@ -79,6 +79,7 @@ pip.parse(
     hub_name = "switch_pypi",
     python_version = "3.13",
     requirements_lock = "//bazel/python:requirements_lock.txt",
+    target_platforms = ["osx_aarch64"],
 )
 use_repo(pip, "switch_pypi")
 

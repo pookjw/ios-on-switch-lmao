@@ -150,3 +150,11 @@ clang_tidy_test(
         ":gpu",
     ],
 )
+
+platform(
+    name = "macos_arm64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:arm64",
+    ],
+)

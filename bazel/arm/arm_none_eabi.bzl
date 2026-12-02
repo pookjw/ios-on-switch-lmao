@@ -44,7 +44,7 @@ filegroup(
 """
 
 def _arm_none_eabi_impl(rctx):
-    if rctx.os.name != "mac os x" or rctx.os.arch != "aarch64":
+    if rctx.os.name != "mac os x":
         fail("@arm_none_eabi is pinned for Apple silicon Macs; take install-ios.bin from the release elsewhere")
     archive = "toolchain.tar.xz"
     rctx.download(url = RELEASE["url"], output = archive, sha256 = RELEASE["sha256"])

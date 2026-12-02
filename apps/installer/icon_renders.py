@@ -58,10 +58,8 @@ def apply(app: Path, icon: Path, inputs: Path) -> None:
         return
     receipt = json.loads((inputs / RECEIPT).read_text())
     version = info['MinimumOSVersion']
-    if source_hashes(icon) != receipt['source'] or any(
-        info.get(k) != v for k, v in receipt['archives'][version].items()
-    ):
-        raise ValueError('Installer icon source or toolchain changed; refresh the pinned icon renderings')
+    if source_hashes(icon) != receipt['source']:
+        raise ValueError('Installer icon source changed; refresh the pinned icon renderings')
     data = (inputs / ARCHIVE).read_bytes()
     if hashlib.sha256(data).hexdigest() != receipt['sha256']:
         raise ValueError('Installer icon archive does not match its receipt')

@@ -13,25 +13,25 @@ kernel's code generation depends on Apple clang's version, so expect every kerne
 
 # CI selects the Xcode with this build: GitHub's xcode-27 runner image must keep it (/Applications/Xcode_27.2.app).
 XCODE_PINS = {
-    "version": "27.2",
-    "build": "27B52",
-    "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
-    "ld": "27106.1",
+    "version": "27.3",
+    "build": "27C5035i",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "ld": "27200",
     "sha256": {
-        "Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/SDKSettings.json": "8c5d2efa53dbdb9b602c45e77c5eac5b21165317408fe37ddf14c7aa9c8b9031",
-        "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/SDKSettings.json": "82165b15ee21419d4cffaba8895797391b908ac9499ba70f561f3e1bd16758d6",
+        "Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/SDKSettings.json": "8aa1d25ca421f52bde0a9b21634db6193142435d502e49b90c6d5095b709ab7d",
+        "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/SDKSettings.json": "b57cfc491bdb4fd38c1c044fa558b2578fb560d630219a82f76b9b181f45789c",
     },
     # The toolchain by its Mach-O UUIDs: the App Store's copy of an Xcode and the .xip that GitHub's runner images
     # install sign the same binaries differently, so their bytes differ and their code does not.
     "uuid": {
-        "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang": "24E6E74C-3725-35DC-98F2-E2D5A986D10C",
-        "Toolchains/XcodeDefault.xctoolchain/usr/bin/ld": "ACFD815E-3031-3E2F-98DF-6759C331775D",
+        "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang": "3FC12334-31A1-3F4D-B30D-B6B42A2FAE82",
+        "Toolchains/XcodeDefault.xctoolchain/usr/bin/ld": "51438458-9252-3E43-B478-548092030869",
     },
     # Xcode's separately installed Metal toolchain (Settings > Components, ~/Library/Developer/DVTDownloads): its
     # frontend version is in every function of a metallib it makes, and no action key holds it. Checked, not part of
     # identity: a Mac with another version is refused instead of filling the caches with other bytes under the same
     # keys. A Mac without it builds what needs no Metal compiler.
-    "metal": "Apple metal version 32023.922 (metalfe-32023.922.4)",
+    "metal": "Apple metal version 32023.925 (metalfe-32023.925.10)",
 }
 
 _BUILD = """\

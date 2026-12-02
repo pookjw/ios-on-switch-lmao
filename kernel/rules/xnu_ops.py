@@ -79,6 +79,7 @@ def environment(spec: Spec, step: dict[str, object]) -> dict[str, str]:
     env = {
         'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
         'DEVELOPER_DIR': spec.roots['x'],
+        'SDKROOT': f"{spec.roots['x']}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
         'LC_ALL': 'en_IE.UTF-8',
         'LANG': 'en_IE.UTF-8',
         'TZ': 'UTC',
