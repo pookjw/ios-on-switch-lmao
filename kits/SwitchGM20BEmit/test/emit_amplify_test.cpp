@@ -13,13 +13,11 @@
 #include "../../SwitchGM20B/SwitchGM20BTegra.h"
 #include "../SwitchGM20BMacroSlots.h"
 #include "SwitchGM20BMacros.h"
-#include "method_checks.h"
-#include "mme_fermi.h"
-#include "mme_fermi_sim.h"
+#include "mme_sim_harness.h"
 
 namespace {
 
-using Method = std::pair<uint32_t, uint32_t>;
+using switch_gm20b_test::Method;
 
 constexpr uint32_t kLoadOffset = NVB197_LOAD_CONSTANT_BUFFER_OFFSET, kLoad = NVB197_LOAD_CONSTANT_BUFFER(0);
 constexpr uint32_t kIdWord = 0x700 + 4 * 5, kCountWord = 0x700 + 4 * 6, kViewportWord = 0x700 + 4 * 7,
@@ -30,53 +28,21 @@ struct Scratch {
     uint32_t layers[SWITCH_GM20B_AMP_MAX] = {}, viewports[SWITCH_GM20B_AMP_MAX] = {};
 };
 
-struct Simulation {
-    std::vector<uint32_t> arguments;
-    size_t consumed = 0;
-    switch_gm20b_test::Scratch scratch;
-    std::vector<Method> methods;
-
-    static uint32_t load(void *opaque)
-    {
-        auto &s = *static_cast<Simulation *>(opaque);
-        EXPECT_LT(s.consumed, s.arguments.size());
-        return s.consumed < s.arguments.size() ? s.arguments[s.consumed++] : 0;
-    }
-
-    static uint32_t state(void *opaque, uint16_t method)
-    {
-        auto &s = *static_cast<Simulation *>(opaque);
-        const uint32_t first = NVB197_SET_MME_SHADOW_SCRATCH(0);
-        EXPECT_GE(method, first) << "a scratch word";
-        const uint32_t word = (method - first) / 4;
-        EXPECT_GE(word, uint32_t(SWITCH_GM20B_SCRATCH_AMP_COUNT_WORD));
-        EXPECT_LT(word, uint32_t(SWITCH_GM20B_SCRATCH_AMP_END));
-        return s.scratch.method(method);
-    }
-
-    static void emit(void *opaque, uint16_t method, uint32_t value)
-    {
-        switch_gm20b_test::expectMaxwellB(method);
-        static_cast<Simulation *>(opaque)->methods.emplace_back(method >= kLoad && method < kLoad + 64 ? kLoad : method,
-                                                                value);
-    }
-
-    static void barrier(void *)
-    {
-        ADD_FAILURE() << "an amplify macro needs no MME barrier";
-    }
-
-    static uint32_t *dram(void *, uint32_t)
-    {
-        ADD_FAILURE() << "an amplify macro needs no MME memory";
-        return nullptr;
-    }
-};
+uint32_t amplifyState(void *opaque, uint16_t method)
+{
+    auto &s = *static_cast<switch_gm20b_test::MmeSim *>(opaque);
+    const uint32_t first = NVB197_SET_MME_SHADOW_SCRATCH(0);
+    EXPECT_GE(method, first) << "a scratch word";
+    const uint32_t word = (method - first) / 4;
+    EXPECT_GE(word, uint32_t(SWITCH_GM20B_SCRATCH_AMP_COUNT_WORD));
+    EXPECT_LT(word, uint32_t(SWITCH_GM20B_SCRATCH_AMP_END));
+    return s.scratch.method(method);
+}
 
 template <size_t N>
 std::vector<Method> run(const uint32_t (&words)[N], const Scratch &scratch, const std::vector<uint32_t> &arguments)
 {
-    Simulation s;
+    switch_gm20b_test::MmeSim s;
     s.arguments = arguments;
     s.scratch[SWITCH_GM20B_SCRATCH_AMP_COUNT] = scratch.count;
     s.scratch[SWITCH_GM20B_SCRATCH_AMP_COUNT_WORD] = scratch.countWord;
@@ -87,12 +53,7 @@ std::vector<Method> run(const uint32_t (&words)[N], const Scratch &scratch, cons
     for (uint32_t a = 0; a < SWITCH_GM20B_AMP_MAX; a++)
         s.scratch[SWITCH_GM20B_SCRATCH_AMP_MAPS + a] = scratch.layers[a] | scratch.viewports[a]
                                                                                << SWITCH_GM20B_AMP_MAP_VIEWPORT_SHIFT;
-    std::vector<mme_fermi_inst> decoded(N);
-    mme_fermi_decode(decoded.data(), words, uint32_t(N));
-    const mme_sim_state_ops ops = {Simulation::load, Simulation::state, Simulation::emit, Simulation::barrier,
-                                   Simulation::dram};
-    mme_fermi_sim_core(uint32_t(N), decoded.data(), &ops, &s);
-    EXPECT_EQ(s.consumed, arguments.size());
+    s.run(words, N, amplifyState);
     return s.methods;
 }
 

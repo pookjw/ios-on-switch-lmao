@@ -78,7 +78,7 @@ void tegra_apbdma_start_once(struct tegra_apbdma_channel *ch, uint32_t apb, unsi
 // at one byte), each read stored as one word from `pa` (4-byte aligned; at most TEGRA_APBDMA_MAX_BYTES / 4 words).
 // End-of-count (and the handler) after the last. No byte is left below a burst for PIO to take, so the channel is the
 // FIFO's only reader while it runs (SwitchBluetooth "RX by APB DMA").
-void tegra_apbdma_start_rx_words(struct tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa,
+bool tegra_apbdma_start_rx_words(struct tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa,
                                  uint32_t words);
 // Bytes moved in the current pass of the transfer last started (0 .. size, word-granular), and whether an end-of-count
 // is pending that the interrupt has not taken yet (the count then belongs to the next pass, or the transfer is done).

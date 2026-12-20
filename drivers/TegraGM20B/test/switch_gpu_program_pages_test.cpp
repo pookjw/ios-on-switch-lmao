@@ -14,6 +14,9 @@
 #include "drivers/TegraGM20B/TegraGM20BGpu.h"
 #include "drivers/TegraGM20B/TegraGM20BTiled.h"
 
+#define SWITCH_BACKING_STUB_NO_COH 1
+#include "drivers/TegraGM20B/test/switch_gpu_backing_stubs.h"
+
 extern "C" {
 void tgm_cpu_clean_pages(const uint64_t *, uint32_t)
 {
@@ -88,51 +91,6 @@ int tgm_relayout(const struct tgm_relayout_pages *, const struct tgm_relayout_pa
 	return -1;
 }
 
-int switch_gpu_backing_prepare_retirement(void)
-{
-	return 0;
-}
-
-void switch_gpu_backing_schedule_retirement(void)
-{
-}
-
-uint64_t switch_gpu_backing_time_ns(void)
-{
-	return 100;
-}
-
-void switch_gpu_backing_arm_expiry(uint64_t)
-{
-}
-
-void switch_gpu_backing_cache(const uint64_t *, uint32_t, uint64_t, uint64_t, int)
-{
-}
-
-int switch_gpu_surface_prepare(uint32_t id, void *, uint32_t, switch_gpu_backing **backing,
-			       switch_gpu_cpu_lease **owned, void **descriptor)
-{
-	*owned = nullptr;
-	*descriptor = nullptr;
-	*backing = switch_gpu_backing_find_surface(id);
-	return 0;
-}
-
-void switch_gpu_surface_finish(void *)
-{
-}
-
-uint32_t switch_gpu_surface_users(void *)
-{
-	return 0;
-}
-
-void switch_gpu_surface_descriptor_hold(void *, int)
-{
-}
-
-void switch_gpu_backing_retire(void);
 #if SWITCH_GPU_PATH_STATS
 void switch_gpu_path_taken(enum switch_gpu_path, uint32_t)
 {

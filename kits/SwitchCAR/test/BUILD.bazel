@@ -49,6 +49,7 @@ host_test(
         "switch_uphy_test.cpp",
         "//kits/SwitchCAR:SwitchUPHY.cpp",
         "//kits/SwitchCAR:SwitchUPHY.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
     ],
     deps = [":kernel"],
 )
@@ -65,6 +66,7 @@ host_library(
         "//kits/SwitchCAR:SwitchPMC.h",
         "//kits/SwitchMMIO:SwitchMMIO.h",
         "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
     ],
     defines = [
         "DEVELOPMENT=1",

@@ -62,7 +62,6 @@ kernel_driver(
         "SwitchWLANA3Clock.cpp",
         "SwitchWLANMsgbuf.cpp",
         "SwitchWLANDma.cpp",
-        "SwitchWLANWorkSignal.cpp",
         "SwitchWLANUserClient.cpp",
         "SwitchWLANNet.cpp",
         "SwitchWLANFamily.cpp",
@@ -105,10 +104,15 @@ kernel_driver(
         "drivers/SwitchSuspend",
         "drivers/TegraSMMU",
         "drivers/TegraI2C",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
         "kits/SwitchMMIO",
+        "kits/SwitchMath",
         "kits/SwitchRing",
+        "kits/SwitchTime",
     ],
     late = ["SwitchWLANFamily.cpp"],
     # IOUserEthernet: the Ethernet interfaces user space creates (IOEthernetControllerCreate: bluetoothd's PAN, misd's
@@ -130,7 +134,10 @@ kernel_driver(
         "-mstrict-align",
     ],
     c_recipe = "bsd_c",
-    hdr_deps = [],
+    hdr_deps = [
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
+    ],
 )
 
 switch_abi_bindings(

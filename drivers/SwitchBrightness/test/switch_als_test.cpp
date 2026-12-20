@@ -337,6 +337,8 @@ void resetALS()
 {
     gDeferAsyncI2c = false;
     gDeferThreadCalls = false;
+    gOnLockSleepDeadline = nullptr;
+    gThreadCallCancelWaitCalls = 0;
     gForceI2cStatus = TEGRA_I2C_OK;
     gDeferredI2c.clear();
     gPendingThreadCalls.clear();
@@ -594,7 +596,6 @@ TEST(SwitchALS, SharesWorkLoopWithHidDevice)
     switch_als_supply(true);
     switch_als_set_active(false);
     switch_als_set_active(true);
-    switch_als_suspend();
     switch_als_resume();
     EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
     setReportInterval(250000);
@@ -603,6 +604,11 @@ TEST(SwitchALS, SharesWorkLoopWithHidDevice)
     EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
     EXPECT_EQ(gCopyHandler(gCopyCtx), nullptr);
     EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
+    switch_als_suspend();
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    const unsigned afterSuspend = IOWorkLoop::runActionCalls;
+    switch_als_supply(false);
+    EXPECT_GT(IOWorkLoop::runActionCalls, afterSuspend);
     EXPECT_EQ(gSyncI2cCalls, 0u);
 
     // SwitchALS::stop()/free() drops its loop reference while the HID device keeps its retained reference.
@@ -818,4 +824,89 @@ TEST(SwitchALS, StopClearsSingletonClearsHidHandlersAndToleratesLateCallbacks)
         gHidDevice = nullptr;
     }
     EXPECT_EQ(gSyncI2cCalls, 0u);
+}
+
+TEST(SwitchALS, SuspendAndSupplyOffDrainInFlightI2cAndCancelWorkers)
+{
+    resetALS();
+    initEventVtable();
+    gData0 = 372;
+    gData1 = 132;
+    gDeferAsyncI2c = true;
+    gDeferThreadCalls = true;
+
+    ASSERT_EQ(switch_als_start(), 0);
+    ASSERT_GE(IOTimerEventSource::all.size(), 2u);
+    IOTimerEventSource *clock = IOTimerEventSource::all[0];
+
+    switch_als_supply(true);
+    setReportInterval(250000);
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);
+    gThreadCallCancelWaitCalls = 0;
+    IOWorkLoop::runActionCalls = 0;
+    switch_als_suspend();
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    EXPECT_GE(gThreadCallCancelWaitCalls, 2u);
+    EXPECT_TRUE(gPendingThreadCalls.empty());
+    EXPECT_FALSE(clock->armed);
+
+    switch_als_resume();
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);
+    runNextDeferredThreadCall();
+    for (unsigned step = 0; step < 5; ++step) {
+        ASSERT_EQ(gDeferredI2c.size(), 1u);
+        completeNextDeferredI2c();
+    }
+    EXPECT_TRUE(gDeferredI2c.empty());
+
+    gWrites.clear();
+    clock->fire();
+    ASSERT_EQ(gDeferredI2c.size(), 1u);
+    gOnLockSleepDeadline = [](IOLock *, void *, uint64_t) -> int {
+        if (gDeferredI2c.empty())
+            return THREAD_TIMED_OUT;
+        completeNextDeferredI2c();
+        return THREAD_AWAKENED;
+    };
+    IOWorkLoop::runActionCalls = 0;
+    switch_als_suspend();
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    EXPECT_TRUE(gDeferredI2c.empty());
+    EXPECT_FALSE(clock->armed);
+    ASSERT_EQ(gWrites.size(), 1u);
+    EXPECT_EQ(gWrites[0].cmd, static_cast<uint8_t>(0x80 | 0x00));
+    EXPECT_EQ(gWrites[0].val, 0u);
+
+    switch_als_resume();
+    for (unsigned step = 0; step < 3; ++step)
+        completeNextDeferredI2c();
+    gWrites.clear();
+    clock->fire();
+    ASSERT_EQ(gDeferredI2c.size(), 1u);
+    IOWorkLoop::runActionCalls = 0;
+    gThreadCallCancelWaitCalls = 0;
+    switch_als_supply(false);
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    EXPECT_GE(gThreadCallCancelWaitCalls, 2u);
+    EXPECT_TRUE(gDeferredI2c.empty());
+    EXPECT_FALSE(clock->armed);
+    ASSERT_EQ(gWrites.size(), 1u);
+    EXPECT_EQ(gWrites[0].cmd, static_cast<uint8_t>(0x80 | 0x00));
+    EXPECT_EQ(gWrites[0].val, 0u);
+
+    switch_als_supply(true);
+    for (unsigned step = 0; step < 3; ++step)
+        completeNextDeferredI2c();
+    gForceI2cStatus = TEGRA_I2C_ENACK;
+    for (unsigned e = 0; e < 20; ++e) {
+        clock->fire();
+        ASSERT_EQ(gDeferredI2c.size(), 1u);
+        completeNextDeferredI2c();
+    }
+    ASSERT_EQ(gDeferredI2c.size(), 1u);
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);
+    switch_als_supply(false);
+    EXPECT_TRUE(gPendingThreadCalls.empty());
+    EXPECT_TRUE(gDeferredI2c.empty());
+    resetALS();
 }

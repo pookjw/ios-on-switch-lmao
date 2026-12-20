@@ -18,6 +18,7 @@
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "ArmCpuIdle.h"
 #include "ArmCpuTmr.h"
+#include "ArmCpuTune.h"
 
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" vm_offset_t ml_static_vtop(vm_offset_t);
@@ -64,6 +65,7 @@ void resumed(uint32_t cpu)
 {
     disarm(cpu);
     armcpu::restoreBankedGic();
+    armcpu::tune::applyCore();
 }
 
 // NOLINTNEXTLINE(misc-const-correctness): IOInterruptAction's signature

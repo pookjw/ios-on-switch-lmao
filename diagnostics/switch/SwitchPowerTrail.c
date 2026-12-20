@@ -227,6 +227,29 @@ static const char *halt_name(unsigned code)
     return halt[code & 0xfu];
 }
 
+static const char *halt_dev_name(unsigned code)
+{
+    static const char *const devs[] = {
+        "entering proc_shutdown",
+        "entering vfs_unmountall",
+        "shutdown: backlight/als/dp",
+        "shutdown: panel off",
+        "shutdown: display halt",
+        "shutdown: media/gpu/host1x",
+        "shutdown: touch/motion/joycon",
+        "shutdown: wlan",
+        "shutdown: bluetooth",
+        "shutdown: usb",
+        "shutdown: audio",
+        "shutdown: sensors/se/buttons",
+        "shutdown: battery/thermal",
+        "shutdown: block storage",
+        "shutdown: apbdma",
+        "shutdown: devices done",
+    };
+    return devs[code & 0xfu];
+}
+
 static const char *mark_name(unsigned code)
 {
     switch (code) {
@@ -247,6 +270,8 @@ static const char *mark_name(unsigned code)
     }
     if ((code & 0x70u) == SWITCH_MARK_HALT_BEGAN)
         return halt_name(code);
+    if ((code & 0x70u) == SWITCH_MARK_HALT_ENTER_PROCS)
+        return halt_dev_name(code);
     if (switch_sleep_step_name(code))
         return switch_sleep_step_name(code);
     switch (code & 0x70u) {
@@ -301,10 +326,11 @@ static void log_durable(const char *when)
     const unsigned count_val = __atomic_load_n(&durable_count, __ATOMIC_RELAXED);
     const unsigned flags_val = __atomic_load_n(&durable_flags, __ATOMIC_RELAXED);
     const unsigned code = (unsigned)code_val;
-    os_log(OS_LOG_DEFAULT, "SwitchPowerTrail: durable mark: %#04x %s%s%s (mark %u of the last boot)%s", code,
+    os_log(OS_LOG_DEFAULT, "SwitchPowerTrail: durable mark: %#04x %s%s%s%s (mark %u of the last boot)%s", code,
            mark_name(code),
            (flags_val & (unsigned)SWITCH_MARK_FLAG_DEADLINE) ? ", then the shutdown deadline passed" : "",
-           (flags_val & (unsigned)SWITCH_MARK_FLAG_PANIC_RESET) ? ", then a panic's warm reset" : "", count_val, when);
+           (flags_val & (unsigned)SWITCH_MARK_FLAG_PANIC_RESET) ? ", then a panic's warm reset" : "",
+           (flags_val & (unsigned)SWITCH_MARK_FLAG_MC_ERROR) ? " (fatal MC error)" : "", count_val, when);
 }
 
 /* Logged at once and again before launchd: the unified log may not keep what the kernel logs this early. */
@@ -314,6 +340,22 @@ void switch_power_trail_durable(int code, unsigned count, unsigned flags)
     __atomic_store_n(&durable_flags, flags, __ATOMIC_RELAXED);
     __atomic_store_n(&durable_code, code, __ATOMIC_RELEASE);
     log_durable("");
+}
+
+bool switch_power_trail_last_durable(int *code, unsigned *count, unsigned *flags, const char **name)
+{
+    const int code_val = __atomic_load_n(&durable_code, __ATOMIC_ACQUIRE);
+    if (code_val < 0)
+        return false;
+    if (code)
+        *code = code_val;
+    if (count)
+        *count = __atomic_load_n(&durable_count, __ATOMIC_RELAXED);
+    if (flags)
+        *flags = __atomic_load_n(&durable_flags, __ATOMIC_RELAXED);
+    if (name)
+        *name = mark_name((unsigned)code_val);
+    return true;
 }
 
 void switch_power_trail_report(void)

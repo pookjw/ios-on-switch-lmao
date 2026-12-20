@@ -18,7 +18,7 @@
 extern int tegra_gm20b_tiled_cpu_fault(void *task, uint64_t vaddr, uint64_t pa, uint32_t prot) __attribute__((weak));
 
 uint32_t switch_vm_tiled_live;
-uint16_t switch_vm_tiled_counts[SWITCH_VM_TILED_BUCKETS];
+uint8_t switch_vm_tiled_counts[SWITCH_VM_TILED_BUCKETS];
 
 void switch_vm_tiled_mark_pages(const uint64_t *pas, uint32_t npages, int mark)
 {

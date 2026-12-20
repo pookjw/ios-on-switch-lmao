@@ -221,35 +221,7 @@ SwitchXUDC::Admit SwitchXUDC::admit(uint32_t dci, Request &r, HeldTrb *last)
         bounces += static_cast<uint32_t>(pieces[i].bounce);
     if (bounces > poolFree)
         return bounces > (pool.va ? kPoolPages : 0) ? Admit::Serial : Admit::Wait;
-    if (bounces) {
-        for (uint32_t i = 0; i < n; ++i) {
-            Piece &piece = pieces[i];
-            if (!piece.bounce)
-                continue;
-            const uint32_t page = static_cast<uint32_t>(poolTake());
-            uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
-            piece.pa = pool.pa + page * kBouncePageBytes;
-            if (!out) {
-                requestRead(r, r.md, piece.offset, va, piece.length);
-                switch_dcache_clean_lines(va, piece.length ? piece.length : 1);
-            } else {
-                const size_t aligned =
-                    ((piece.length ? piece.length : 1) + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
-                switch_dcache_invalidate_lines(va, aligned);
-            }
-        }
-        switch_dcache_sync();
-    }
-    if (r.length) {
-        if (!bounces) {
-            requestSync(r, r.md, 0, r.length, out);
-        } else if (bounces < n) {
-            for (uint32_t i = 0; i < n; ++i) {
-                if (!pieces[i].bounce && pieces[i].length)
-                    requestSync(r, r.md, pieces[i].offset, pieces[i].length, out);
-            }
-        }
-    }
+    stagePiecesAndSync(r, pieces, n, bounces, out);
     const uint32_t base = trbType(TRB_NORMAL) | (out ? TRB_ISP : 0);
     uint32_t first = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -604,26 +576,49 @@ void SwitchXUDC::completeCancelSlice(uint32_t dci)
     }
 }
 
-// Requests are taken off the queue before completion: completions re-enter ioGated(). The events the controller wrote
-// for what was on the ring may still be in the event ring: the endpoint is fenced (XudcTransfer.h TdRing::cancel) until
-// an event drain has read them, at once if none is there and no drain is under way (the controller wrote them before
-// dropQueued's pause completed). Their interrupts may be blocked (BEI): the drain is asked for.
-void SwitchXUDC::cancel(uint32_t dci, IOReturn status)
+void SwitchXUDC::stagePiecesAndSync(Request &r, Piece *pieces, uint32_t count, uint32_t bounces, bool out)
+{
+    if (bounces) {
+        for (uint32_t i = 0; i < count; ++i) {
+            Piece &piece = pieces[i];
+            if (!piece.bounce)
+                continue;
+            const uint32_t page = static_cast<uint32_t>(poolTake());
+            uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
+            piece.pa = pool.pa + page * kBouncePageBytes;
+            const size_t len = piece.length ? piece.length : 1;
+            if (!out) {
+                requestRead(r, r.md, piece.offset, va, piece.length);
+                switch_dcache_clean_lines(va, len);
+            } else {
+                const size_t aligned = (len + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate_lines(va, aligned);
+            }
+        }
+        switch_dcache_sync();
+    }
+    if (r.length) {
+        if (!bounces) {
+            requestSync(r, r.md, 0, r.length, out);
+        } else if (bounces < count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!pieces[i].bounce && pieces[i].length)
+                    requestSync(r, r.md, pieces[i].offset, pieces[i].length, out);
+            }
+        }
+    }
+}
+
+void SwitchXUDC::beginCancel(uint32_t dci, IOReturn status, bool isoch)
 {
     Endpoint &ep = endpoints[dci];
-    if (!ep.queue || !ep.tds)
-        return;
-    if (ep.isoch) {
-        cancelIsoc(dci, status);
-        return;
-    }
     if (ep.cancelling) {
         cancelUnqueued(dci, status);
         return;
     }
-    const bool busy = ep.tds->busy();
+    const bool busy = isoch ? ep.iso->busy() : ep.tds->busy();
     ep.cancelling = true;
-    ep.cancelIsoch = false;
+    ep.cancelIsoch = isoch;
     ep.cancelHead = ep.head;
     ep.cancelCount = ep.count;
     ep.cancelStatus = status;
@@ -638,11 +633,31 @@ void SwitchXUDC::cancel(uint32_t dci, IOReturn status)
         }
         recomputeSettlingMask();
         if (st == SettleStatus::TimedOut) {
-            emergencyDisconnect("data endpoint dropQueued failed to quiesce");
+            emergencyDisconnect(isoch ? "isochronous endpoint dropQueued failed to quiesce"
+                                      : "data endpoint dropQueued failed to quiesce");
             return;
         }
     }
-    completeCancelSlice(dci);
+    if (isoch)
+        completeIsocCancelSlice(dci);
+    else
+        completeCancelSlice(dci);
+}
+
+// Requests are taken off the queue before completion: completions re-enter ioGated(). The events the controller wrote
+// for what was on the ring may still be in the event ring: the endpoint is fenced (XudcTransfer.h TdRing::cancel) until
+// an event drain has read them, at once if none is there and no drain is under way (the controller wrote them before
+// dropQueued's pause completed). Their interrupts may be blocked (BEI): the drain is asked for.
+void SwitchXUDC::cancel(uint32_t dci, IOReturn status)
+{
+    Endpoint &ep = endpoints[dci];
+    if (!ep.queue || !ep.tds)
+        return;
+    if (ep.isoch) {
+        cancelIsoc(dci, status);
+        return;
+    }
+    beginCancel(dci, status, false);
 }
 
 void SwitchXUDC::finish(_IOUSBDeviceIORequestTag *request, IOReturn status, uint32_t actual)

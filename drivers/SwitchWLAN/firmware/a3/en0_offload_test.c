@@ -2,18 +2,9 @@
 #include "clock.h"
 #include "en0_offload.h"
 #include "tx.h"
-#include "util.h"
-#include <stddef.h>
-#include <stdint.h>
+#include "test_support.h"
 
-#define SWITCH_REQUIRE(cond) \
-    do {                     \
-        if (!(cond))         \
-            return __LINE__; \
-    } while (0)
-
-__attribute__((used)) volatile uint32_t switch_control_test_results[11];
-volatile uint32_t switch_control_test_done;
+SWITCH_A3_CONTROL_RESULTS(11);
 
 static uint8_t fake_wlc[0x300] __attribute__((aligned(4)));
 static uint8_t fake_osh[16] __attribute__((aligned(4)));
@@ -24,8 +15,6 @@ static uint8_t fake_wl[32] __attribute__((aligned(4)));
 static uint8_t fake_dev[16] __attribute__((aligned(4)));
 static uint8_t fake_other_dev[16] __attribute__((aligned(4)));
 static uint8_t fake_key[32] __attribute__((aligned(4)));
-static uint8_t fake_heap[4096] __attribute__((aligned(8)));
-static size_t fake_heap_used;
 
 static uint64_t mock_tsf;
 static int mock_clock_err;
@@ -54,33 +43,8 @@ static const uint8_t my_ip6_1[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0
 static const uint8_t peer_ip6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
 static const uint8_t other_ip6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x99};
 
-__attribute__((used)) void *memset(void *d, int v, size_t n)
-{
-    uint8_t *b = d;
-    for (size_t i = 0; i < n; ++i)
-        b[i] = (uint8_t)v;
-    return d;
-}
-
-__attribute__((used)) void *memcpy(void *d, const void *s, size_t n)
-{
-    uint8_t *out = d;
-    const uint8_t *in = s;
-    for (size_t i = 0; i < n; ++i)
-        out[i] = in[i];
-    return d;
-}
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    const size_t aligned = (length + 7u) & ~7u;
-    if (fake_heap_used + aligned > sizeof fake_heap)
-        return NULL;
-    void *p = fake_heap + fake_heap_used;
-    fake_heap_used += aligned;
-    switch_a3_memzero(p, length);
-    return p;
-}
+SWITCH_A3_DEFINE_MEM_FUNCS()
+SWITCH_A3_DEFINE_TEST_HEAP(4096)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {
@@ -139,13 +103,7 @@ int switch_a3_en0_pkt_filter_original(void *pfi, void *pkt)
     return mock_pktfilter_orig_rc;
 }
 
-static void wr_be32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
+#define wr_be32 switch_a3_wr_be32
 
 static void reset_env(uint32_t flags, uint32_t ipv6_count)
 {
@@ -173,7 +131,7 @@ static void reset_env(uint32_t flags, uint32_t ipv6_count)
     mock_pktfilter_orig_calls = 0;
     mock_pktfilter_last_pfi = NULL;
     mock_pktfilter_last_pkt = NULL;
-    fake_heap_used = 0;
+    switch_test_heap_reset();
     switch_a3_en0_initialize(fake_wlc);
     struct switch_a3_en0_config cfg;
     switch_a3_memzero(&cfg, sizeof cfg);

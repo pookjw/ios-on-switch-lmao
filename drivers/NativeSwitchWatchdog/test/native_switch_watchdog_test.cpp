@@ -18,6 +18,7 @@ IOPMrootDomain gRootDomain;
 IOService gInterruptNub;
 #endif
 bool gOriginalStartSucceeds = true;
+bool gWillShutdown = false;
 bool gHeartbeatArmResult = true;
 bool gObservedGlobalAtRegister = false;
 bool gObservedIokitOffAtRegister = false;
@@ -48,6 +49,7 @@ void reset()
         watchdog_stub::gThreadCallCompletions = 0;
     }
     gOriginalStartSucceeds = true;
+    gWillShutdown = false;
     gHeartbeatArmResult = true;
     gObservedGlobalAtRegister = false;
     gObservedIokitOffAtRegister = false;
@@ -114,7 +116,7 @@ void switch_original_watchdog_check(IOWatchdog *)
 
 boolean_t IOPMRootDomainGetWillShutdown(void)
 {
-    return 0;
+    return wd_test::gWillShutdown ? 1 : 0;
 }
 
 IONotifier *registerPrioritySleepWakeInterest(IOServiceInterestHandler handler, void *self, void *)
@@ -336,6 +338,27 @@ TEST(NativeSwitchWatchdogSource, AuditInvariantsHold)
     const std::string pub = SourceText("../NativeSwitchWatchdogPublish.cpp");
     const CodeText pubFn = Block(pub, "int switch_watchdog_publish(");
     EXPECT_TRUE(pubFn.has("watchdog->detach(provider);"));
+}
+
+TEST(NativeSwitchWatchdogTest, ShutdownSignalsDuringWillShutdownDoNotDisableWatchdog)
+{
+    wd_test::reset();
+    NativeSwitchWatchdog wd;
+    IOService provider;
+    ASSERT_TRUE(wd.start(&provider));
+    EXPECT_TRUE(wd.userspaceMonitoring());
+
+    wd_test::gWillShutdown = true;
+    switch_watchdogd_crashed(42, 15);
+    EXPECT_TRUE(wd.userspaceMonitoring());
+    switch_watchdogd_crashed(42, 9);
+    EXPECT_TRUE(wd.userspaceMonitoring());
+
+    switch_watchdogd_crashed(42, 6);
+    EXPECT_FALSE(wd.userspaceMonitoring());
+
+    wd.stop(&provider);
+    wd.free();
 }
 
 }  // namespace

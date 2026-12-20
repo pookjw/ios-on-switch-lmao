@@ -87,13 +87,82 @@ void switch_gpu_backing_leave(switch_gpu_backing *backing, bool)
 
 namespace switch_gpu_ownership
 {
+namespace
+{
+struct PreCleanSnapshot {
+	const switch_gpu_backing_pages *pages;
+	uint64_t host_epoch;
+	uint64_t clean_start;
+};
+
+bool precleanUnlocked(switch_gpu_backing *backing, PreCleanSnapshot *out)
+{
+	if (!backing ||
+	    !(__atomic_load_n(&backing->dirty, __ATOMIC_ACQUIRE) & SWITCH_GPU_BACKING_CPU_DIRTY))
+		return false;
+	switch_gpu_backing_claim(backing);
+	const bool dirty = (__atomic_load_n(&backing->dirty, __ATOMIC_RELAXED) &
+			    SWITCH_GPU_BACKING_CPU_DIRTY) != 0;
+	const auto *pages = backing->pages;
+	const uint64_t clean_start = backing->clean_start;
+	const uint64_t host_epoch = backing->host_epoch;
+	const uint64_t size = uint64_t(pages->count) << 12;
+	const bool concurrent = backing->cpu_writers != 0;
+	const uint32_t surface_id = backing->surface_id;
+	switch_gpu_backing_unclaim(backing);
+	if (!dirty || clean_start >= size)
+		return false;
+#if TGM_STATS
+	if (concurrent)
+		switch_gpu_concurrent_clean_note(surface_id, size - clean_start);
+#else
+	(void)concurrent;
+	(void)surface_id;
+#endif
+	switch_gpu_backing_cache(pages->addresses, pages->count, clean_start, size - clean_start,
+				 0);
+	*out = {pages, host_epoch, clean_start};
+	return true;
+}
+}  // namespace
+
+extern "C" int switch_gpu_backing_preclean_needed(const switch_gpu_backing_use *uses,
+						  uint32_t count)
+{
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto *backing = uses[i].backing;
+		if (backing && (__atomic_load_n(&backing->dirty, __ATOMIC_ACQUIRE) &
+				SWITCH_GPU_BACKING_CPU_DIRTY))
+			return 1;
+	}
+	return 0;
+}
+
+extern "C" void switch_gpu_backing_preclean(const switch_gpu_backing_use *uses, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; ++i) {
+		auto *backing = uses[i].backing;
+		PreCleanSnapshot snap = {};
+		if (!precleanUnlocked(backing, &snap))
+			continue;
+		switch_gpu_backing_claim(backing);
+		if (backing->pages == snap.pages && backing->host_epoch == snap.host_epoch &&
+		    backing->clean_start == snap.clean_start && !backing->cpu_writers) {
+			++backing->host_epoch;
+			backing->clean_start = 0;
+			__atomic_fetch_and(&backing->dirty, ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY),
+					   __ATOMIC_RELEASE);
+			backing->initial_clean = true;
+		}
+		switch_gpu_backing_unclaim(backing);
+	}
+}
+
 void hold_ordered(switch_gpu_backing_transaction *transaction)
 {
 	struct PreClean {
 		uint32_t index;
-		const switch_gpu_backing_pages *pages;
-		uint64_t host_epoch;
-		uint64_t clean_start;
+		PreCleanSnapshot snap;
 	};
 
 	constexpr uint32_t kMaxPreClean = 32;
@@ -104,32 +173,9 @@ void hold_ordered(switch_gpu_backing_transaction *transaction)
 	// Clean CPU-dirty backings with zero backing locks held so large cache flushes never stall
 	// unrelated backings in the multi-backing lock order.
 	for (uint32_t i = 0; i < transaction->count && preCount < kMaxPreClean; ++i) {
-		auto *backing = uses[i].backing;
-		if (!(__atomic_load_n(&backing->dirty, __ATOMIC_ACQUIRE) &
-		      SWITCH_GPU_BACKING_CPU_DIRTY))
-			continue;
-		switch_gpu_backing_claim(backing);
-		const bool dirty = (__atomic_load_n(&backing->dirty, __ATOMIC_RELAXED) &
-				    SWITCH_GPU_BACKING_CPU_DIRTY) != 0;
-		const auto *pages = backing->pages;
-		const uint64_t clean_start = backing->clean_start;
-		const uint64_t host_epoch = backing->host_epoch;
-		const uint64_t size = uint64_t(pages->count) << 12;
-		const bool concurrent = backing->cpu_writers != 0;
-		const uint32_t surface_id = backing->surface_id;
-		switch_gpu_backing_unclaim(backing);
-		if (!dirty || clean_start >= size)
-			continue;
-#if TGM_STATS
-		if (concurrent)
-			switch_gpu_concurrent_clean_note(surface_id, size - clean_start);
-#else
-		(void)concurrent;
-		(void)surface_id;
-#endif
-		switch_gpu_backing_cache(pages->addresses, pages->count, clean_start,
-					 size - clean_start, 0);
-		pre[preCount++] = {i, pages, host_epoch, clean_start};
+		PreCleanSnapshot snap = {};
+		if (precleanUnlocked(uses[i].backing, &snap))
+			pre[preCount++] = {i, snap};
 	}
 
 	for (uint32_t i = 0; i < transaction->count; ++i) {
@@ -162,8 +208,9 @@ void hold_ordered(switch_gpu_backing_transaction *transaction)
 	transaction->ordered = 1;
 	for (uint32_t p = 0; p < preCount; ++p) {
 		const auto *backing = uses[pre[p].index].backing;
-		if (backing->pages == pre[p].pages && backing->host_epoch == pre[p].host_epoch &&
-		    backing->clean_start == pre[p].clean_start)
+		if (backing->pages == pre[p].snap.pages &&
+		    backing->host_epoch == pre[p].snap.host_epoch &&
+		    backing->clean_start == pre[p].snap.clean_start)
 			uses[pre[p].index].reserved |= kUseCleaned;
 	}
 }

@@ -12,6 +12,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/thread_call.h>
 
 extern "C" {
 // tegra210b01_xusb_firmware (firmware.S, drivers/SwitchUSB/firmware/README.md).
@@ -42,9 +43,11 @@ class SwitchXHCI : public AppleUSBXHCI {
     IOFilterInterruptEventSource *mailbox;
     IOCommandGate *commandGate;          // on tegraLoop: a command's sender sleeps on it until mailboxAction answers
     IOTimerEventSource *mboxReplyTimer;  // on tegraLoop: one-shot LFPS settle reply continuation
-    bool mailboxAdded, commandGateAdded, mboxReplyTimerAdded, pmRegistered;
+    thread_call_t lostPowerCall;         // reports SC7 power loss on AppleUSBXHCI's work loop off IOPM's thread
+    bool mailboxAdded, commandGateAdded, mboxReplyTimerAdded;
     bool commandBusy;  // tegraLoop's gate: serializes concurrent sendCommand() callers
     volatile bool stopping;
+    volatile bool asleep;
     xusb_mbox_wait commandWait;        // tegraLoop's gate
     xusb_mbox_deferred deferredReply;  // tegraLoop's gate
     xusb_hold hold;                    // protected by regLock
@@ -54,7 +57,7 @@ class SwitchXHCI : public AppleUSBXHCI {
     unsigned long powerStateFrom;  // PM's work loop: the state powerStateWillChangeTo saw, for the change's log line
 #endif
     uint32_t powerState;
-    volatile bool stateLost;  // SC7 took a saved state; the system's wake reports it, a controller reset forgets it
+    volatile bool stateLost;  // SC7 took a saved state; coordinated resume reports it, a controller reset forgets it
     uint32_t hardwareInterrupters, runtimeOffset, operationalOffset, maxPorts;
     uint64_t capBase;  // AppleUSBXHCI's mapping of the capability registers (atomic load/store)
 #if !XNU_12377_121_6
@@ -64,6 +67,7 @@ class SwitchXHCI : public AppleUSBXHCI {
     static bool mailboxFilter(OSObject *owner, IOFilterInterruptEventSource *);
     static void mailboxAction(OSObject *owner, IOInterruptEventSource *, int);
     static void mboxReplyFired(OSObject *owner, IOTimerEventSource *);
+    static void reportLostPower(thread_call_param_t owner, thread_call_param_t);
     uint32_t *shadowFor(uint64_t address, uint32_t bytes);
     uint32_t heldWrite32(uint64_t address, uint32_t value);
     bool keepsEventRing(uint64_t address, uint64_t value, unsigned bytes);
@@ -112,6 +116,7 @@ public:
     }
 
     IOReturn systemSleep(bool entering, bool suspend = false);
+    void notifyLostPower();
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;

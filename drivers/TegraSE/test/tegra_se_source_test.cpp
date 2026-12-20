@@ -29,11 +29,15 @@ TEST(TegraSESource, BulkWorkGoesToTheEnginesUntilATimingRunMeasuresLower)
 {
     const std::string source = SourceText("../TegraSE.cpp");
     EXPECT_THAT(source, HasSubstr("constexpr size_t kBulk = 2u << 20;"));
-    EXPECT_THAT(source, HasSubstr("size_t gCutover[ALGS] = {kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, "
-                                  "kBulk, kBulk, kBulk};"));
+    EXPECT_THAT(source, HasSubstr("constexpr size_t kSha512Cutover = 16u << 10;"));
+    EXPECT_THAT(source, HasSubstr("size_t gCutover[ALGS] = {kBulk, kBulk, kBulk, kSha512Cutover, kSha512Cutover, "
+                                  "kBulk, kBulk, kBulk, kBulk, kBulk};"));
     const std::string timing = Body(source, "void timing()\n");
     EXPECT_THAT(timing, HasSubstr("const size_t cut = cutover[alg] && cutover[alg] < kBulk ? cutover[alg] : kBulk;"));
     EXPECT_THAT(timing, HasSubstr("__atomic_store_n(&gCutover[alg], cut, __ATOMIC_RELEASE);"));
+    const std::string bringUp = Body(source, "void seThread(void *, wait_result_t)\n");
+    EXPECT_THAT(bringUp, HasSubstr("(void)installDigestHooks();"));
+    EXPECT_LT(bringUp.find("prove();"), bringUp.find("(void)installDigestHooks();"));
 }
 
 // Proven before gReady lets callers in, in every kernel: from then on an operation may be writing a caller's pages.
@@ -90,6 +94,7 @@ TEST(TegraSESource, AnMccifOperationsPagesAreHeldOnlyWhileItRuns)
     EXPECT_THAT(source, HasSubstr("if (!engineUp(e) || !confine(e, which)) {"));
     EXPECT_THAT(source, Not(HasSubstr("kSmmuAsid")));
     EXPECT_THAT(Body(source, "Engine *acquire()\n"), Not(HasSubstr("IOLockSleepDeadline")));
+    EXPECT_THAT(Body(source, "Engine *acquireFiltered(AcquireFilter filter)\n"), Not(HasSubstr("IOLockSleepDeadline")));
     EXPECT_THAT(Body(source, "bool forceOnly(const Engine *only)\n"), Not(HasSubstr("IOLockSleepDeadline")));
     EXPECT_THAT(Body(source, "bool forceOnly(const Engine *only)\n"),
                 HasSubstr("IOLockWakeup(q, &gQueueEvent, false);"));
@@ -122,4 +127,17 @@ TEST(TegraSESource, DirectIrqUnlockedSmmuAndNoBootRamWaste)
     EXPECT_THAT(smmu, Not(HasSubstr("reserveTables")));
     EXPECT_THAT(smmu, Not(HasSubstr(".locked(")));
     EXPECT_THAT(smmu, HasSubstr(".unlocked("));
+}
+
+TEST(TegraSESource, RsaUsesInterruptRunPathAndClearsStateOnSleepAndOff)
+{
+    const std::string se = SourceText("../TegraSE.cpp");
+    const std::string rsa = SourceText("../TegraSERsa.cpp");
+    EXPECT_THAT(rsa, Not(HasSubstr("CRYPTO_CONFIG")));
+    EXPECT_THAT(rsa, Not(HasSubstr("OPERATION")));
+    EXPECT_THAT(rsa, Not(HasSubstr("IOMalloc")));
+    EXPECT_THAT(rsa, Not(HasSubstr("kalloc")));
+    EXPECT_THAT(rsa, HasSubstr("rsaRunOp("));
+    EXPECT_THAT(Body(se, "void wipeSlots(Engine &e)\n"), HasSubstr("tegra_se::rsaWipeEngine("));
+    EXPECT_THAT(Body(se, "extern \"C\" void tegra_se_resume(void)\n"), HasSubstr("tegra_se::rsaInvalidateCache("));
 }

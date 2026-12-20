@@ -22,6 +22,17 @@ void startSourceReady()
         OSSafeReleaseNULL(sourceReadySource);
 }
 
+void waitSourceReadyIdle()
+{
+    while (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE)) {
+        assert_wait(&sourceReadyArmed, THREAD_UNINT);
+        if (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE))
+            thread_block(THREAD_CONTINUE_NULL);
+        else
+            clear_wait(current_thread(), THREAD_AWAKENED);
+    }
+}
+
 // Outside the gate, with copyStopping set.
 void stopSourceReady()
 {
@@ -32,13 +43,7 @@ void stopSourceReady()
             return kIOReturnSuccess;
         },
         this);
-    while (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE)) {
-        assert_wait(&sourceReadyArmed, THREAD_UNINT);
-        if (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE))
-            thread_block(THREAD_CONTINUE_NULL);
-        else
-            clear_wait(current_thread(), THREAD_AWAKENED);
-    }
+    waitSourceReadyIdle();
     if (sourceReadySource) {
         sourceReadySource->disable();
         loop->removeEventSource(sourceReadySource);

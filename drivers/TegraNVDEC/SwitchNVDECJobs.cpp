@@ -151,36 +151,6 @@ bool gCancelling, gRecovered, gRecoveredReady;  // a stalled job's cancellation 
 
 using Results = SwitchHost1xResults<SWITCH_GPU_ENGINE_NVDEC>;
 
-int status(const switch_gpu_backing_token *token)
-{
-    return Results::status(token);
-}
-
-int tokenFailure(const switch_gpu_backing_token *token)
-{
-    return Results::why(token);
-}
-
-int waitSequence(uint64_t sequence)
-{
-    return Results::waitLegacy(sequence);
-}
-
-int wait(const switch_gpu_backing_token *token)
-{
-    return Results::wait(token);
-}
-
-int retain(const switch_gpu_backing_token *token)
-{
-    return Results::retain(token);
-}
-
-void release(const switch_gpu_backing_token *token)
-{
-    Results::release(token);
-}
-
 struct Retirement;
 using Stages = SwitchHost1xStages<Retirement, SwitchNVDECQueue::kSlots>;
 
@@ -239,8 +209,11 @@ struct Retirement {
             switch_gpu_event_waits_release(&semantics);
         }
 
-        // Retire the queue slot before notifying userland so an immediate next submit does not race into room_waits,
-        // while keeping Results::complete after completion.done and waking blocked submitters only once both finish.
+        // Enqueue completion before decrementing gQueue.count to 0 so switch_nvdec_jobs_park(true)
+        // followed by switch_nvdec_completions_drain() cannot complete ahead of completion.done.
+        if (completion.done)
+            completion.done(completion.context, fence, result < 0 ? result : 0);
+
         IOLockLock(gLock);
         auto *outcome = job.outcome;
         job.outcome = nullptr;
@@ -261,8 +234,6 @@ struct Retirement {
         const bool wakeWaiters = retiredAny && gQueueWaiters != 0;
         IOLockUnlock(gLock);
 
-        if (completion.done)
-            completion.done(completion.context, fence, result < 0 ? result : 0);
         Results::complete(&outcome, result);
         if (nowEmpty)
             switch_nvdec_power_idle();
@@ -503,12 +474,7 @@ int publish(const TegraNVDECSubmit &submit, Submission &work, const SwitchNVDECC
             continue;
         }
         bool capture = false;
-        for (uint32_t i = 0; i < needed && !error; ++i) {
-            const int covered = switch_gpu_event_waits_covers_token(batch.value, &dependencies.tokens[i]);
-            capture |= covered == 0;
-            if (covered < 0)
-                error = covered;
-        }
+        error = dependencies.checkEventWaits(batch.value, needed, &capture);
         if (error) {
             switch_gpu_backing_abort(&transaction);
             IOLockUnlock(gLock);
@@ -520,16 +486,8 @@ int publish(const TegraNVDECSubmit &submit, Submission &work, const SwitchNVDECC
             IOLockUnlock(gLock);
             if (error)
                 return error;
-            switch_gpu_event_waits *inferred = nullptr;
-            error = switch_gpu_event_waits_prepare_tokens(dependencies.tokens, needed, &inferred);
-            dependencies.releaseTokens();
-            if (!error && !batch.value)
-                error = switch_gpu_event_waits_prepare(nullptr, 0, &batch.value);
-            if (!error && inferred)
-                error = switch_gpu_event_waits_merge_uncommitted(batch.value, inferred);
-            switch_gpu_event_waits_abort(&inferred);
-            if (error)
-                return error;
+            if (const int merged = dependencies.mergeInferredWaits(needed, &batch.value))
+                return merged;
             continue;
         }
         // writer promises on what the job reads: acquired by the GPU-to-host1x bridge, never a shared event's captured
@@ -547,27 +505,7 @@ int publish(const TegraNVDECSubmit &submit, Submission &work, const SwitchNVDECC
         }
         bool bridgeRequired = false;
         SwitchHost1xProducers producers;
-        for (uint32_t i = 0; i < needed && !error; ++i) {
-            auto &dependency = dependencies.tokens[i];
-            const int physical = switch_gpu_backing_token_physical_status(&dependency, 0);
-            const int ready = physical < 0 ? physical : switch_gpu_backing_token_external_status(&dependency);
-            if (ready == 1) {
-                dependency = {};
-                continue;
-            }
-            if (!ready && producers.add(dependency))
-                continue;
-            if (!ready &&
-                (dependency.engine == SWITCH_GPU_ENGINE_GM20B || dependency.engine == SWITCH_GPU_ENGINE_PROMISE)) {
-                const int covered = dependencies.covered(dependency);
-                if (covered >= 0) {
-                    bridgeRequired |= covered == 0;
-                    continue;
-                }
-                error = covered;
-            } else
-                error = ready < 0 ? ready : -95;
-        }
+        error = dependencies.classify(needed, producers, &bridgeRequired);
         if (error) {
             switch_gpu_backing_abort(&transaction);
             IOLockUnlock(gLock);
@@ -688,7 +626,7 @@ bool switch_nvdec_jobs_start(const switch_dma_buffer &setup, uint32_t syncpt, ui
         slot = kNoSetupSlot;
     gQueue.submitted = gQueue.completed = completed;
     __atomic_store_n(&gCompleted, completed, __ATOMIC_RELEASE);
-    const switch_gpu_backing_engine operations = {status, wait, retain, release, 64};
+    const switch_gpu_backing_engine operations = Results::engineOps();
     if (switch_gpu_backing_register_engine(SWITCH_GPU_ENGINE_NVDEC, &operations) ||
         !switch_nvdec_semantics_start(syncpt, semanticRetired)) {
         IOLockFree(gLock);
@@ -696,7 +634,7 @@ bool switch_nvdec_jobs_start(const switch_dma_buffer &setup, uint32_t syncpt, ui
         return false;
     }
     (void)switch_gpu_backing_register_filter_status(SWITCH_GPU_ENGINE_NVDEC, switch_nvdec_token_filter_status);
-    (void)switch_gpu_backing_register_failure(SWITCH_GPU_ENGINE_NVDEC, tokenFailure);
+    (void)switch_gpu_backing_register_failure(SWITCH_GPU_ENGINE_NVDEC, Results::why);
     switch_nvdec_semantics_physical(completed);
     return true;
 }
@@ -810,13 +748,7 @@ extern "C" int switch_nvdec_token_filter_status(const switch_gpu_backing_token *
 
 extern "C" int tegra_nvdec_wait(uint32_t fence)
 {
-    if (!gLock)
-        return -19;
-    uint64_t sequence = 0;
-    IOLockLock(gLock);
-    const bool valid = gQueue.legacySequence(fence, &sequence);
-    IOLockUnlock(gLock);
-    return valid ? waitSequence(sequence) : -22;
+    return Results::waitLegacyFence(gLock, gQueue, fence);
 }
 
 bool switch_nvdec_jobs_park(bool drain)

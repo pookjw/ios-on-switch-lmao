@@ -103,34 +103,7 @@ SwitchXUDC::Admit SwitchXUDC::admitIsoc(uint32_t dci, Request &r, HeldTrb *last)
     }
     if (bounces > poolFree)
         return bounces > (pool.va ? kPoolPages : 0) ? Admit::Failed : Admit::Wait;
-    if (bounces) {
-        for (uint32_t i = 0; i < count; ++i) {
-            Piece &piece = pieces[i];
-            if (!piece.bounce)
-                continue;
-            const uint32_t page = static_cast<uint32_t>(poolTake());
-            uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
-            piece.pa = pool.pa + page * kBouncePageBytes;
-            if (!out) {
-                requestRead(r, r.md, piece.offset, va, piece.length);
-                switch_dcache_clean_lines(va, piece.length);
-            } else {
-                const size_t aligned = (piece.length + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
-                switch_dcache_invalidate_lines(va, aligned);
-            }
-        }
-        switch_dcache_sync();
-    }
-    if (r.length) {
-        if (!bounces) {
-            requestSync(r, r.md, 0, r.length, out);
-        } else if (bounces < count) {
-            for (uint32_t i = 0; i < count; ++i) {
-                if (!pieces[i].bounce && pieces[i].length)
-                    requestSync(r, r.md, pieces[i].offset, pieces[i].length, out);
-            }
-        }
-    }
+    stagePiecesAndSync(r, pieces, count, bounces, out);
     uint32_t first = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const bool lastFrame = i + 1 == count;
@@ -307,31 +280,5 @@ void SwitchXUDC::completeIsocCancelSlice(uint32_t dci)
 // event ring holds nothing for it.
 void SwitchXUDC::cancelIsoc(uint32_t dci, IOReturn status)
 {
-    Endpoint &ep = endpoints[dci];
-    if (ep.cancelling) {
-        cancelUnqueued(dci, status);
-        return;
-    }
-    const bool busy = ep.iso->busy();
-    ep.cancelling = true;
-    ep.cancelIsoch = true;
-    ep.cancelHead = ep.head;
-    ep.cancelCount = ep.count;
-    ep.cancelStatus = status;
-    ep.head = (ep.head + ep.count) % kQueueDepth;
-    ep.count = 0;
-    if (busy) {
-        const SettleStatus st = hw.startDropQueued(dci, dciSettles[dci]);
-        if (st == SettleStatus::Pending) {
-            recomputeSettlingMask();
-            armSettleTimer();
-            return;
-        }
-        recomputeSettlingMask();
-        if (st == SettleStatus::TimedOut) {
-            emergencyDisconnect("isochronous endpoint dropQueued failed to quiesce");
-            return;
-        }
-    }
-    completeIsocCancelSlice(dci);
+    beginCancel(dci, status, true);
 }

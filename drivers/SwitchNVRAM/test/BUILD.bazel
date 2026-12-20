@@ -56,9 +56,11 @@ host_shims(
         "kern/thread.h",
         "kern/thread_call.h",
         "libkern/c++/OSData.h",
+        "machine/machine_routines.h",
         "sys/vnode.h",
     ],
     stubs = "switch_nvram_driver_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_test(
@@ -69,6 +71,7 @@ host_test(
         "//drivers/SwitchNVRAM:SwitchNVRAMStore.h",
         "//kits/SwitchCRC:SwitchCRC.h",
         "//kits/SwitchDT:SwitchDTProperty.h",
+        "//kits/SwitchMMIO:SwitchKernelContext.h",
     ],
     additional_compiler_inputs = ["//drivers/SwitchNVRAM:SwitchNVRAM.cpp"],
     data = ["//drivers/SwitchNVRAM:SwitchNVRAM.cpp"],

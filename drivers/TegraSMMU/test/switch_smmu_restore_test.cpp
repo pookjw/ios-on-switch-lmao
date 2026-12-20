@@ -234,4 +234,20 @@ TEST_F(SmmuRestore, PartialSwgroupReadbackRollsBackToPreviousValue)
     EXPECT_LT(switch_smmu::program(io, sd, line, sizeof(line)), 0);
     EXPECT_EQ(io.words[0xa94 / 4], 0u) << "must roll back to bypass rather than leaving translation on";
 }
+
+TEST_F(SmmuRestore, ProgramPtbAndParkAlwaysTranslatedValidateReadback)
+{
+    const auto ptbOk = switch_smmu::programPtbRaw(io, 116, 0x80004000u);
+    EXPECT_EQ(ptbOk.status, switch_smmu::ProgramStatus::kOk);
+    EXPECT_EQ(io.words[switch_smmu::kPtbData / 4], 0x80004000u);
+
+    const auto parkOk = switch_smmu::parkAlwaysTranslatedRaw(io, 0xaac, 116);
+    EXPECT_EQ(parkOk.status, switch_smmu::ProgramStatus::kOk);
+    EXPECT_EQ(io.words[0xaac / 4], 0xf4747474u);
+
+    io.refused = 0xaac;
+    io.words[0xaac / 4] = 0x80000000u;
+    const auto parkFail = switch_smmu::parkAlwaysTranslatedRaw(io, 0xaac, 116);
+    EXPECT_EQ(parkFail.status, switch_smmu::ProgramStatus::kSwgroupRejected);
+}
 }

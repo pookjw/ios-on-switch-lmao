@@ -191,6 +191,11 @@ void nvxnu_dcache_sync(void);
 unsigned nvxnu_gpu_ordered_begin(void);
 void nvxnu_gpu_ordered_end(unsigned scope);
 int nvxnu_gpu_ordered(void);
+int nvxnu_pt_quarantine_ready(void);
+int nvxnu_pt_quarantine_flush(void (*fn)(void *arg, int status), void *arg);
+void nvxnu_mmu_invalidate_all(void);
+void nvxnu_mmu_invalidate_all_locked(void);
+void nvxnu_tags_clear_schedule(void);
 nvxnu_u64 nvxnu_current_thread(void);
 
 /* the system's page faults so far (every vm_fault) and the zero-filled ones among them (XNU's vm_stat counters); with the
@@ -218,6 +223,8 @@ void nvxnu_irq_start(void);
 /* System sleep: nvxnu_irq_suspend() before the GPU's power goes (both lines masked, no pass reads the GPU from then on,
  * nvxnu_idle() no longer looks at PMC); nvxnu_irq_resume() once it is back, before nvkm arms its interrupts. */
 void nvxnu_irq_suspend(void);
+int nvxnu_irq_is_off(void);
+void nvxnu_irq_drain(void);
 /* Returns once no interrupt pass that began before the call is still running. Thread context, no lock the pass takes. */
 void nvxnu_pass_barrier(void);
 /* fn(arg) inside the interrupt work loop's gate, so never beside a pass or another such call; on the work loop itself at

@@ -21,7 +21,7 @@
 #include "SwitchWLANRecovery.h"
 #include "SwitchWLANSecurity.h"
 #include "SwitchWLANStation.h"
-#include "SwitchWLANWorkSignal.h"
+#include "../../kits/SwitchLock/SwitchWorkSignal.h"
 #include "awdl/awdl_bcm.h"
 #include "firmware/a3/abi.h"
 #include "firmware/a3/awdl_fullmac_wire.h"
@@ -92,7 +92,6 @@ uint8_t mhzToChannel(uint32_t mhz);
 int8_t clampDbm(int32_t dbm);
 const char *linkDownCause(uint32_t type);
 bool parseBss(const uint8_t *b, size_t room, swlan_bss &s, int iotype);
-uint64_t deadlineIn(uint32_t ms);
 bool isAwdlEvent(uint32_t type);
 
 }  // namespace swlan::core
@@ -287,6 +286,7 @@ public:
 
     bool systemSleep();
     void systemWake();
+    void systemShutdown();
     void setWow(bool enabled, uint32_t wakeFlags);
     void setWowPatterns(const swlan_wow_pattern *patterns, unsigned count);
 
@@ -302,11 +302,9 @@ public:
     void requestClearPmksa();
     void requestLeave();
     int requestPower(bool on);
-    int transmit(const uint8_t *frame, size_t length);
     unsigned txRoom();
     unsigned transmitFrames(swlan_tx_fill_fn fill, void *context, unsigned max);
     void status(swlan_status *out);
-    void counters(char *text, size_t size);
     void telemetry(swlan_telemetry *out);
 
     void setMac(const uint8_t mac[6])
@@ -336,7 +334,6 @@ public:
                         void *ctx);
     int awdlQuery(const swlan_awdl_caps **caps);
     void awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx);
-    void awdlClose();
     void setAwdlActive(bool active);
     void awdlVarAsync(bool set, uint8_t ifidx, const char *name, const void *in, size_t inLength, size_t outLength,
                       swlan_awdl_var_done_fn done, void *ctx);
@@ -375,11 +372,15 @@ public:
     // Async firmware ioctl FIFO (radioLoop only).
     bool ioctlAsync(uint8_t ifidx, uint32_t cmd, const void *data, size_t length, size_t outLength,
                     IoctlDoneFn done = nullptr, void *ctx = nullptr);
+    bool varAsync(uint8_t ifidx, uint32_t cmd, const char *name, const void *value, size_t length, size_t outLength,
+                  IoctlDoneFn done = nullptr, void *ctx = nullptr);
     bool setVarAsync(const char *name, const void *value, size_t length, IoctlDoneFn done = nullptr,
                      void *ctx = nullptr);
+    bool setVarU32Async(const char *name, uint32_t value, IoctlDoneFn done = nullptr, void *ctx = nullptr);
     bool getVarAsync(const char *name, size_t outLength, IoctlDoneFn done, void *ctx = nullptr);
     bool getVarWithAsync(const char *name, const void *param, size_t paramLength, size_t outLength, IoctlDoneFn done,
                          void *ctx = nullptr);
+    bool getVarU32Async(const char *name, uint32_t param, size_t outLength, IoctlDoneFn done, void *ctx = nullptr);
     bool cmdIntAsync(uint32_t cmd, uint32_t value, IoctlDoneFn done = nullptr, void *ctx = nullptr);
     void pumpIoctl();
     void completeIoctlFromMsi();
@@ -410,19 +411,20 @@ public:
 
     // Boot / recovery / watchdog (SwitchWLAN.cpp).
     void dispatch();
+    bool handleBootStep(swlan::StepStatus s, uint32_t waitMs, const char *stage);
     void startBringUp();
     void startRecover(bool afterSleep);
     void stepBoot();
     void bootFail(const char *stage);
     void bootAttachRingsAndMsi();
     void startRadioInit();
-    void finishRadioInit();
     void finishBootSuccess();
     void cancelAllTimersLocked();
     void detachEventSources();
     void releaseResources();
     void disableMsi();
     void attachInterrupt();
+    void failChipLocked(bool gone);
     void serviceInterrupt(bool fromMsi);
     void exitCoalesceLocked(bool rearm);
     uint32_t watchdogIntervalMs(bool hadTraffic) const;
@@ -472,7 +474,9 @@ public:
     void joinProceedAfterDisassoc();
     void joinAfterMac(bool ok);
     void joinSendSecIovars();
+    void joinRetryMfpAsync();
     void joinSendJoinCmd();
+    void joinStartFlowOpen();
     void joinHandleEvent(const FwEvent &e);
     void joinOnAssociated();
     void joinAfterBssRead(bool ok, const swlan_bss &joined);
@@ -483,11 +487,16 @@ public:
     void applyMacStepFlowDeleted();
     void applyMacAfterSetVar(bool ok);
     void applyMacAfterFlowReopen();
+    void disassocAsync();
+    void sendSecOpAsync(uint8_t op);
+    void teardownLinkLocked(bool clearOffloads, bool sendDisassoc);
     void startLeaveAsync();
     void startPowerAsync(bool on);
     void clearSecuritySessionAsync();
     void clearPmksaAsync();
     void linkDown(const FwEvent &e);
+    void applyJoinedBssStatus(const swlan_bss &bss, bool notifyLqm);
+    void readJoinedBssAsync(IoctlDoneFn done);
     void startRoamReadBss();
     void onReadJoinedBssDone(bool ok, const uint8_t *reply, size_t len,
                              void (*cb)(SwitchWLAN *, bool, const swlan_bss &));
@@ -497,6 +506,7 @@ public:
     void arpOffloadInitAsync();
     void arpOffloadApplyAsync();
     void arpOffloadClearAsync();
+    void en0OffloadSendAsync(const switch_a3_en0_config &cfg, const char *op);
     void en0OffloadApplyAsync();
     void en0OffloadClearAsync();
     void pktFilterSetAwakeAsync(bool enable);
@@ -519,13 +529,16 @@ public:
     void armStatsTimerLocked();
     void cancelStatsTimerLocked();
     void startStatsTick();
+    void clearAwdlWake();
     void startSleepFsm(const swlan_keepalive_frame *kaFrames, unsigned kaFrameCount, const swlan_tcp_keepalive *tcpKa,
                        unsigned tcpKaCount, const uint8_t srcMac[6]);
+    void cancelStationOpsForSleep();
     void wowPatternsClearAsync();
     void armWowStepTcpka();
     void armWowFinalize();
     void onWowD3Acked();
     void parkFinish(bool wow);
+    void fallbackWowResume(const char *why);
     void startResumeFromWow();
     void stepResumeFromWowPcie();
     void resumeWowFinishIovars();
@@ -550,6 +563,7 @@ public:
     IOTimerEventSource *awdlTimer_ = nullptr;
     thread_call_t bootPublishCall_ = nullptr;
     uint32_t stopping_ = 0;
+    uint32_t shutdownDone_ = 0;
     bool bootPublishPending_ = false;
     bool bootPublishAwdlReady_ = false;
     uint8_t bootPublishMac_[6] = {};
@@ -592,6 +606,7 @@ public:
     bool wowPatternsArmed_ = false;
     bool wowArmed_ = false;
     bool awdlWakeArmed_ = false;
+    char wowSkipReason_[96] = {};
     WowFsm *wowFsm_ = nullptr;
 
     bool up_ = false, gone_ = false, halted_ = false, netStarted_ = false;
@@ -682,9 +697,18 @@ public:
     bool wowArpOlSlept_ = false;
     bool wowPktFilterSlept_ = false;
     bool wowBcnLiSlept_ = false;
+    bool wowPmSlept_ = false;
+    bool wowKeepAliveSlept_ = false;
+    bool srBootOk_ = false;
+    bool srRefused_ = false;
     uint8_t wowKeepAliveMask_ = 0;
     WowTcpkaSession wowTcpka_[SWLAN_TCPKA_MAX_SESSIONS] = {};
     unsigned wowTcpkaCount_ = 0;
+#if DEVELOPMENT || DEBUG
+    uint32_t wowPmDurBefore_ = 0;
+    bool wowPmDurValid_ = false;
+    int wowSrState_ = -1;
+#endif
 
     // Stats & Telemetry cache.
     TelemetryCache telemetry_ = {};

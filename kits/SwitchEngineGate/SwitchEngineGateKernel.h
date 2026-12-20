@@ -66,6 +66,12 @@ public:
             thread_call_cancel(timer_);
     }
 
+    void cancelWait()
+    {
+        if (timer_)
+            thread_call_cancel_wait(timer_);
+    }
+
     void stop()
     {
         if (timer_) {

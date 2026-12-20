@@ -28,17 +28,15 @@ load(
     "flag_group",
     "flag_set",
     "tool",
-    "variable_with_value",
 )
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/toolchains:cc_toolchain_config_info.bzl", "CcToolchainConfigInfo")
 load("@xcode//:defs.bzl", "DEVELOPER_DIR", "IPHONEOS_SDK", "XCODE_TOOLCHAIN")
+load("//bazel/toolchains:common.bzl", "apple_env_set", "compile_io_and_archiver_features", "user_compile_flags_feature")
 load("//kernel/rules:layout.bzl", "compat_prefix_maps")
 load("//kernel/rules:sdk.bzl", "KernelSdkInfo")
-load(":recipes.bzl", DEVELOPMENT_RECIPES = "RECIPES")
-load(":recipes_12377.bzl", DEVELOPMENT_RECIPES_12377 = "RECIPES")
-load(":recipes_12377_release.bzl", RELEASE_RECIPES_12377 = "RECIPES")
-load(":recipes_release.bzl", RELEASE_RECIPES = "RECIPES")
+load(":recipes.bzl", "DEVELOPMENT_RECIPES", "RELEASE_RECIPES")
+load(":recipes_12377.bzl", DEVELOPMENT_RECIPES_12377 = "DEVELOPMENT_RECIPES", RELEASE_RECIPES_12377 = "RELEASE_RECIPES")
 
 # Per XNU: its recipes by kernel config, the iOS target its plain C and assembly build for, and what pins the core.
 # At an iOS 26+ target Apple clang's arm64 is an A12 (LSE, LDAPR, FP16); -mcpu=cortex-a57 keeps the code ARMv8.0.
@@ -96,7 +94,7 @@ _DEFAULTS = ["iokit_cxx", "osfmk_c"]
 # because TegraGM20B_cc's C objects are passed to //drivers/TegraVIC:original_bindings (Mach-O SwitchABI parser).
 _RELEASE_LTO_RECIPES = ("bsd_c", "mockfs_c")
 
-_RELEASE_FORBIDDEN_DEFINES = ("IOMATCHDEBUG", "IOALLOCDEBUG")
+_RELEASE_FORBIDDEN_DEFINES = ("IOMATCHDEBUG", "IOALLOCDEBUG", "OSALLOCDEBUG")
 
 def _flags(values):
     return [flag_group(flags = values)] if values else []
@@ -167,22 +165,10 @@ def _impl(ctx):
     ]
     maps = macro_maps + compat_macro + debug_maps
 
-    env = [env_set(
-        actions = _COMPILE + [ACTION_NAMES.cpp_link_static_library],
-        env_entries = [
-            env_entry("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
-            env_entry("DEVELOPER_DIR", DEVELOPER_DIR),
-            env_entry("LC_ALL", "C"),
-            env_entry("LANG", "C"),
-            env_entry("TZ", "UTC"),
-            env_entry("ZERO_AR_DATE", "1"),
-        ],
-    )]
-
     features = [
         feature(name = "no_legacy_features", enabled = True),
         feature(name = "apple_clang_only", enabled = True),
-        feature(name = "kernel_env", enabled = True, env_sets = env),
+        feature(name = "kernel_env", enabled = True, env_sets = [apple_env_set(_COMPILE + [ACTION_NAMES.cpp_link_static_library])]),
         # Default-on guard keeping Mach-O objects for SwitchABI/late-checked targets; non-ABI kexts disable it
         # (`-kernel_nolto`) to keep XNU's release -flto=full bitcode. Present in DEVELOPMENT as a no-op feature.
         feature(name = "kernel_nolto", enabled = True),
@@ -296,15 +282,7 @@ def _impl(ctx):
             enabled = True,
             flag_sets = [flag_set(actions = _CXX, flag_groups = _flags(DRIVER_WARNINGS))],
         ),
-        feature(
-            name = "user_compile_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["%{user_compile_flags}"],
-                iterate_over = "user_compile_flags",
-                expand_if_available = "user_compile_flags",
-            )])],
-        ),
+        user_compile_flags_feature(_COMPILE),
         # After recipe and user flags: Apple clang's -march=armv8-a strips +crc even when -mcpu=cortex-a57 follows it,
         # so C/C++ passes -march=armv8-a+crc explicitly. Assembly keeps only -mcpu=cortex-a57 for +aes/+sha2.
         feature(
@@ -316,53 +294,7 @@ def _impl(ctx):
                 flag_set(actions = _ASM, flag_groups = _flags(target.cpu)),
             ],
         ),
-        feature(
-            name = "dependency_file",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-MD", "-MF", "%{dependency_file}"],
-                expand_if_available = "dependency_file",
-            )])],
-        ),
-        feature(
-            name = "compiler_output_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-o", "%{output_file}"],
-                expand_if_available = "output_file",
-            )])],
-        ),
-        feature(
-            name = "compiler_input_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-c", "%{source_file}"],
-                expand_if_available = "source_file",
-            )])],
-        ),
-        feature(
-            name = "archiver_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = [ACTION_NAMES.cpp_link_static_library], flag_groups = [
-                flag_group(flags = ["rcs", "%{output_execpath}"], expand_if_available = "output_execpath"),
-                flag_group(
-                    iterate_over = "libraries_to_link",
-                    expand_if_available = "libraries_to_link",
-                    flag_groups = [
-                        flag_group(
-                            flags = ["%{libraries_to_link.name}"],
-                            expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file"),
-                        ),
-                        flag_group(
-                            flags = ["%{libraries_to_link.object_files}"],
-                            iterate_over = "libraries_to_link.object_files",
-                            expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file_group"),
-                        ),
-                    ],
-                ),
-            ])],
-        ),
-    ]
+    ] + compile_io_and_archiver_features(_COMPILE)
 
     clang = tool(path = XCODE_TOOLCHAIN + "/clang")
     action_configs = [

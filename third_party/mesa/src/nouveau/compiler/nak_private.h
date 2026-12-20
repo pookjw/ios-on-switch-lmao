@@ -456,6 +456,7 @@ bool nak_nir_rematerialize_compares(nir_shader *nir);
 bool nak_nir_rematerialize_load_const(nir_shader *nir);
 bool nak_nir_rematerialize_uniforms(nir_shader *nir);
 bool nak_nir_opt_loop_unroll_partial(nir_shader *nir);
+bool nak_nir_opt_dead_shared_stores(nir_shader *nir);
 bool nak_nir_shrink_interlock(nir_shader *nir);
 bool nak_nir_lower_fs_interlock(nir_shader *nir, const void *data);
 bool nak_nir_mark_lcssa_invariants(nir_shader *nir);

@@ -11,5 +11,6 @@ host_test(
     data = [
         "//drivers/TegraI2C:TegraI2C.cpp",
         "//drivers/TegraI2C:TegraI2C.h",
+        "//kits/SwitchLock:SwitchBusQueue.h",
     ],
 )

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOLib.h>
-#include <kern/clock.h>
 #include <sys/errno.h>
 #include "SwitchWLANA3State.h"
 #include "SwitchWLANA3Wire.h"
@@ -114,13 +113,6 @@ void updateCredits(uint32_t credits)
     gCreditLimit = limit < gRings.credits ? limit : gRings.credits;
     const uint32_t room = creditRoom();
     gState.tx_credits = credits < room ? credits : room;
-}
-
-uint64_t hostNs()
-{
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
 }
 
 void emitRadioEvent(uint32_t session, uint32_t type, uint32_t id, uint16_t status, uint64_t tsf)
@@ -337,8 +329,7 @@ static void onCalibrateDone(int error, const swlan_awdl_clock_sample &sample, co
         emitRadioEvent(job.control.session, SWLAN_AWDL_CLOCK_CHANGED, job.control.request_id,
                        static_cast<uint16_t>(-error), sample.tsf_us);
     }
-    if (gCount || gTxCount || gCancelCount || gDrainPending || gVerifyState || gScheduleUpdatePending)
-        switch_wlan_a3_schedule_work();
+    scheduleWorkIfPending();
 }
 
 static void onControlJobDone(int error, const switch_a3_reply &reply, uint64_t, uint64_t, void *)
@@ -473,8 +464,7 @@ static void onControlJobDone(int error, const switch_a3_reply &reply, uint64_t, 
                        job.control.request_id, static_cast<uint16_t>(-(error ? error : snapshotFault)), reply.tsf);
     if (txReady)
         txReady(txReadyContext);
-    if (gCount || gTxCount || gCancelCount || gDrainPending || gVerifyState || gScheduleUpdatePending)
-        switch_wlan_a3_schedule_work();
+    scheduleWorkIfPending();
 }
 
 static bool finishDrainRetire(uint32_t session)
@@ -541,25 +531,26 @@ static void onDrainCheckDone(int error, const switch_a3_reply &reply, uint64_t, 
             applySnapshot(reply);
         finishDrainRetire(session);
     }
-    if (gCount || gTxCount || gCancelCount || gDrainPending || gVerifyState || gScheduleUpdatePending)
-        switch_wlan_a3_schedule_work();
+    scheduleWorkIfPending();
+}
+
+static void dispatchCancelEvent()
+{
+    const swlan_awdl_event event = gCancelled[--gCancelCount];
+    if (gAttached && event.generation == gSession)
+        switch_wlan_a3_notify(&event);
 }
 
 void work()
 {
-    while (gCancelCount) {
-        const swlan_awdl_event event = gCancelled[--gCancelCount];
-        if (gAttached && event.generation == gSession)
-            switch_wlan_a3_notify(&event);
-    }
+    while (gCancelCount)
+        dispatchCancelEvent();
     if (gControlInFlight)
         return;
 
-    while (gCount || gTxCount || gCancelCount || gDrainPending || gVerifyState || gScheduleUpdatePending) {
+    while (hasPendingWork()) {
         if (gCancelCount) {
-            const swlan_awdl_event event = gCancelled[--gCancelCount];
-            if (gAttached && event.generation == gSession)
-                switch_wlan_a3_notify(&event);
+            dispatchCancelEvent();
             continue;
         }
         if (gVerifyState && !gCount && (!gDrainPending || gDrainDeadlineNs != kDrainExpired)) {

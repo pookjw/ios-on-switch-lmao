@@ -39,9 +39,7 @@ void armDeadlineTimer(IOTimerEventSource *timer, uint64_t deadlineNs)
         timer->wakeAtTime(mach_absolute_time());
         return;
     }
-    AbsoluteTime abstime = 0;
-    nanoseconds_to_absolutetime(deadlineNs, &abstime);
-    timer->wakeAtTime(abstime);
+    timer->wakeAtTime(switch_abs_from_ns(deadlineNs));
 }
 
 }  // namespace
@@ -307,45 +305,14 @@ void SwitchWLAN::awdlOpenAsync(swlan_awdl_open_done_fn done, void *ctx)
         done(immediateErr, immediateCaps, ctx);
 }
 
-void SwitchWLAN::awdlClose()
-{
-    const bool a3 = switch_wlan_a3_radio_present();
-    bool wasActive = false;
-    locked([&] {
-        if (a3)
-            switch_wlan_a3_radio_close();
-        const bool wasOpen = awdlOpen_;
-        wasActive = awdlActive_ || __atomic_exchange_n(&gSwitchWlanAwdlActive, 0u, __ATOMIC_ACQ_REL) != 0u;
-        awdlOpen_ = false;
-        awdlActive_ = false;
-        awdlIfidx_ = awdlBssidx_ = -1;
-        if (up_)
-            mb_.awdlClose();
-        if (wasOpen || wasActive) {
-            if (wasOpen && !a3)
-                awdlEventMaskChanged_ = true;
-            if (wasActive)
-                awdlMpcChanged_ = true;
-            triggerDispatch();
-        }
-    });
-    if (wasActive)
-        switch_bluetooth_awdl_changed();
-}
-
 void SwitchWLAN::awdlVarAsync(bool set, uint8_t ifidx, const char *name, const void *in, size_t inLength,
                               size_t outLength, swlan_awdl_var_done_fn done, void *ctx)
 {
-    uint8_t request[1518];
-    const size_t nameLength = strlen(name) + 1;
-    if (nameLength + inLength > sizeof(request)) {
+    if (strlen(name) + 1 + inLength > 1518) {
         if (done)
             done(-EMSGSIZE, nullptr, 0, ctx);
         return;
     }
-    memcpy(request, name, nameLength);
-    if (inLength && in)
-        memcpy(request + nameLength, in, inLength);
     auto *wrap = static_cast<AwdlVarCtx *>(IOMallocZeroData(sizeof(AwdlVarCtx)));
     if (!wrap) {
         if (done)
@@ -358,8 +325,8 @@ void SwitchWLAN::awdlVarAsync(bool set, uint8_t ifidx, const char *name, const v
     wrap->ifidx = ifidx;
     strlcpy(wrap->name, name, sizeof(wrap->name));
     locked([&] {
-        ioctlAsync(
-            ifidx, set ? WLC_SET_VAR : WLC_GET_VAR, request, nameLength + inLength, set ? 0 : outLength,
+        varAsync(
+            ifidx, set ? WLC_SET_VAR : WLC_GET_VAR, name, in, inLength, set ? 0 : outLength,
             [](SwitchWLAN *s, bool ok, int16_t fw, const uint8_t *reply, size_t replyLen, uint64_t, uint64_t,
                void *arg) {
                 auto *c = static_cast<AwdlVarCtx *>(arg);
@@ -573,11 +540,6 @@ extern "C" void switch_wlan_set_events(const struct swlan_events *events)
         gSwitchWlanDriver->setEvents(events);
 }
 
-extern "C" int switch_wlan_scan(const uint8_t *ssid, size_t ssid_len)
-{
-    return gSwitchWlanDriver ? gSwitchWlanDriver->requestScan(ssid, ssid_len) : -1;
-}
-
 extern "C" int switch_wlan_scan_ex(const uint8_t *ssid, size_t ssid_len, const uint16_t *channels, size_t channel_count,
                                    uint32_t dwell_ms)
 {
@@ -634,11 +596,6 @@ extern "C" void switch_wlan_disconnect(void)
 extern "C" int switch_wlan_power(int on)
 {
     return gSwitchWlanDriver ? gSwitchWlanDriver->requestPower(on != 0) : -1;
-}
-
-extern "C" int switch_wlan_tx(const uint8_t *eth, size_t length)
-{
-    return gSwitchWlanDriver ? gSwitchWlanDriver->transmit(eth, length) : -1;
 }
 
 extern "C" unsigned switch_wlan_tx_room(void)
@@ -704,15 +661,6 @@ extern "C" void switch_wlan_host_ipv6(const uint8_t (*ips)[16], unsigned count)
 {
     if (gSwitchWlanDriver)
         gSwitchWlanDriver->setHostIpv6(ips, count);
-}
-
-extern "C" void switch_wlan_counters(char *text, size_t size)
-{
-    if (gSwitchWlanDriver) {
-        gSwitchWlanDriver->counters(text, size);
-    } else if (size) {
-        text[0] = 0;
-    }
 }
 
 extern "C" void swlan_radio_run(swlan_radio_work_fn fn, void *ctx)
@@ -803,11 +751,6 @@ extern "C" int swlan_awdl_tx(const struct swlan_tx_req *req)
     return switch_wlan_a3_radio_present() ? switch_wlan_a3_radio_tx(req) : -EOPNOTSUPP;
 }
 
-extern "C" int swlan_awdl_tx_eth(swlan_tx_copy_fn copy, void *ctx, size_t len)
-{
-    return switch_wlan_a3_radio_tx_eth(copy, ctx, len);
-}
-
 extern "C" unsigned swlan_awdl_tx_eth_batch(swlan_tx_batch_next_fn next, void *ctx, unsigned max)
 {
     return switch_wlan_a3_radio_tx_eth_batch(next, ctx, max);
@@ -856,12 +799,6 @@ extern "C" int swlan_awdl_query(const struct swlan_awdl_caps **caps_out)
     return gSwitchWlanDriver ? gSwitchWlanDriver->awdlQuery(caps_out) : -EAGAIN;
 }
 
-extern "C" void swlan_awdl_close(void)
-{
-    if (gSwitchWlanDriver)
-        gSwitchWlanDriver->awdlClose();
-}
-
 extern "C" int swlan_awdl_fw_events(swlan_fw_event_fn fn, void *ctx)
 {
     if (!gSwitchWlanDriver || !fn)
@@ -891,11 +828,6 @@ extern "C" int swlan_awdl_eth_tx(const uint8_t *eth, size_t len)
     return gSwitchWlanDriver ? gSwitchWlanDriver->awdlTransmit(eth, len) : -ENXIO;
 }
 
-extern "C" int switch_wlan_d11n(void)
-{
-    return gSwitchWlanDriver ? gSwitchWlanDriver->awdlD11n() : 0;
-}
-
 extern "C" void switch_wlan_wow_set(int enabled, uint32_t wake_flags)
 {
     if (gSwitchWlanDriver)
@@ -917,4 +849,10 @@ extern "C" void switch_wlan_resume(void)
 {
     if (gSwitchWlanDriver)
         gSwitchWlanDriver->systemWake();
+}
+
+extern "C" void switch_wlan_shutdown(void)
+{
+    if (gSwitchWlanDriver)
+        gSwitchWlanDriver->systemShutdown();
 }

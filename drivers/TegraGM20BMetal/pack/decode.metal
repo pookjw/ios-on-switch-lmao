@@ -65,29 +65,36 @@ static gm20b::decode::Texel astcTexelAt(Out in, constant DecodeStep &s, device c
     return gm20b::decode::astcTexel(b, int(s.blockW), int(s.blockH), int(lx), int(ly), int(s.form));
 }
 
+template <int Mode>
+static inline uint4 packAstcTexel(gm20b::decode::Texel t)
+{
+    if (Mode == 0)
+        return uint4(t.r | t.g << 8 | t.b << 16 | t.a << 24, 0, 0, 0);
+    if (Mode == 1)
+        return uint4(gm20b::decode::unorm12To16(t.r), gm20b::decode::unorm12To16(t.g),
+                     gm20b::decode::unorm12To16(t.b), gm20b::decode::unorm12To16(t.a));
+    return uint4(t.r, t.g, t.b, t.a);
+}
+
 // sRGB 4x2 and 8x4: the 8-bit codes, into RGBA8Unorm_sRGB's words viewed as R32Uint
 fragment uint decode_astc_unorm8_frag(Out in [[stage_in]], constant DecodeStep &s [[buffer(0)]],
                                       device const uint *words [[buffer(1)]])
 {
-    const gm20b::decode::Texel t = astcTexelAt(in, s, words);
-    return t.r | t.g << 8 | t.b << 16 | t.a << 24;
+    return packAstcTexel<0>(astcTexelAt(in, s, words)).x;
 }
 
 // Linear 4x2 and 8x4: Apple's 12-bit k / 4095 as its nearest 16-bit code, into RGBA16Unorm's words viewed as RGBA16Uint
 fragment uint4 decode_astc_unorm16_frag(Out in [[stage_in]], constant DecodeStep &s [[buffer(0)]],
                                         device const uint *words [[buffer(1)]])
 {
-    const gm20b::decode::Texel t = astcTexelAt(in, s, words);
-    return uint4(gm20b::decode::unorm12To16(t.r), gm20b::decode::unorm12To16(t.g), gm20b::decode::unorm12To16(t.b),
-                 gm20b::decode::unorm12To16(t.a));
+    return packAstcTexel<1>(astcTexelAt(in, s, words));
 }
 
 // HDR: the half bits, into RGBA16Float's words viewed as RGBA16Uint
 fragment uint4 decode_astc_half_frag(Out in [[stage_in]], constant DecodeStep &s [[buffer(0)]],
                                      device const uint *words [[buffer(1)]])
 {
-    const gm20b::decode::Texel t = astcTexelAt(in, s, words);
-    return uint4(t.r, t.g, t.b, t.a);
+    return packAstcTexel<2>(astcTexelAt(in, s, words));
 }
 
 // PVRTC: the whole level's blocks in rows (a blit's MTLBlitOptionRowLinearPVRTC order), into RGBA8Unorm's or its sRGB
@@ -116,10 +123,9 @@ static gm20b::decode::Words2 blockAt(PvrtcTile t, int x, int y)
     return t.blocks[y * 10 + x];
 }
 
-// One thread decodes one ASTC block once and writes all of its texels within the clamped region.
-kernel void decode_astc_unorm8_comp(texture2d<uint, access::write> out [[texture(0)]],
-                                    constant DecodeComputeStep &cs [[buffer(0)]],
-                                    device const uint *words [[buffer(1)]], uint2 gid [[thread_position_in_grid]])
+template <int Mode>
+static inline void decodeAstcComp(texture2d<uint, access::write> out, constant DecodeComputeStep &cs,
+                                  device const uint *words, uint2 gid)
 {
     const DecodeStep s = cs.step;
     const uint ox = s.x + gid.x * s.blockW, oy = s.y + gid.y * s.blockH;
@@ -131,52 +137,31 @@ kernel void decode_astc_unorm8_comp(texture2d<uint, access::write> out [[texture
     const gm20b::decode::AstcBlock blk = gm20b::decode::astcPrepareBlock(b, int(s.blockW), int(s.blockH), int(s.form));
     const uint w = min(s.blockW, xEnd - ox), h = min(s.blockH, yEnd - oy);
     for (uint ly = 0; ly < h; ++ly)
-        for (uint lx = 0; lx < w; ++lx) {
-            const gm20b::decode::Texel t = gm20b::decode::astcBlockTexel(blk, int(lx), int(ly), int(s.form));
-            out.write(uint4(t.r | t.g << 8 | t.b << 16 | t.a << 24, 0, 0, 0), uint2(ox + lx, oy + ly));
-        }
+        for (uint lx = 0; lx < w; ++lx)
+            out.write(packAstcTexel<Mode>(gm20b::decode::astcBlockTexel(blk, int(lx), int(ly), int(s.form))),
+                      uint2(ox + lx, oy + ly));
+}
+
+// One thread decodes one ASTC block once and writes all of its texels within the clamped region.
+kernel void decode_astc_unorm8_comp(texture2d<uint, access::write> out [[texture(0)]],
+                                    constant DecodeComputeStep &cs [[buffer(0)]],
+                                    device const uint *words [[buffer(1)]], uint2 gid [[thread_position_in_grid]])
+{
+    decodeAstcComp<0>(out, cs, words, gid);
 }
 
 kernel void decode_astc_unorm16_comp(texture2d<uint, access::write> out [[texture(0)]],
                                      constant DecodeComputeStep &cs [[buffer(0)]],
                                      device const uint *words [[buffer(1)]], uint2 gid [[thread_position_in_grid]])
 {
-    const DecodeStep s = cs.step;
-    const uint ox = s.x + gid.x * s.blockW, oy = s.y + gid.y * s.blockH;
-    const uint xEnd = s.x + cs.width, yEnd = s.y + cs.height;
-    if (ox >= xEnd || oy >= yEnd)
-        return;
-    const uint at = (s.first + gid.y * s.rowBytes + (gid.x << 4)) >> 2;
-    const gm20b::decode::Words4 b = {words[at], words[at + 1], words[at + 2], words[at + 3]};
-    const gm20b::decode::AstcBlock blk = gm20b::decode::astcPrepareBlock(b, int(s.blockW), int(s.blockH), int(s.form));
-    const uint w = min(s.blockW, xEnd - ox), h = min(s.blockH, yEnd - oy);
-    for (uint ly = 0; ly < h; ++ly)
-        for (uint lx = 0; lx < w; ++lx) {
-            const gm20b::decode::Texel t = gm20b::decode::astcBlockTexel(blk, int(lx), int(ly), int(s.form));
-            out.write(uint4(gm20b::decode::unorm12To16(t.r), gm20b::decode::unorm12To16(t.g),
-                            gm20b::decode::unorm12To16(t.b), gm20b::decode::unorm12To16(t.a)),
-                      uint2(ox + lx, oy + ly));
-        }
+    decodeAstcComp<1>(out, cs, words, gid);
 }
 
 kernel void decode_astc_half_comp(texture2d<uint, access::write> out [[texture(0)]],
                                   constant DecodeComputeStep &cs [[buffer(0)]],
                                   device const uint *words [[buffer(1)]], uint2 gid [[thread_position_in_grid]])
 {
-    const DecodeStep s = cs.step;
-    const uint ox = s.x + gid.x * s.blockW, oy = s.y + gid.y * s.blockH;
-    const uint xEnd = s.x + cs.width, yEnd = s.y + cs.height;
-    if (ox >= xEnd || oy >= yEnd)
-        return;
-    const uint at = (s.first + gid.y * s.rowBytes + (gid.x << 4)) >> 2;
-    const gm20b::decode::Words4 b = {words[at], words[at + 1], words[at + 2], words[at + 3]};
-    const gm20b::decode::AstcBlock blk = gm20b::decode::astcPrepareBlock(b, int(s.blockW), int(s.blockH), int(s.form));
-    const uint w = min(s.blockW, xEnd - ox), h = min(s.blockH, yEnd - oy);
-    for (uint ly = 0; ly < h; ++ly)
-        for (uint lx = 0; lx < w; ++lx) {
-            const gm20b::decode::Texel t = gm20b::decode::astcBlockTexel(blk, int(lx), int(ly), int(s.form));
-            out.write(uint4(t.r, t.g, t.b, t.a), uint2(ox + lx, oy + ly));
-        }
+    decodeAstcComp<2>(out, cs, words, gid);
 }
 
 // 8x8 threadgroup caches the 10x10 neighborhood of PVRTC blocks in threadgroup memory, then each thread decodes one block.

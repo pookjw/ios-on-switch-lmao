@@ -12,6 +12,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread_call.h>
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 #include <os/log.h>
@@ -24,6 +25,9 @@
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "SwitchALSMath.h"
 #include "SwitchBrightness.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchRetainedService.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 #include "TegraPanel.h"
 #endif
@@ -49,6 +53,7 @@ constexpr uint32_t kCondSuspended = 1u << 1;
 constexpr uint32_t kCondSupply = 1u << 2;
 
 constexpr unsigned kSupplyDeadlineMS = 20000;
+constexpr uint32_t kDrainTimeoutMS = 500;
 constexpr unsigned kErrorLimit = 20;
 constexpr unsigned kUnclaimedLimit = 300;
 constexpr uint64_t kOnDemandRefreshMS = 4000;
@@ -68,11 +73,7 @@ template <typename R, typename... A> R vcall(OSObject *object, unsigned slot, A.
 uint64_t msSince(uint64_t then)
 {
     const uint64_t now = mach_absolute_time();
-    if (now <= then)
-        return 0;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(now - then, &ns);
-    return ns / 1000000;
+    return now > then ? switch_abs_to_ms(now - then) : 0;
 }
 
 struct DiagWait {
@@ -146,7 +147,7 @@ void describeSupplies(char *buffer, size_t size, IOLock *lock)
 }
 
 #if DEVELOPMENT || DEBUG
-void describeBus(char *buffer, size_t size, IOLock *lock, const bool *stopping)
+void describeBus(char *buffer, size_t size, IOLock *lock, const bool *stopping, const uint32_t *quiesceCount)
 {
     unsigned sclConfig = 0;
     unsigned sdaConfig = 0;
@@ -162,7 +163,7 @@ void describeBus(char *buffer, size_t size, IOLock *lock, const bool *stopping)
     size_t used = 0;
     unsigned found = 0;
     for (uint8_t addr = 0x08; addr <= 0x77; ++addr) {
-        if (__atomic_load_n(stopping, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(quiesceCount, __ATOMIC_ACQUIRE) != 0u)
             break;
         uint8_t byte = 0;
         if (diagSubmitI2c(kBus, addr, nullptr, 0, &byte, 1, lock) != TEGRA_I2C_OK)
@@ -224,6 +225,7 @@ class SwitchALS : public IOService {
     // Written by callers off-workloop, consumed on this work loop.
     uint32_t desiredConditions = kCondLit;
     uint32_t requestedSampleUS = 0;
+    uint32_t quiesceCount = 0;
     bool intervalDirty = false;
     bool oneShotRequested = false;
     bool stopping = false;
@@ -235,6 +237,7 @@ class SwitchALS : public IOService {
     uint8_t partId = 0;
     uint8_t pendingNextGain = 0;
     IoOp ioOp = IoOp::None;
+    uint32_t ioDoneSeq = 0;
     bool ioInFlight = false;
     bool ioCompleted = false;
     int ioStatus = TEGRA_I2C_OK;
@@ -289,7 +292,10 @@ class SwitchALS : public IOService {
     static void diagWorker(thread_call_param_t arg, thread_call_param_t);
 
     void kickWorkLoop();
+    void drainKick();
     void processKick();
+    bool quiescing() const;
+    void quiesceCondition(uint32_t bit, bool value);
     void armClock(IOTimerEventSource *sender, uint32_t intervalUS);
     void rearmClock();
 
@@ -337,12 +343,18 @@ public:
 
     void setSuspended(bool on)
     {
-        setCondition(kCondSuspended, on);
+        if (on)
+            quiesceCondition(kCondSuspended, true);
+        else
+            setCondition(kCondSuspended, false);
     }
 
     void setSupply(bool on)
     {
-        setCondition(kCondSupply, on);
+        if (on)
+            setCondition(kCondSupply, true);
+        else
+            quiesceCondition(kCondSupply, false);
     }
 
     bool published() const
@@ -362,63 +374,22 @@ OSDefineMetaClassAndStructors(SwitchALS, IOService)
 
     IOSimpleLock *ensureAlsLock()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOSimpleLock *created = IOSimpleLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gAlsLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return created;
-        IOSimpleLockFree(created);
-        return lock;
+        return switch_lazy_simple_lock(gAlsLock);
     }
 
     IOLock *ensureAlsStartLock()
     {
-        IOLock *lock = __atomic_load_n(&gAlsStartLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOLock *created = IOLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gAlsStartLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return created;
-        IOLockFree(created);
-        return lock;
+        return switch_lazy_lock(gAlsStartLock);
     }
 
     SwitchALS *retainALS()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-        if (!lock)
-            return nullptr;
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_SEQ_CST);
-        if (als)
-            als->retain();
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-        return als;
+        return switch_retained_service_retain<SwitchALS, __ATOMIC_SEQ_CST>(gAlsLock, gALS);
     }
 
     void clearALS(SwitchALS * self)
     {
-        IOSimpleLock *lock = __atomic_load_n(&gAlsLock, __ATOMIC_ACQUIRE);
-        SwitchALS *dropped = nullptr;
-        if (lock) {
-            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-            if (__atomic_load_n(&gALS, __ATOMIC_RELAXED) == self) {
-                __atomic_store_n(&gALS, static_cast<SwitchALS *>(nullptr), __ATOMIC_SEQ_CST);
-                dropped = self;
-            }
-            IOSimpleLockUnlockEnableInterrupt(lock, state);
-        } else {
-            SwitchALS *expected = self;
-            if (__atomic_compare_exchange_n(&gALS, &expected, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-                dropped = self;
-        }
-        if (dropped)
-            dropped->release();
+        switch_retained_service_clear<SwitchALS, __ATOMIC_SEQ_CST>(gAlsLock, gALS, self);
     }
 }  // namespace
 
@@ -450,6 +421,11 @@ void SwitchALS::rearmClock()
     }
 }
 
+bool SwitchALS::quiescing() const
+{
+    return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&quiesceCount, __ATOMIC_ACQUIRE) != 0u;
+}
+
 void SwitchALS::i2cComplete(void *ctx, int status)
 {
     auto *self = static_cast<SwitchALS *>(ctx);
@@ -457,6 +433,8 @@ void SwitchALS::i2cComplete(void *ctx, int status)
         IOLockLock(self->callbackLock);
         __atomic_store_n(&self->ioStatus, status, __ATOMIC_RELEASE);
         __atomic_store_n(&self->ioCompleted, true, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&self->ioDoneSeq, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(self->callbackLock, &self->ioDoneSeq, false);
         if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) && self->kick)
             self->kick->interruptOccurred(nullptr, nullptr, 0);
         IOLockUnlock(self->callbackLock);
@@ -467,7 +445,7 @@ void SwitchALS::i2cComplete(void *ctx, int status)
 void SwitchALS::initWorker(thread_call_param_t arg, thread_call_param_t)
 {
     auto *self = static_cast<SwitchALS *>(arg);
-    const int err = __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) ? TEGRA_I2C_ENOTREADY : tegra_i2c_init(kBus);
+    const int err = self->quiescing() ? TEGRA_I2C_ENOTREADY : tegra_i2c_init(kBus);
     i2cComplete(self, err);
 }
 
@@ -475,18 +453,18 @@ void SwitchALS::diagWorker(thread_call_param_t arg, thread_call_param_t)
 {
     auto *self = static_cast<SwitchALS *>(arg);
     IOLock *waitLock = IOLockAlloc();
-    if (waitLock && !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) {
+    if (waitLock && !self->quiescing()) {
         char line[400] = "";
         describeSupplies(line, sizeof(line), waitLock);
         IOLog("SwitchALS: off: BH1730 on I2C2 0x29 %s: I2C error %d (%s) %u times in a row, LDO6 on for %llu ms; %s\n",
               self->diagIdentified ? "stopped answering" : "never answered", self->diagErr,
               self->diagErr == TEGRA_I2C_ENACK ? "no ACK" : "bus fault", self->diagErrors, self->diagSupplyMs, line);
 #if DEVELOPMENT || DEBUG
-        if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) {
+        if (!self->quiescing()) {
             tegra_i2c_describe(kBus, line, sizeof(line));
             IOLog("SwitchALS: %s\n", line);
-            if (!self->diagIdentified && !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) {
-                describeBus(line, sizeof(line), waitLock, &self->stopping);
+            if (!self->diagIdentified && !self->quiescing()) {
+                describeBus(line, sizeof(line), waitLock, &self->stopping, &self->quiesceCount);
                 IOLog("SwitchALS: probe: %s\n", line);
             }
         }
@@ -898,7 +876,7 @@ void SwitchALS::failed(int err)
     if (++errors < kErrorLimit)
         return;
     giveUp();
-    if (diagScheduled || !diagCall)
+    if (diagScheduled || !diagCall || quiescing())
         return;
     diagScheduled = true;
     diagErr = err;
@@ -971,19 +949,23 @@ void SwitchALS::processKick()
         armClock(clock, next);
 }
 
-void SwitchALS::kickFired(OSObject *owner, IOInterruptEventSource *, int)
+void SwitchALS::drainKick()
 {
-    auto *self = static_cast<SwitchALS *>(owner);
-    if (self->inKick) {
-        self->kickAgain = true;
+    if (inKick) {
+        kickAgain = true;
         return;
     }
-    self->inKick = true;
+    inKick = true;
     do {
-        self->kickAgain = false;
-        self->processKick();
-    } while (self->kickAgain);
-    self->inKick = false;
+        kickAgain = false;
+        processKick();
+    } while (kickAgain);
+    inKick = false;
+}
+
+void SwitchALS::kickFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    static_cast<SwitchALS *>(owner)->drainKick();
 }
 
 void SwitchALS::reportIntervalSet(void *context, const uint8_t *report, size_t length)
@@ -1023,6 +1005,80 @@ void SwitchALS::setCondition(uint32_t bit, bool value)
     else
         __atomic_fetch_and(&desiredConditions, ~bit, __ATOMIC_ACQ_REL);
     kickWorkLoop();
+}
+
+void SwitchALS::quiesceCondition(uint32_t bit, bool value)
+{
+    __atomic_fetch_add(&quiesceCount, 1u, __ATOMIC_ACQ_REL);
+    if (value)
+        __atomic_fetch_or(&desiredConditions, bit, __ATOMIC_ACQ_REL);
+    else
+        __atomic_fetch_and(&desiredConditions, ~bit, __ATOMIC_ACQ_REL);
+
+    struct DrainStep {
+        uint32_t seenSeq = 0;
+        IoOp activeOp = IoOp::None;
+        bool cancelInit = false;
+        bool inFlight = false;
+    };
+
+    auto stepOnLoop = [this](DrainStep &step) {
+        if (!loop)
+            return;
+        loop->runAction(
+            [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchALS *>(owner);
+                auto *st = static_cast<DrainStep *>(arg);
+                if (st->cancelInit && self->ioInFlight && self->ioOp == IoOp::InitBus) {
+                    self->ioInFlight = false;
+                    self->ioOp = IoOp::None;
+                    self->powerDownPending = false;
+                }
+                st->seenSeq = __atomic_load_n(&self->ioDoneSeq, __ATOMIC_ACQUIRE);
+                self->drainKick();
+                st->inFlight = self->ioInFlight;
+                st->activeOp = self->ioOp;
+                return kIOReturnSuccess;
+            },
+            this, &step);
+    };
+
+    DrainStep step = {};
+    stepOnLoop(step);
+    const bool cancelledInit = initCall && thread_call_cancel_wait(initCall);
+    if (cancelledInit)
+        release();
+    if (diagCall && thread_call_cancel_wait(diagCall))
+        release();
+    if (cancelledInit) {
+        step.cancelInit = true;
+        stepOnLoop(step);
+        step.cancelInit = false;
+    }
+
+    uint64_t deadline = 0;
+    if (step.inFlight && loop && callbackLock)
+        clock_interval_to_deadline(kDrainTimeoutMS, kMillisecondScale, &deadline);
+    while (step.inFlight && loop && callbackLock) {
+        bool timedOut = false;
+        IOLockLock(callbackLock);
+        while (__atomic_load_n(&ioDoneSeq, __ATOMIC_ACQUIRE) == step.seenSeq) {
+            if (IOLockSleepDeadline(callbackLock, &ioDoneSeq, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+                __atomic_load_n(&ioDoneSeq, __ATOMIC_ACQUIRE) == step.seenSeq) {
+                timedOut = true;
+                break;
+            }
+        }
+        IOLockUnlock(callbackLock);
+        stepOnLoop(step);
+        if (timedOut) {
+            if (step.inFlight)
+                IOLog("SwitchALS: timed out waiting for I2C2 transfer (op %u) to drain\n",
+                      static_cast<unsigned>(step.activeOp));
+            break;
+        }
+    }
+    __atomic_fetch_sub(&quiesceCount, 1u, __ATOMIC_ACQ_REL);
 }
 
 void SwitchALS::teardownHidAndSources()
@@ -1148,7 +1204,8 @@ extern "C" int switch_als_start(void)
     __atomic_store_n(&gALS, candidate, __ATOMIC_SEQ_CST);
     IOSimpleLockUnlockEnableInterrupt(alsLock, state);
     IOLockUnlock(startLock);
-    candidate->setSupply(__atomic_load_n(&gSupply, __ATOMIC_SEQ_CST));
+    if (__atomic_load_n(&gSupply, __ATOMIC_SEQ_CST))
+        candidate->setSupply(true);
     candidate->release();
     return 0;
 }

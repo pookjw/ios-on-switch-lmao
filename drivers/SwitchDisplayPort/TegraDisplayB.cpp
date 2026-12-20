@@ -323,8 +323,13 @@ void TegraDisplayB::flushEmc()
 void TegraDisplayB::shutdownAsync()
 {
 #if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
+    bool releasePending = false;
+    switch_display_memory_head releaseReq = {};
     if (emcLock) {
         IOLockLock(emcLock);
+        releasePending = emcDirty && emcDesired.peak_bytes_per_second == 0;
+        if (releasePending)
+            releaseReq = emcDesired;
         emcStopping = true;
         emcDirty = false;
         IOLockUnlock(emcLock);
@@ -339,6 +344,8 @@ void TegraDisplayB::shutdownAsync()
         emcLock = nullptr;
     }
     emcStopping = false;
+    if (releasePending)
+        (void)switch_emc_display_memory_reserve(&releaseReq);
 #endif
 }
 
@@ -616,7 +623,7 @@ TegraDisplayB::PollStatus TegraDisplayB::powerDownStep()
 
 void TegraDisplayB::powerDown()
 {
-    if (powerDownBegin() == PollStatus::Done)
+    if (!mcFlushing && powerDownBegin() == PollStatus::Done)
         return;
     while (powerDownStep() == PollStatus::Pending) {
 #if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)

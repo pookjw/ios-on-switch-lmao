@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include <stddef.h>
-#include <stdint.h>
+#include "test_support.h"
 
 extern int switch_bssid_native_attach(void *, void *);
 extern void switch_bssid_native_detach(void *, void *);
@@ -21,12 +20,6 @@ static struct {
     struct switch_bssid_slot slots[64];
     unsigned allocations, frees, writes, invalid;
 } switch_bssid_fixture;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
 
 enum {
     SWITCH_CUBBY = 944,

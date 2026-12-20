@@ -208,6 +208,23 @@ inline void copySides(Push &p, const CopySide &s, const CopySide &d, uint32_t w,
 {
     copyRemapped(p, s, d, w, h, texelRemap(bpp), bpp, stats);
 }
+
+inline void coalesceFree(std::map<uint64_t, uint64_t> &free, uint64_t offset, uint64_t bytes)
+{
+    auto next = free.lower_bound(offset);
+    if (next != free.end() && offset + bytes == next->first) {
+        bytes += next->second;
+        next = free.erase(next);
+    }
+    if (next != free.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == offset) {
+            prev->second += bytes;
+            return;
+        }
+    }
+    free[offset] = bytes;
+}
 }  // namespace
 
 }  // namespace gm20b

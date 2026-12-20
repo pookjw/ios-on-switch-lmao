@@ -98,6 +98,7 @@ template <class Registers> struct Unit {
 void switch_host1x_errors_start(IOWorkLoop *loop, volatile uint8_t *sync);
 // SC7: off before the sync unit powers down, configured and on again once it is back and the channels programmed.
 void switch_host1x_errors_stop();
+void switch_host1x_errors_drain();
 void switch_host1x_errors_resume();
 #endif
 

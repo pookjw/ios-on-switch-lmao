@@ -51,6 +51,44 @@ TEST(GM20BFrameCpuSource, GpuTracepointsAndTheReadsBehindThemAreDebugOnly)
 	EXPECT_GE(calls, 6);
 }
 
+// A --//kernel:recorder kernel without --//bazel:stats_gpu stamps every channel's start and end and logs them into the
+// job ring at the interrupt pass, while nothing else of the statistics runs. High user channels always push start and
+// end stamps via chan_stamps_on(chan), and high_fenced reads them unconditionally so release, default debug, recorder,
+// and stats builds all run the same compositor deadline and hold scheduling.
+TEST(GM20BFrameCpuSource, TheRecorderAloneStampsJobsAndRingsThem)
+{
+	EXPECT_NE(unit("TegraGM20BGpu.h")
+			  .find("#if TGM_STATS || (TGM_DEBUG_PROBES && defined(SWITCH_RECORDER) && "
+				"SWITCH_RECORDER)\n#define TGM_JOB_STAMPS 1"),
+		  std::string::npos);
+	EXPECT_TRUE(Block(unit("gpu_inline.h"), "static inline int chan_stamps_on(")
+			    .has("return stamps_on() || (chan->high && !chan->kernel);"));
+	const std::string exec = unit("gpu_exec.c");
+	EXPECT_NE(exec.find("if (chan_stamps_on(chan)) {\n\t\tconst u64 end_va = chan_stamps_va("),
+		  std::string::npos);
+	EXPECT_NE(exec.find("if (stamps_on())\n\t\tpush_stamp(push, chan_stamps_va(chan, seqno)"),
+		  std::string::npos);
+	EXPECT_NE(exec.find("if (chan_stamps_on(chan)) {\n\t\tpush_stamp(&chan->chan.push,"),
+		  std::string::npos);
+	EXPECT_NE(exec.find("waits = chan->chan.push.cur != acquires_bgn;"), std::string::npos);
+	EXPECT_NE(unit("SwitchGpuChannelCompletion.h")
+			  .find("if (stamps_on())\n\t\tstats_fences(chan);"),
+		  std::string::npos);
+	const std::string fenced = unit("gpu_fenced.h");
+	const size_t ring = fenced.find("#elif TGM_JOB_STAMPS");
+	ASSERT_NE(ring, std::string::npos);
+	EXPECT_NE(fenced.find("switch_gpu_job_ring(chan, s + 1,", ring), std::string::npos);
+	const CodeText high = Block(fenced, "static inline void high_fenced(");
+	EXPECT_FALSE(high.has("stats_on("));
+	EXPECT_TRUE(high.has("end_pt = !chan->kernel && last->end.payload == done ? last->end.ns : "
+			     "now_pt;"));
+	EXPECT_TRUE(high.has("if (!chan->kernel && n && st->start.payload == from + 1)"));
+	// A channel in a reused slot starts its stamp reads at its own first job.
+	EXPECT_NE(
+		unit("gpu_chan.c").find("#if TGM_JOB_STAMPS\n\tchan->stat_done = chan->submitted;"),
+		std::string::npos);
+}
+
 // A pass wakes a thread on the global word only while one sleeps there, and moves a sequence it alone writes.
 TEST(GM20BFrameCpuSource, ThePassWakesTheGlobalWordOnlyForASleeper)
 {

@@ -180,7 +180,8 @@ int switch_gpu_clock_ceiling(uint32_t requested_khz, uint32_t *applied_khz)
 void switch_gpu_power_policy(uint32_t max_khz, int boost_allowed, int gpu_temp_c)
 {
 	__atomic_store_n(&tgm_power_policy.policy_max_khz, max_khz, __ATOMIC_RELEASE);
-	__atomic_store_n(&tgm_power_policy.boost_allowed, boost_allowed ? 1u : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&tgm_power_policy.boost_allowed, boost_allowed ? 1u : 0u,
+			 __ATOMIC_RELEASE);
 	__atomic_store_n(&tgm_power_policy.gpu_temp_c, gpu_temp_c, __ATOMIC_RELEASE);
 	clock_policy_apply();
 }
@@ -243,6 +244,13 @@ int tgm_clock_ceiling_restore(void)
 		result = -EIO;
 	nvxnu_mutex_unlock(tgm_idle.clk);
 	return result;
+}
+
+int tgm_clock_policy_ceiling_khz(void)
+{
+	if (!tgm_idle.clk || !READ_ONCE(tgm_idle.clock_available))
+		return 0;
+	return (int)READ_ONCE(tgm_idle.run_khz);
 }
 
 /* At a wake (gpu_power.c, tgm_gpu.lock held): the idle clock back in use. A GPCPLL that came back off the run rate (another

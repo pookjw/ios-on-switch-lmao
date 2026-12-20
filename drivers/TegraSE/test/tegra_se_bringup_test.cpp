@@ -306,6 +306,97 @@ void forceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset()
     EXPECT_TRUE(forceOnly(&gEngines[0]));
     forceOnly(nullptr);
 }
+void scatterGatherZeroCopyOffloadAndOverlapGuard()
+{
+    ASSERT_TRUE(se_model::finishes([] {
+        seThread(nullptr, THREAD_AWAKENED);
+    }));
+    ASSERT_TRUE(gReady);
+    gAlg[CBC].on = true;
+    EXPECT_EQ(tegra_se_aes_min_bytes(TEGRA_SE_CBC), kBulk);
+
+    switch_dma_buffer inA, inB, outA, outB;
+    ASSERT_TRUE(switch_dma_alloc(&inA, 4096, 0, 0));
+    ASSERT_TRUE(switch_dma_alloc(&inB, 4096, 0, 0));
+    ASSERT_TRUE(switch_dma_alloc(&outA, 4096, 0, 0));
+    ASSERT_TRUE(switch_dma_alloc(&outB, 4096, 0, 0));
+    memset(inA.va, 0x31, 4096);
+    memset(inB.va, 0x42, 4096);
+    uint8_t expectedIv[16];
+    for (unsigned i = 0; i < 16; ++i)
+        expectedIv[i] = static_cast<uint8_t>(0xc0 + i);
+    memcpy(inB.va + 4096 - 16, expectedIv, 16);
+    se_model::engines[0].fillOut = 0xbb;
+    se_model::engines[1].fillOut = 0xbb;
+
+    const tegra_se_sg_run inRuns[2] = {{inA.va, inA.pa, 4096}, {inB.va, inB.pa, 4096}};
+    const tegra_se_sg_run outRuns[2] = {{outA.va, outA.pa, 4096}, {outB.va, outB.pa, 4096}};
+
+    setForced(0, current_thread());
+    EXPECT_EQ(tegra_se_aes_min_bytes(TEGRA_SE_CBC), 0u);
+    ASSERT_TRUE(forceOnly(&gEngines[0]));
+
+    const unsigned startedBefore = se_model::engines[0].started;
+    uint8_t iv[16] = {};
+    EXPECT_EQ(tegra_se_aes_sg(TEGRA_SE_CBC, false, kKey, 16, iv, inRuns, 2, outRuns, 2, 8192), 0);
+    EXPECT_EQ(se_model::engines[0].started - startedBefore, 1u) << "multi-run SG must execute as one DMA";
+    EXPECT_EQ(memcmp(iv, expectedIv, 16), 0);
+    EXPECT_EQ(outA.va[0], 0xbb);
+    EXPECT_EQ(outB.va[4095], 0xbb);
+    EXPECT_EQ(gSmmuHolds[0], 0);
+
+    // Overlapping physical runs must be rejected cleanly before any DC IVAC runs.
+    static unsigned gOverlapInvalidates;
+    gOverlapInvalidates = 0;
+    gDcacheOpHook = [](const char *op, uintptr_t) {
+        if (strcmp(op, "ivac") == 0)
+            ++gOverlapInvalidates;
+    };
+    EXPECT_EQ(tegra_se_aes_sg(TEGRA_SE_CBC, true, kKey, 16, iv, inRuns, 2, inRuns, 2, 8192), -1);
+    gDcacheOpHook = nullptr;
+    EXPECT_EQ(gOverlapInvalidates, 0u);
+
+    // Output run with non-64-byte alignment or >4 GiB PA must be rejected cleanly.
+    const tegra_se_sg_run badAlign[1] = {{outA.va + 16, outA.pa + 16, 4080}};
+    const tegra_se_sg_run badIn[1] = {{inA.va, inA.pa, 4080}};
+    EXPECT_EQ(tegra_se_aes_sg(TEGRA_SE_CBC, true, kKey, 16, iv, badIn, 1, badAlign, 1, 4080), -1);
+
+    forceOnly(nullptr);
+    setForced(0, nullptr);
+    switch_dma_free(&outB);
+    switch_dma_free(&outA);
+    switch_dma_free(&inB);
+    switch_dma_free(&inA);
+}
+
+void suspendRefusesClaimSkipsBusyEngineIrqDisableAndIsIdempotent()
+{
+    ASSERT_TRUE(se_model::finishes([] {
+        seThread(nullptr, THREAD_AWAKENED);
+    }));
+    ASSERT_TRUE(gReady);
+    ASSERT_TRUE(tegra_se_claim(1, 0x4242, 0));
+
+    suspendEngines(20);
+    EXPECT_FALSE(tegra_se_claim(2, 0x9999, 0));
+    EXPECT_FALSE(gEngines[0].suspended);
+    EXPECT_EQ(gEngines[0].owner, 0x4242u);
+    EXPECT_TRUE(gEngines[1].suspended);
+    EXPECT_EQ(gEngines[1].owner, kOwnerSleep);
+    EXPECT_NE(se_model::log().find("leaving IRQ enabled"), std::string::npos) << se_model::log();
+
+    // Repeat suspend while SE2 is already suspended must be a no-op for SE2.
+    tegra_se_release(1, 0x4242);
+    suspendEngines(20);
+    EXPECT_TRUE(gEngines[0].suspended);
+    EXPECT_TRUE(gEngines[1].suspended);
+
+    tegra_se_resume();
+    EXPECT_FALSE(gEngines[0].suspended);
+    EXPECT_FALSE(gEngines[1].suspended);
+    EXPECT_TRUE(tegra_se_claim(1, 0x4242, 0));
+    tegra_se_release(1, 0x4242);
+}
 }  // namespace
 
 TEST(TegraSEBringUp, BootPreallocatesBoundedBounceBuffersAndSkipsDigestHook)
@@ -326,4 +417,13 @@ TEST(TegraSEBringUp, LateIrqAtDeadlineDoesNotPanic)
 TEST(TegraSEBringUp, ForceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset)
 {
     switch_ios::test::ExpectPassesInFreshProcess(forceOnlyRefusesWhileSleepingAndResumeOrdersCarSourceBeforeReset);
+}
+TEST(TegraSEBringUp, ScatterGatherZeroCopyOffloadAndOverlapGuard)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(scatterGatherZeroCopyOffloadAndOverlapGuard);
+}
+
+TEST(TegraSEBringUp, SuspendRefusesClaimSkipsBusyEngineIrqDisableAndIsIdempotent)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(suspendRefusesClaimSkipsBusyEngineIrqDisableAndIsIdempotent);
 }

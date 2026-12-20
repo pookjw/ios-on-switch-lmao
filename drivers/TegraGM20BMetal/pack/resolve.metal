@@ -263,28 +263,30 @@ constant uint kUp6[128] = {
     0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u,
     0x00000001u, 0x00000000u};
 
-static uint packed2(uint a, uint b, uint bits, constant uint *up)
+template <uint Bits>
+static uint packedChannel(uint c0, uint c1, uint c2, uint c3, uint n)
 {
-    const uint i = (a << bits) + b;
-    return ((a + b) >> 1) + ((up[i >> 5] >> (i & 31)) & 1u);
+    if (Bits == 1)
+        return n == 2 ? (c0 + c1 + 1u) >> 1 : (c0 + c1 + c2 + c3 + 2u) >> 2;
+    if (n != 2)
+        return (c0 + c1 + c2 + c3 + 1u) >> 2;
+    const uint i = (c0 << Bits) + c1;
+    const uint bit = Bits == 6 ? (kUp6[i >> 5] >> (i & 31)) : (kUp5[i >> 5] >> (i & 31));
+    return ((c0 + c1) >> 1) + (bit & 1u);
 }
 
-// B5G6R5Unorm's and BGR5A1Unorm's channels of `bits` each
-static float4 packedOf(Samples s, uint n, uint2 at, uint4 bits)
+// B5G6R5Unorm's and BGR5A1Unorm's channels of R/G/B/A bits each
+template <uint R, uint G, uint B, uint A>
+static float4 packedOf(Samples s, uint n, uint2 at)
 {
-    const float4 max = float4((uint4(1) << bits) - 1u);
+    const float4 max = float4((uint4(1) << uint4(R, G, B, A)) - 1u);
     uint4 c[4];
     for (uint k = 0; k < n && k < 4; k++)
         c[k] = uint4(rint(s.read(at, k) * max));
-    uint4 out;
-    for (uint ch = 0; ch < 4; ch++) {
-        if (bits[ch] == 1)
-            out[ch] = n == 2 ? (c[0][ch] + c[1][ch] + 1u) >> 1 : (c[0][ch] + c[1][ch] + c[2][ch] + c[3][ch] + 2u) >> 2;
-        else if (n == 2)
-            out[ch] = packed2(c[0][ch], c[1][ch], bits[ch], bits[ch] == 6 ? kUp6 : kUp5);
-        else
-            out[ch] = (c[0][ch] + c[1][ch] + c[2][ch] + c[3][ch] + 1u) >> 2;
-    }
+    const uint4 out = uint4(packedChannel<R>(c[0].x, c[1].x, c[2].x, c[3].x, n),
+                            packedChannel<G>(c[0].y, c[1].y, c[2].y, c[3].y, n),
+                            packedChannel<B>(c[0].z, c[1].z, c[2].z, c[3].z, n),
+                            packedChannel<A>(c[0].w, c[1].w, c[2].w, c[3].w, n));
     return float4(out) / max;
 }
 
@@ -342,12 +344,12 @@ fragment float4 resolve_rgba32f_frag(Out in [[stage_in]], Samples s [[texture(0)
 
 fragment float4 resolve_b5g6r5_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return packedOf(s, n, uint2(in.position.xy), uint4(5, 6, 5, 1));
+    return packedOf<5, 6, 5, 1>(s, n, uint2(in.position.xy));
 }
 
 fragment float4 resolve_bgr5a1_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])
 {
-    return packedOf(s, n, uint2(in.position.xy), uint4(5, 5, 5, 1));
+    return packedOf<5, 5, 5, 1>(s, n, uint2(in.position.xy));
 }
 
 fragment float4 resolve_rgba8_frag(Out in [[stage_in]], Samples s [[texture(0)]], constant uint &n [[buffer(0)]])

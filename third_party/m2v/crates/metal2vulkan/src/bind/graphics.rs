@@ -1949,10 +1949,16 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
     variant.psb_slots = psb_variant(&p.dependencies, &buffers, profile);
     variant.storage_view_slots = storage_view_variant(&p.dependencies, &buffers, profile);
     variant.cross_class = cross_variant(&p.dependencies, &p.interface.slots, shape);
-    variant.srgb_textures = srgb_variant(&p.dependencies, shape, &variant.cross_class);
+    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
+    variant.srgb_textures = srgb_variant(
+        &p.dependencies,
+        shape,
+        &variant.cross_class,
+        !variant.cubic_samplers.is_empty(),
+        profile,
+    );
     variant.ycbcr_textures = ycbcr_variant(&p.dependencies, shape, profile);
     variant.address_maps = address_map_variant(&p.dependencies, shape);
-    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
     variant.anisotropic_samplers = anisotropic_variant(&p.dependencies, shape);
     // A layout the variant newly pulls is read through a `Whole` storage slot, which declares
     // `BufferRangeLimit`: the variant's pipeline would ask for its device address when the bound

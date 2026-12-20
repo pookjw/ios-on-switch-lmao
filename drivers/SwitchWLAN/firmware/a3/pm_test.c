@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "channel.h"
 #include "diagnostic.h"
-#include <stddef.h>
+#include "test_support.h"
 
 static uint32_t switch_wlc[512], switch_cfg[256], switch_pub[64], switch_scb[128], switch_private[160];
 static uint32_t switch_pm[40], switch_scan[8], switch_queue[8], switch_info[8], switch_stats[64], switch_table[8];
@@ -17,28 +17,9 @@ volatile uint32_t switch_pm_test_results[35], switch_pm_test_done, switch_pm_tes
 extern int switch_pm_test_prepare(void *context);
 extern void switch_pm_test_status(void *wlc, void *cfg, void *packet, void *status);
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
+#define switch_zero switch_test_zero
 
-static void switch_zero(void *memory, size_t bytes)
-{
-    uint8_t *out = memory;
-    for (size_t index = 0; index < bytes; ++index)
-        out[index] = 0;
-}
-
-static uint64_t switch_pm_heap[16];
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    if (length > sizeof switch_pm_heap)
-        return NULL;
-    switch_zero(switch_pm_heap, length);
-    return switch_pm_heap;
-}
+SWITCH_A3_DEFINE_SINGLE_HEAP(128)
 
 static void switch_pointer(void *memory, size_t offset, const void *value)
 {

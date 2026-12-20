@@ -22,7 +22,8 @@ using switch_ios::test::CodeText;
 using switch_ios::test::SourceText;
 
 constexpr int kSlot = Display::kSlot0;
-constexpr uint32_t kWinAStart = 0xbc0, kWinAKind = 0xbcb, kWinAHOffset = 0xbc6, kWinAStride = 0xb8a;
+constexpr uint32_t kWinAStart = 0xbc0, kWinAKind = 0xbcb, kWinAHOffset = 0xbc6, kWinAMemfetchControl = 0xbeb,
+                   kWinAStride = 0xb8a;
 
 class CompletionFlip : public testing::Test {
 protected:
@@ -53,8 +54,17 @@ TEST_F(CompletionFlip, TheCompletionWritesWindowAThroughItsOwnApertureOnly)
     const unsigned selectors = d.model.selectorWrites;
     d.model.written.clear();
     d.complete(0);
-    const std::vector<uint32_t> want = {
-        kWinAKind, kWinAStride, kWinAHOffset, kWinAStart, Display::kDcStateControl, Display::kDcStateControl};
+    const std::vector<uint32_t> want = {kWinAKind,
+                                        kWinAStride,
+                                        kWinAHOffset,
+                                        switch_display_cde::wordAddress(switch_display_cde::kWinbufABase,
+                                                                        switch_display_cde::kRegCgSwOvr),
+                                        switch_display_cde::wordAddress(switch_display_cde::kWinbufABase,
+                                                                        switch_display_cde::kRegControl),
+                                        kWinAStart,
+                                        kWinAMemfetchControl,
+                                        Display::kDcStateControl,
+                                        Display::kDcStateControl};
     EXPECT_EQ(d.model.written, want);
     EXPECT_EQ(d.model.selectorWrites, selectors);
     EXPECT_EQ(d.model.assembly[Display::kWinbufStartAddr], d.surfaceAddress(kSlot));
@@ -355,6 +365,26 @@ TEST(CompletionFlipSource, WindowAsOtherWritersWithdrawFirst)
          {"columnScanBusy()", "windowProbeBusy()", "host1xFlipBusy()", "landscapeOn()", "landscapeHoldsKicks()"})
         EXPECT_TRUE(may.has(owner));
     EXPECT_FALSE(Block(flips, "LatchState latchState()").has("windowActive("));
+}
+
+TEST_F(CompletionFlip, CompletionFlipStoresWindowACdeThroughApertureWithoutSelectorWrites)
+{
+    native_planes::CdeState cde = {};
+    cde.control = switch_display_cde::kEnableSurface0;
+    cde.comptagBaseLo = 0x103f0000u;
+    cde.comptagBaseHi = 0u;
+    cde.zbcColor = 0xff112233u;
+    cde.surfaceOffset = 0u;
+    cde.ctbEntry = switch_display_cde::kDefaultCtbPairs;
+    d.completionFlip.arm(kSlot, d.surfaceAddress(kSlot), Display::kBlockSurfaceKind, Display::kBlockLineStride, 0, cde);
+    const unsigned selectors = d.model.selectorWrites;
+    d.model.written.clear();
+    d.complete(0);
+    EXPECT_EQ(d.model.selectorWrites, selectors);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeCgSwOvr], switch_display_cde::kCgEnable);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeComptagBaseLo], 0x103f0000u);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeZbcColor], 0xff112233u);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeControl], switch_display_cde::kEnableSurface0);
 }
 
 }  // namespace

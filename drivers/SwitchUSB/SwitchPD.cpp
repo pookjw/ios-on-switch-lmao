@@ -12,6 +12,7 @@
 // bm92t_power_work, bm92t_check_pdo/bm92t_send_rdo through SwitchBattery/SwitchChargePolicy.h; its msleep()s are
 // one-shot timers here; DR swap, VDMs and the dock's modes are SwitchPDAltMode.cpp's (SwitchPDAltModeHook.h).
 #include "SwitchPDService.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 using namespace switchpd;
 
@@ -48,17 +49,7 @@ IOLock *gPDLock;
 
 IOLock *pdLock()
 {
-    IOLock *lock = __atomic_load_n(&gPDLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gPDLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(gPDLock);
 }
 
 void clearGlobalPD(const SwitchPD *self)
@@ -656,14 +647,7 @@ void SwitchPD::alertFired(OSObject *owner, IOInterruptEventSource *, int)
     auto *self = static_cast<SwitchPD *>(owner);
     if (__atomic_load_n(&self->leaving, __ATOMIC_ACQUIRE))
         return;
-    const uint64_t now = mach_absolute_time();
-    uint64_t elapsedNS = 0;
-    absolutetime_to_nanoseconds(now - self->alertWindow, &elapsedNS);
-    if (elapsedNS > 1000000000ULL) {
-        self->alertWindow = now;
-        self->alertCount = 0;
-    }
-    if (++self->alertCount > kAlertBurst) {
+    if (switch_burst_window_hit(&self->alertBurst, mach_absolute_time(), 1000000000ULL, kAlertBurst, nullptr)) {
         self->stopEvents();
         return;
     }
@@ -697,7 +681,7 @@ void SwitchPD::stopEvents()
     endNegotiation();  // no events: no contract can be followed, so none stays published
     switch_pd_alt_leave();
     IOLog("SwitchPD: BM92T36 ALERT (PK4) fired %u times in 1 s, turned off (port sink-only until reboot): %s\n",
-          alertCount, pin);
+          alertBurst.count, pin);
     if (phase == SWITCH_PD_SOURCE) {
         enter(SWITCH_PD_SINK, "not sourcing: no PD events");
     } else {
@@ -710,10 +694,6 @@ void SwitchPD::stopEvents()
 void SwitchPD::stop(IOService *provider)
 {
     clearGlobalPD(this);
-    if (exitNotifier) {
-        exitNotifier->remove();
-        exitNotifier = nullptr;
-    }
     if (loop) {
         loop->runAction(
             [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -770,10 +750,6 @@ void SwitchPD::stop(IOService *provider)
 void SwitchPD::free()
 {
     clearGlobalPD(this);
-    if (exitNotifier) {
-        exitNotifier->remove();
-        exitNotifier = nullptr;
-    }
     if (loop) {
         if (!altStopped) {
             switch_pd_alt_stop();
@@ -962,7 +938,6 @@ SwitchPD *startPD()
         if (pd->begin(type, revision, config, turnedOff)) {
             pd->setName("SwitchPD");
             pd->registerService();
-            pd->watchForExit();
             ok = true;
             IOLog("SwitchPD: started (BM92T36 firmware type %#x revision %#x, CONFIG1 %#x%s)\n", type, revision, config,
                   turnedOff ? ": source switches were on, now off" : "");

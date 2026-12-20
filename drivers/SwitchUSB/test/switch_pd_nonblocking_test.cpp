@@ -481,6 +481,19 @@ TEST_F(SwitchPdNonblockingTest, DoubleLeaveRestoresHardwareOnce)
     EXPECT_EQ(hw.altLeaves, altLeavesBefore + 1);
 }
 
+TEST_F(SwitchPdNonblockingTest, LeaveKeepsSourceSwitchesOffEvenWhenFoundOn)
+{
+    hw.config1 = 0x0000;  // SPDSRC12_ON as found from a prior boot
+    hw.config2 = 0x0001;
+    startController(true);
+    EXPECT_EQ((hw.config1 & switchpd::CONFIG1_SPDSRC_MASK) >> switchpd::CONFIG1_SPDSRC_SHIFT, switchpd::SPDSRC12_ON);
+
+    pd->shutdown();
+    EXPECT_EQ((hw.config1 & switchpd::CONFIG1_SPDSRC_MASK) >> switchpd::CONFIG1_SPDSRC_SHIFT, switchpd::SPDSRC12_OFF)
+        << "SwitchPD::leave() must never restore SPDSRC12_ON during shutdown";
+    EXPECT_EQ(hw.config2 & switchpd::CONFIG2_PR_SWAP_MASK, 0x0001u);
+}
+
 TEST_F(SwitchPdNonblockingTest, StopDisablesAlertCancelsTimersAndStopsAltMode)
 {
     startController(true);

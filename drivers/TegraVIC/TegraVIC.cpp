@@ -282,19 +282,8 @@ void mbistWorkaround()
 bool powerUp(bool *wasOn, char *line, size_t size)
 {
     const uint32_t source = switch_engine_clock_source(SWITCH_ENGINE_BUS_C2, &gClockKHz);
-    switch_car_write(CLK_SOURCE_VIC, switch_engine_vic_source(source) | VIC_DIV_1);
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn)) {
-        snprintf(line, size,
-                 "V1 FAIL partition %u did not come up (PWRGATE_TOGGLE %#x STATUS %#x REMOVE_CLAMPING_CMD %#x "
-                 "CLAMP_STATUS %#x CLK_OUT_ENB_X %#x RST_DEVICES_X %#x)",
-                 kPartition, switch_pmc_read(PWRGATE_TOGGLE), switch_pmc_read(PWRGATE_STATUS),
-                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_X),
-                 switch_car_read(RST_DEVICES_X));
-        return false;
-    }
-    return true;
+    return switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_VIC, switch_engine_vic_source(source) | VIC_DIV_1,
+                                        gVic, nullptr, 0, "V1", CLK_OUT_ENB_X, RST_DEVICES_X, "X", line, size);
 }
 
 // vic_boot's clock gating, then falcon_boot minus its final idle poll: that the firmware runs is shown by V2's OP_DONE
@@ -536,7 +525,7 @@ void bringUp(void *, wait_result_t)
         return;
     }
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_VIC, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     tegra_vic_publish();  // a FAIL line is its own; the engine stays up, unused
 }
@@ -705,12 +694,7 @@ IOLock *switch_vic_power_lock()
 
 bool switch_vic_power_hold()
 {
-    gGate.platform().lock();
-    const bool powered = gGate.powered();
-    if (powered)
-        gGate.holdLocked();
-    gGate.platform().unlock();
-    return powered;
+    return gGate.holdIfPowered();
 }
 
 void switch_vic_power_release()
@@ -807,13 +791,5 @@ extern "C" void switch_vic_power_lost(void)
 extern "C" int tegra_vic_probe(void)
 {
     static volatile int started;
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraVIC: could not start the bring-up thread\n");
-        return -1;
-    }
-    thread_deallocate(thread);
-    return 0;
+    return switch_engine_probe_start(&started, bringUp, "TegraVIC");
 }

@@ -29,6 +29,9 @@ enum SwitchHIDKind : unsigned {
     kSwitchHIDOrientation = 5,
     kSwitchHIDTemperature = 6,  // switch_hid_create_temperature only
     kSwitchHIDDeviceMotion = 7,
+#if DEVELOPMENT || DEBUG
+    kSwitchHIDKeyboard = 8,
+#endif
 };
 
 // Touch screen, report ID 1: ten finger slots, slot n always carries contact n. Coordinates are panel pixels in

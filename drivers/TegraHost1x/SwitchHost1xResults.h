@@ -474,6 +474,22 @@ public:
         return result == 1 ? 0 : result;
     }
 
+    static constexpr switch_gpu_backing_engine engineOps(uint32_t alignment = 64)
+    {
+        return {status, wait, retain, release, alignment};
+    }
+
+    template <class Queue> static int waitLegacyFence(IOLock *lock, const Queue &queue, uint32_t fence)
+    {
+        if (!lock)
+            return -19;
+        uint64_t sequence = 0;
+        IOLockLock(lock);
+        const bool valid = queue.legacySequence(fence, &sequence);
+        IOLockUnlock(lock);
+        return valid ? waitLegacy(sequence) : -22;
+    }
+
     class Reservation {
     public:
         Reservation() = default;

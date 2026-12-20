@@ -36,7 +36,6 @@ kernel_driver(
     name = "SwitchBluetooth",
     srcs = [
         "SwitchBluetooth.cpp",
-        "SwitchBluetoothWorkSignal.cpp",
     ],
     copts = [
         "-iquote",
@@ -47,10 +46,14 @@ kernel_driver(
         "drivers/SwitchSuspend",
         "drivers/TegraAPBDMA",
         "drivers/TegraGPIO",
+        "kits/SwitchBootArgs",
         "kits/SwitchDMA",
         "kits/SwitchDT",
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
+        "kits/SwitchTime",
     ],
 )
 

@@ -24,10 +24,12 @@ host_shims(
         "IOKit/IOTimerEventSource.h",
         "IOKit/IOWorkLoop.h",
         "kern/clock.h",
+        "kern/sched_prim.h",
         "kern/thread_call.h",
         "pexpert/pexpert.h",
     ],
     stubs = "switch_als_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
@@ -41,13 +43,19 @@ host_library(
         "//drivers/TegraI2C:TegraI2C.h",
         "//kits/SwitchCAR:SwitchPMC.h",
         "//kits/SwitchRefusal:SwitchRefusal.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 
 host_test(
     name = "switch_als_test",
     srcs = ["switch_als_test.cpp"],
-    additional_compiler_inputs = ["//drivers/SwitchBrightness:SwitchALS.cpp"],
+    additional_compiler_inputs = [
+        "//drivers/SwitchBrightness:SwitchALS.cpp",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchLock:SwitchLazySimpleLock.h",
+        "//kits/SwitchLock:SwitchRetainedService.h",
+    ],
     copts = [
         "-DDEVELOPMENT=1",
         "-DSWITCH_IPSW_KIND_21H461=1",

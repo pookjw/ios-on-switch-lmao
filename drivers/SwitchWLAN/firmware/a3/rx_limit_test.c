@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "rx.h"
 #include "diagnostic.h"
+#include "test_support.h"
 
 struct switch_a3_packet {
     uint32_t private_words[2];
@@ -39,12 +40,6 @@ volatile uint32_t switch_rx_limit_test_results[3], switch_rx_limit_test_done;
 static struct switch_a3_packet switch_linear_packet;
 static uint8_t switch_linear_bytes[128];
 static uint32_t switch_linear_enabled, switch_exports;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {

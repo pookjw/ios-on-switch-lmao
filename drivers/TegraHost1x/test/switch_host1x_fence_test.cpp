@@ -26,52 +26,11 @@ extern "C" bool switch_vic_host1x_cancelled(uint32_t, uint32_t)
 extern "C" void switch_gpu_bridge_gate_close(void)
 {}
 
-// No stream here waits on a GPU bridge.
-extern "C" void switch_gpu_bridge_syncpoint(const switch_gpu_bridge *, uint32_t *syncpoint, uint32_t *threshold)
-{
-    *syncpoint = *threshold = 0;
-}
-
-extern "C" int switch_gpu_bridge_status(const switch_gpu_bridge *)
-{
-    return 1;
-}
-
-extern "C" void switch_gpu_bridge_release(switch_gpu_bridge **bridge)
-{
-    *bridge = nullptr;
-}
-
-extern "C" int switch_gpu_bridge_failed(const switch_gpu_bridge *)
-{
-    return 0;
-}
-
-extern "C" int switch_gpu_bridge_why(const switch_gpu_bridge *)
-{
-    return 0;
-}
-
-extern "C" int switch_gpu_bridge_source_failure(const switch_gpu_bridge *)
-{
-    return 0;
-}
-
-extern "C" int switch_gpu_backing_token_status(const switch_gpu_backing_token *)
-{
-    return 1;
-}
-
-extern "C" int switch_gpu_backing_token_physical_status(const switch_gpu_backing_token *, int)
-{
-    return 0;
-}
+#include "kits/SwitchEngineIO/test/switch_engine_gpu_noop_stubs.h"
 
 namespace {
 alignas(16384) uint8_t gHostRegisters[kHost1xSize];
 alignas(4096) uint8_t gMcRegisters[0x1000];
-alignas(4096) uint8_t gChannelBuffers[2 * TEGRA_HOST1X_CHANNELS][SWITCH_HOST1X_ARENA_WORDS * 4];
-uint32_t gChannelAllocated;
 
 uint32_t &reg(uint32_t offset)
 {
@@ -137,79 +96,7 @@ uint32_t &disabled(uint32_t id)
 }
 }  // namespace
 
-extern "C" uintptr_t ml_io_map(uintptr_t pa, uintptr_t)
-{
-    return reinterpret_cast<uintptr_t>(pa == kHost1xPA ? gHostRegisters : gMcRegisters);
-}
-
-extern "C" bool switch_car_clock_enabled(unsigned)
-{
-    return true;
-}
-
-extern "C" bool switch_car_reset_asserted(unsigned)
-{
-    return false;
-}
-
-extern "C" uint32_t switch_car_read(uint32_t)
-{
-    return SOURCE_PLLP | HOST1X_DIV_2_5;
-}
-
-extern "C" void switch_car_write(uint32_t, uint32_t)
-{}
-
-extern "C" void switch_car_clock_enable(unsigned)
-{}
-
-extern "C" void switch_car_reset_deassert(unsigned)
-{}
-
-// SwitchHost1xSmmu.cpp's: the register file has no SMMU behind it.
-bool switch_host1x_channels_confine(char *line, size_t size)
-{
-    snprintf(line, size, "no SMMU in the host test");
-    return false;
-}
-
-bool switch_host1x_channels_confine_channel(const switch_dma_buffer *, const switch_dma_buffer *)
-{
-    return true;
-}
-
-extern "C" void tegra_mc_hot_reset(uint32_t, uint32_t, bool)
-{}
-
-bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBits)
-{
-    if (gChannelAllocated == 2 * TEGRA_HOST1X_CHANNELS || size > sizeof(gChannelBuffers[0]))
-        return false;
-    out->va = gChannelBuffers[gChannelAllocated++];
-    out->pa = 0x80000000u + gChannelAllocated * 0x10000u;
-    out->size = size;
-    return true;
-}
-
-void switch_dma_free(switch_dma_buffer *buffer)
-{
-    if (buffer)
-        *buffer = {};
-}
-
-IOService *switch_interrupt_nub(uint32_t, bool)
-{
-    static IOService nub;
-    return &nub;
-}
-
-void switch_interrupt_describe(uint32_t, char *buffer, size_t size)
-{
-    snprintf(buffer, size, "host test");
-}
-
-extern "C" void switch_emc_gpu_submit(void)
-{}
+#include "switch_host1x_test_platform.h"
 
 namespace {
 struct Host1xFence : testing::Test {
@@ -890,4 +777,32 @@ TEST_F(Host1xFence, SuspendedSyncptWaitExitsEnodevAndUnlinksStackFence)
     EXPECT_EQ(tegra_host1x_syncpt_wait(188, 5, 1000000), TEGRA_HOST1X_ENODEV);
     EXPECT_FALSE(switch_host1x_fence_names(188)) << "stack waiter unlinked cleanly while suspended";
     tegra_host1x_resume();
+}
+
+TEST_F(Host1xFence, SuspendDisablesKickAndDrainsHandOffAndErrorsBeforeReturning)
+{
+    value(186) = 10;
+    switch_host1x_fence fence;
+    switch_host1x_fence_init(&fence, 186, 11, signaled);
+    ASSERT_EQ(switch_host1x_fence_add(&fence, 2000), TEGRA_HOST1X_OK);
+    ASSERT_TRUE(gKick->enabled);
+
+    // Move the fence into gHandOff via the primary filter without running the work loop action yet.
+    value(186) = 11;
+    reg(0xe80 + 4 * (186 / 32)) = 1u << (186 % 32);
+    ASSERT_TRUE(switch_host1x_intr_filter());
+    reg(0xe80 + 4 * (186 / 32)) = 0;
+    EXPECT_EQ(gSignals[11 % gSignals.size()].calls, 0);
+
+    // Also queue a pending general-interrupt channel error before suspend.
+    __atomic_store_n(&gErrorsPending, 1u << TEGRA_HOST1X_CHANNEL_VIC, __ATOMIC_RELEASE);
+
+    tegra_host1x_suspend();
+    EXPECT_FALSE(gKick->enabled) << "gKick disabled across suspend";
+    EXPECT_EQ(gSignals[11 % gSignals.size()].calls, 1) << "handed-off fence callback drained synchronously on suspend";
+    EXPECT_EQ(gSignals[11 % gSignals.size()].status, 0);
+    EXPECT_EQ(__atomic_load_n(&gErrorsPending, __ATOMIC_ACQUIRE), 0u) << "pending general errors drained on suspend";
+
+    tegra_host1x_resume();
+    EXPECT_TRUE(gKick->enabled) << "gKick re-enabled on resume";
 }

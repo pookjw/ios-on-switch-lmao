@@ -243,3 +243,31 @@ TEST(SwitchTouchSource, AsyncI2CAndLifecycleContracts)
     EXPECT_THAT(hid, HasSubstr("gIOTerminatedNotification"));
     EXPECT_THAT(hid, HasSubstr("temperature::removeDevice(this)"));
 }
+
+TEST(SwitchTouchSource, PowerDownHandlesUnnotifiedAlsWithoutTimeout)
+{
+    const std::string touch = SourceText("../SwitchTouch.cpp");
+    const std::string down = Body(touch, "void SwitchTouch::startPowerDown(");
+    ASSERT_FALSE(down.empty());
+    EXPECT_THAT(down, HasSubstr("if (alsNotified <= 0 && !alsCallBusy)"));
+    EXPECT_THAT(down, HasSubstr("powerDownWaitAls = false;"));
+    const std::string als = Body(touch, "void SwitchTouch::alsCallEntry(");
+    ASSERT_FALSE(als.empty());
+    EXPECT_THAT(als, HasSubstr("const bool shouldKick = notifiedOff || self->powerDownWaitAls;"));
+    EXPECT_THAT(als, HasSubstr("if (shouldKick &&"));
+}
+
+TEST(SwitchTouchSource, HidInjectionIsDebugOnlyRootOnlyAndSilent)
+{
+    const std::string inject = SourceText("../SwitchHIDInject.cpp");
+    EXPECT_THAT(inject, HasSubstr("#if DEVELOPMENT || DEBUG"));
+    EXPECT_THAT(inject, HasSubstr("clientHasPrivilege(security, kIOClientPrivilegeAdministrator)"));
+    for (const char *log : {"IOLog(", "os_log(", "kprintf(", "printf("})
+        EXPECT_THAT(inject, Not(HasSubstr(log))) << log;
+
+    const std::string hid = SourceText("../SwitchHIDDevice.cpp");
+    const std::string newUc = Between(hid, "    IOReturn newUserClient(", "\n    }\n");
+    ASSERT_FALSE(newUc.empty());
+    EXPECT_THAT(newUc, HasSubstr("#if DEVELOPMENT || DEBUG"));
+    EXPECT_THAT(newUc, HasSubstr("switch_hid_inject_open("));
+}

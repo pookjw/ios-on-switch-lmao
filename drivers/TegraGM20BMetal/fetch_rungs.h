@@ -6,6 +6,7 @@
 #pragma once
 #include <cstdint>
 #include "chip_facts.h"
+#include "gm20b_util.h"
 
 namespace gm20b {
 
@@ -91,10 +92,7 @@ struct IteratedAsk {
 
 constexpr uint64_t iteratedProgramName(std::string_view name)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (const char c : name)
-        h = (h ^ uint8_t(c)) * 0x100000001b3ull;
-    return h;
+    return fnv1aView(name);
 }
 
 // Whether the program's passes cost less than the interlocked storage form (chip_facts.h kIteratedProven)

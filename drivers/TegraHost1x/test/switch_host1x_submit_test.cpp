@@ -1030,3 +1030,96 @@ TEST_F(Host1xSubmit, DisplaySubmitKeepsStreamAliveWhenFenceRemoveFails)
     EXPECT_EQ(gDisplayStream, nullptr);
     __atomic_store_n(&gRunning, true, __ATOMIC_RELEASE);
 }
+
+TEST_F(Host1xSubmit, MediaSleepDagRunsInFixedOrderRegardlessOfRegistrationOrder)
+{
+    static std::vector<std::string> order;
+    order.clear();
+
+    const auto clearSlots = [] {
+        for (uint32_t i = 0; i < TEGRA_HOST1X_SLEEP_ENGINE_COUNT; ++i)
+            tegra_host1x_set_sleep_client(static_cast<tegra_host1x_sleep_engine>(i), nullptr, nullptr);
+    };
+
+    // Register out of DAG order to prove async bring-up completion cannot change suspend/resume order.
+    tegra_host1x_set_sleep_client(
+        TEGRA_HOST1X_SLEEP_NVDEC,
+        [] {
+            order.emplace_back("suspend:nvdec");
+        },
+        [] {
+            order.emplace_back("resume:nvdec");
+        });
+    tegra_host1x_set_sleep_client(
+        TEGRA_HOST1X_SLEEP_NVJPG,
+        [] {
+            order.emplace_back("suspend:nvjpg");
+        },
+        [] {
+            order.emplace_back("resume:nvjpg");
+        });
+    tegra_host1x_set_sleep_client(
+        TEGRA_HOST1X_SLEEP_VIC,
+        [] {
+            order.emplace_back("suspend:vic");
+        },
+        [] {
+            order.emplace_back("resume:vic");
+        });
+    tegra_host1x_set_sleep_client(
+        TEGRA_HOST1X_SLEEP_NVENC,
+        [] {
+            order.emplace_back("suspend:nvenc");
+        },
+        [] {
+            order.emplace_back("resume:nvenc");
+        });
+
+    tegra_media_suspend();
+    EXPECT_EQ(order, (std::vector<std::string>{"suspend:nvjpg", "suspend:nvenc", "suspend:nvdec", "suspend:vic"}));
+
+    order.clear();
+    tegra_media_resume();
+    EXPECT_EQ(order, (std::vector<std::string>{"resume:vic", "resume:nvdec", "resume:nvenc", "resume:nvjpg"}));
+
+    order.clear();
+    tegra_nvdec_suspend();
+    EXPECT_EQ(order, (std::vector<std::string>{"suspend:nvjpg", "suspend:nvenc", "suspend:nvdec", "suspend:vic"}));
+    EXPECT_EQ(__atomic_load_n(&gState, __ATOMIC_ACQUIRE), 2);
+
+    order.clear();
+    tegra_nvdec_resume();
+    EXPECT_EQ(order, (std::vector<std::string>{"resume:vic", "resume:nvdec", "resume:nvenc", "resume:nvjpg"}));
+    EXPECT_EQ(__atomic_load_n(&gState, __ATOMIC_ACQUIRE), 1);
+
+    clearSlots();
+}
+
+TEST_F(Host1xSubmit, SuspendTearsDownDisplayStreamAndSetsCmdprocStop)
+{
+    gCpuIncrements = true;
+    SwitchHost1xDisplayStream stream;
+    uint32_t producer = 0;
+    ASSERT_EQ(tegra_host1x_syncpt_alloc(&producer), 0);
+    ASSERT_EQ(switch_host1x_display_start(&stream), 0);
+    const switch_gpu_backing_token token = {1, 1, SWITCH_GPU_ENGINE_NVDEC, producer};
+    const uint32_t word = 0xdc0, address = 0x20000000;
+    DisplayCompletion done;
+    ASSERT_EQ(
+        switch_host1x_display_submit(&stream, &token, 1, &word, &address, 1, 0x500, 5, DisplayCompletion::heard, &done),
+        0);
+
+    tegra_host1x_suspend();
+    EXPECT_EQ(done.calls, 1u) << "active display stream must be cancelled and delivered on suspend";
+    EXPECT_EQ(done.status, SwitchHost1xDisplayStream::kCancelled);
+    EXPECT_EQ(gDisplayStream, nullptr);
+    const uint32_t stopBits = switch_mmio_read32(gHostRegisters, kSyncOffset + SYNC_CMDPROC_STOP);
+    for (uint32_t n = 0; n <= TEGRA_HOST1X_CHANNEL_DISPLAY; ++n) {
+        EXPECT_NE(stopBits & (1u << n), 0u) << "channel " << n << " SYNC_CMDPROC_STOP set";
+        EXPECT_NE(switch_mmio_read32(gHostRegisters, n * kChannelStride + CH_DMACTRL) & DMACTRL_STOP, 0u);
+    }
+
+    tegra_host1x_resume();
+    tegra_host1x_syncpt_free(stream.syncpt);
+    tegra_host1x_syncpt_free(producer);
+}

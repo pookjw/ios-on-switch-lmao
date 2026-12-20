@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
 // HW Test gpu.x1.dc_host1x_class, debug kernels only: does host1x route a class 0x70 stream to DC A on this unit, and
 // does a WAIT_SYNCPT ahead of it hold the DC writes until the syncpoint is reached? If both, a producer's syncpoint
 // could latch a flip with no CPU at all. L4T dc/dc_common.c drives DC_CMD_STATE_CONTROL through a host1x channel of
@@ -29,16 +30,7 @@ static inline bool dcClassRegistered = false;
 
 static IOSimpleLock *dcClassEnsureLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&dcClassLineLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOSimpleLock *made = IOSimpleLockAlloc();
-    if (!made)
-        return __atomic_load_n(&dcClassLineLock, __ATOMIC_ACQUIRE);
-    if (__atomic_compare_exchange_n(&dcClassLineLock, &lock, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return made;
-    IOSimpleLockFree(made);
-    return lock;
+    return switch_lazy_simple_lock(dcClassLineLock);
 }
 
 static void dcClassSetLine(const char *text)
@@ -107,26 +99,17 @@ static void dcClassCleanup()
 // DC A's scratch word on the work loop (read, or written); false while SC7 has the controller unclocked.
 bool dcClassScratch(uint32_t &value, bool write)
 {
-    struct Call {
-        NativeLegacyDisplay *display;
-        uint32_t *value;
-        bool write, clocked;
-    } call = {this, &value, write, false};
-
-    getWorkLoop()->runAction(
-        [](OSObject *, void *argument, void *, void *, void *) -> IOReturn {
-            auto *c = static_cast<Call *>(argument);
-            c->clocked = !c->display->hwSuspended;
-            if (!c->clocked)
-                return kIOReturnSuccess;
-            if (c->write)
-                c->display->dc[kDcScratchA] = *c->value;
-            else
-                *c->value = c->display->dc[kDcScratchA];
-            return kIOReturnSuccess;
-        },
-        this, &call);
-    return call.clocked;
+    bool clocked = false;
+    switch_run_on_workloop(getWorkLoop(), this, [&] {
+        clocked = !hwSuspended;
+        if (!clocked)
+            return;
+        if (write)
+            dc[kDcScratchA] = value;
+        else
+            value = dc[kDcScratchA];
+    });
+    return clocked;
 }
 
 bool dcClassScratchHolds(uint32_t before, uint32_t marker)

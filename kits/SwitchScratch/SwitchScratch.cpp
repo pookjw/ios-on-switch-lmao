@@ -7,6 +7,7 @@
 #include <kern/clock.h>
 #include <kern/task.h>
 #include "../SwitchTime/SwitchTime.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr uint64_t kPage = 4096, kGrain = 64 << 10;
@@ -20,17 +21,7 @@ uint64_t gHeld, gPeak;
 
 IOLock *lock()
 {
-    IOLock *have = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(have != nullptr, 1))
-        return have;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-    IOLock *expected = nullptr;  // NOLINT(misc-const-correctness): __atomic_compare_exchange_n writes it
-    if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return switch_lazy_lock(gLock);
 }
 
 // The one place a scratch's memory is charged: to `owner`'s graphics footprint. On a thread of a task without

@@ -1775,12 +1775,31 @@ fn float_fn_core(
         F::Ldexp => ldexp(fb, f, a, arg(args, 1)?),
         F::CopySign => copysign(fb, f, a, arg(args, 1)?),
         F::MulAdd => {
-            // A narrow form takes the unfused choice, which is exact (each step rounds once; the
-            // sum adds two values of the format).
-            let p = bin(fb, BinOp::FMul, a, arg(args, 1)?)?;
-            let p = narrow::round(fb, f, p)?;
-            let r = bin(fb, BinOp::FAdd, p, arg(args, 2)?)?;
-            narrow::round_exact_below_normal(fb, f, r)
+            if f.held == Held::Float(FloatFmt::Half) && fb.module().native_half_conversions() {
+                let p = super::ops::sm53_binary(
+                    fb,
+                    crate::air::ir::BinOp::FMul,
+                    f.lanes,
+                    Contraction::Forbidden,
+                    a,
+                    arg(args, 1)?,
+                )?;
+                super::ops::sm53_binary(
+                    fb,
+                    crate::air::ir::BinOp::FAdd,
+                    f.lanes,
+                    Contraction::Forbidden,
+                    p,
+                    arg(args, 2)?,
+                )
+            } else {
+                // A narrow form takes the unfused choice, which is exact (each step rounds once;
+                // the sum adds two values of the format).
+                let p = bin(fb, BinOp::FMul, a, arg(args, 1)?)?;
+                let p = narrow::round(fb, f, p)?;
+                let r = bin(fb, BinOp::FAdd, p, arg(args, 2)?)?;
+                narrow::round_exact_below_normal(fb, f, r)
+            }
         }
         F::Sqrt => lib1(fb, GlslOp::Sqrt, a),
         F::Fma if f.float_fmt() == Some(FloatFmt::BFloat) => {
@@ -3034,9 +3053,20 @@ pub(super) fn metal_dot(
         }
     };
     let (x0, y0) = (lane(fb, x, 0)?, lane(fb, y, 0)?);
-    // A `half` product is exact in its `float` container, and rounded once.
-    let p = fb.binary_no_contraction(BinOp::FMul, x0, y0)?;
-    let mut sum = narrow::round(fb, s, p)?;
+    let mut sum = if s.held == Held::Float(FloatFmt::Half) && fb.module().native_half_conversions() {
+        super::ops::sm53_binary(
+            fb,
+            crate::air::ir::BinOp::FMul,
+            1,
+            Contraction::Forbidden,
+            x0,
+            y0,
+        )?
+    } else {
+        // A `half` product is exact in its `float` container, and rounded once.
+        let p = fb.binary_no_contraction(BinOp::FMul, x0, y0)?;
+        narrow::round(fb, s, p)?
+    };
     for i in 1..u32::from(f.lanes) {
         sum = step(fb, sum)?;
         let (xi, yi) = (lane(fb, x, i)?, lane(fb, y, i)?);

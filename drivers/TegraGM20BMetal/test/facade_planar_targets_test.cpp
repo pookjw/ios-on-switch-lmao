@@ -115,27 +115,14 @@ std::vector<uint32_t> copyDestinations(size_t first)
     constexpr uint32_t kOutLower = 0x040c, kLaunchDma = 0x0300;
     std::vector<uint32_t> out;
     uint32_t to = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           m = (h & 0xfff) << 2;
-            const auto method = [&](uint32_t at, uint32_t v) {
-                if (subc != gm20b::SUBC_COPY)
-                    return;
-                if (at == kOutLower)
-                    to = v;
-                else if (at == kLaunchDma)
-                    out.push_back(to);
-            };
-            if (op == 4) {
-                method(m, count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i)
-                method(op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m, w[i]);
-        }
-    }
+    kernel_model::forEachJobMethod(first, [&](uint32_t subc, uint32_t at, uint32_t v) {
+        if (subc != gm20b::SUBC_COPY)
+            return;
+        if (at == kOutLower)
+            to = v;
+        else if (at == kLaunchDma)
+            out.push_back(to);
+    });
     return out;
 }
 

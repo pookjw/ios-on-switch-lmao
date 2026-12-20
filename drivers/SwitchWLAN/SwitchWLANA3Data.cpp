@@ -5,9 +5,7 @@
 namespace switch_a3_host {
 bool takeTxReady(uint32_t prevCredits, swlan_tx_ready_fn &fn, void *&ctx)
 {
-    if (!gAttached || !gPowered || gRecoveryRequired || !gState.ready || gScheduleUpdatePending || gScheduleRejected ||
-        gStationPaused || !gKnownEpoch || !(gFeatures & SWITCH_A3_FEATURE_FULLMAC_DATA) || !gState.tx_credits ||
-        !gTxReady || (!gEthTxWaiting && prevCredits != 0))
+    if (!isFullmacTxReady() || !gState.tx_credits || !gTxReady || (!gEthTxWaiting && prevCredits != 0))
         return false;
     gEthTxWaiting = false;
     fn = gTxReady;
@@ -134,6 +132,21 @@ void cancelTx(bool retainSubmitted)
 
 using namespace switch_a3_host;
 
+namespace {
+
+void writeTxEthHdr(uint8_t *dst, uint32_t reqId)
+{
+    static const uint8_t marker[6] = SWITCH_A3_TX_MARKER_BYTES;
+    memcpy(dst, marker, sizeof marker);
+    dst[6] = 0x02;
+    dst[7] = 0x57;
+    memcpy(dst + 8, &reqId, sizeof reqId);
+    dst[12] = 0x88;
+    dst[13] = 0xb5;
+}
+
+}  // namespace
+
 int switch_wlan_a3_radio_tx(const swlan_tx_req *request)
 {
     if (!request || !request->frame || request->len < 24 || request->len > SWITCH_A3_MAX_FRAME)
@@ -182,19 +195,13 @@ int switch_wlan_a3_radio_tx(const swlan_tx_req *request)
         header.expiry_tsf = request->deadline_tsf;
     if (header.expiry_tsf <= nowTsf)
         return -ETIMEDOUT;
-    static const uint8_t marker[6] = SWITCH_A3_TX_MARKER_BYTES;
     --gState.tx_credits;
     TxJob &job = gTx[(gTxHead + gTxCount++) % kJobs];
     job.session = gSession;
     job.lifetime = gLifetime;
     job.id = header.request_id;
     job.bytes = static_cast<uint16_t>(14 + header.total_bytes);
-    memcpy(job.frame, marker, sizeof marker);
-    job.frame[6] = 0x02;
-    job.frame[7] = 0x57;
-    memcpy(job.frame + 8, &header.request_id, sizeof header.request_id);
-    job.frame[12] = 0x88;
-    job.frame[13] = 0xb5;
+    writeTxEthHdr(job.frame, header.request_id);
     memcpy(job.frame + 14, &header, sizeof header);
     memcpy(job.frame + 14 + sizeof header, request->frame, request->len);
     const uint64_t expires = now + (header.expiry_tsf - nowTsf) * 1000;
@@ -235,8 +242,7 @@ size_t fillEthBatchEnvelope(void *rawCtx, uint8_t *dst, size_t room)
     const size_t maxPayload = SWITCH_A3_MAX_FRAME - 26u;
     const size_t payloadRoom = room - kEnvelopeHdr < maxPayload ? room - kEnvelopeHdr : maxPayload;
 
-    if (!gAttached || !gPowered || gRecoveryRequired || !gState.ready || gScheduleUpdatePending || gScheduleRejected ||
-        gStationPaused || !gKnownEpoch || !(gFeatures & SWITCH_A3_FEATURE_FULLMAC_DATA)) {
+    if (!isFullmacTxReady()) {
         gEthTxWaiting = true;
         f->error = -EAGAIN;
         return 0;
@@ -269,13 +275,7 @@ size_t fillEthBatchEnvelope(void *rawCtx, uint8_t *dst, size_t room)
         return 0;
     }
 
-    static const uint8_t marker[6] = SWITCH_A3_TX_MARKER_BYTES;
-    memcpy(dst, marker, sizeof marker);
-    dst[6] = 0x02;
-    dst[7] = 0x57;
-    memcpy(dst + 8, &requestId, sizeof requestId);
-    dst[12] = 0x88;
-    dst[13] = 0xb5;
+    writeTxEthHdr(dst, requestId);
     switch_a3_tx_header header = {};
     header.magic = SWITCH_A3_TX_MAGIC;
     header.version = SWITCH_A3_WIRE_VERSION;
@@ -481,8 +481,7 @@ bool switch_wlan_a3_radio_rx_eth_loan(uint8_t *base, uint32_t offset, size_t len
         return false;
     switch_a3_raw_rx header = {};
     size_t frameLength = 0;
-    const bool receiveReady = gAttached && gPowered && gState.ready && !gClosing && !gDrainPending &&
-                              !gRecoveryRequired && gKnownEpoch && gKnownEpoch == gObservedEpoch;
+    const bool receiveReady = isReceiveReady();
     const bool decoded = receiveReady &&
                          switch_a3_rx_decode(frame, length, gSession, gKnownEpoch, gApplied, &header, &frameLength) &&
                          (header.flags & SWITCH_A3_RX_ETHERNET);
@@ -531,8 +530,7 @@ bool switch_wlan_a3_radio_frame(const uint8_t *frame, size_t length)
         return false;
     switch_a3_raw_rx header = {};
     size_t frameLength = 0;
-    const bool receiveReady = gAttached && gPowered && gState.ready && !gClosing && !gDrainPending &&
-                              !gRecoveryRequired && gKnownEpoch && gKnownEpoch == gObservedEpoch;
+    const bool receiveReady = isReceiveReady();
 #if DEVELOPMENT || DEBUG
     if (magic == SWITCH_A3_RAW_RX_MAGIC) {
         ++gDiagnostics.rx_records;
@@ -627,7 +625,7 @@ bool switch_wlan_a3_radio_frame(const uint8_t *frame, size_t length)
             }
 #if DEVELOPMENT || DEBUG
             gDiagnostics.tx_last_id = status.request_id;
-            gDiagnostics.tx_last_status = status.status;
+            gDiagnostics.tx_last_status = static_cast<uint16_t>(status.status);
             gDiagnostics.tx_last_flags = status.flags;
             gDiagnostics.tx_last_tsf = status.tsf;
             gDiagnostics.tx_sent += status.status == SWITCH_A3_TX_SENT;
@@ -655,8 +653,7 @@ bool switch_wlan_a3_radio_frame(const uint8_t *frame, size_t length)
     void *txReadyContext = nullptr;
     if (valid)
         takeTxReady(prevCredits, txReady, txReadyContext);
-    const bool wakeWorker =
-        valid && (gTxCount > 0 || gCount > 0 || gDrainPending || gVerifyState || gScheduleUpdatePending);
+    const bool wakeWorker = valid && hasPendingWork();
     if (valid) {
         if (report)
             emitRadioEvent(status.session, SWLAN_AWDL_TXDONE, status.request_id, result,
@@ -683,11 +680,7 @@ void switch_wlan_a3_radio_tx_wake(void)
 {
     if (!gInitialized)
         return;
-    const swlan_tx_ready_fn txReady =
-        gAttached && gPowered && !gRecoveryRequired && gState.ready && !gScheduleUpdatePending && !gScheduleRejected &&
-                !gStationPaused && gKnownEpoch && (gFeatures & SWITCH_A3_FEATURE_FULLMAC_DATA) && gState.tx_credits > 0
-            ? gTxReady
-            : nullptr;
+    const swlan_tx_ready_fn txReady = isFullmacTxReady() && gState.tx_credits > 0 ? gTxReady : nullptr;
     void *txReadyContext = gTxReadyContext;
     if (txReady) {
         gEthTxWaiting = false;

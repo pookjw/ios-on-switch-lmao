@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwitchNVDECCompletions.h"
-#include <IOKit/IOLib.h>
-#include <IOKit/IOLocks.h>
-#include <kern/thread_call.h>
 #include <string.h>
 #include "nvidia/clc5b0.h"
 #include "nvidia/nvdec_drv.h"
@@ -24,31 +21,11 @@ struct Record {
 };
 }  // namespace
 
-struct SwitchNVDECCompletions {
-    IOLock *lock;
-    SwitchNVDECCompletionPort ops;
-    uint32_t references;
-    uint32_t sending, portWaiters;
-    mach_port_t port;
-    OSAsyncReference64 reference;
-    bool closed;
-    Record records[kRecords];
-};
+struct SwitchNVDECCompletions
+    : SwitchEngineCompletionSet<SwitchNVDECCompletions, Record, kRecords, SWITCH_NVDEC_COMPLETION_ARGS> {};
 
 namespace {
-IOLock *gWorkerLock;
-thread_call_t gWorker;
-Record *gHead, *gTail;
-uint32_t gPending, gDrainWaiters;
-bool gWorkerRunning;
-
-void drop(SwitchNVDECCompletions *completions)
-{
-    if (__atomic_sub_fetch(&completions->references, 1u, __ATOMIC_ACQ_REL))
-        return;
-    IOLockFree(completions->lock);
-    IODelete(completions, SwitchNVDECCompletions, 1);
-}
+SwitchEngineCompletionWorker<Record> gWorker;
 
 void deliver(Record *record)
 {
@@ -58,49 +35,11 @@ void deliver(Record *record)
     memcpy(arguments, record->arguments, sizeof(arguments));
     const IOReturn result = record->result;
 
-    OSAsyncReference64 ref;
-    bool hasPort = false;
-    IOLockLock(completions->lock);
-    record->backing = nullptr;
-    if (completions->port != MACH_PORT_NULL) {
-        memcpy(ref, completions->reference, sizeof(ref));
-        ++completions->sending;
-        hasPort = true;
-    }
-    IOLockUnlock(completions->lock);
-
-    if (hasPort) {
-        completions->ops.send(ref, result, arguments, SWITCH_NVDEC_COMPLETION_ARGS);
-        IOLockLock(completions->lock);
-        if (!--completions->sending && completions->portWaiters)
-            IOLockWakeup(completions->lock, &completions->sending, false);
-        IOLockUnlock(completions->lock);
-    }
+    completions->sendUnlocked(result, arguments, [&] {
+        record->backing = nullptr;
+    });
     switch_gpu_backing_release(backing);
-    drop(completions);
-}
-
-void workerRun(thread_call_param_t, thread_call_param_t)
-{
-    IOLockLock(gWorkerLock);
-    gWorkerRunning = true;
-    while (gHead) {
-        Record *record = gHead;
-        gHead = record->next;
-        if (!gHead)
-            gTail = nullptr;
-        record->next = nullptr;
-        IOLockUnlock(gWorkerLock);
-
-        deliver(record);
-
-        IOLockLock(gWorkerLock);
-        --gPending;
-    }
-    gWorkerRunning = false;
-    if (gDrainWaiters)
-        IOLockWakeup(gWorkerLock, &gPending, false);
-    IOLockUnlock(gWorkerLock);
+    completions->drop();
 }
 
 void completed(void *context, uint32_t fence, int result)
@@ -113,17 +52,7 @@ void completed(void *context, uint32_t fence, int result)
     record->arguments[1] = status.error_status;
     record->arguments[2] = status.mbs_correctly_decoded;
     record->result = result ? kIOReturnIOError : kIOReturnSuccess;
-    record->next = nullptr;
-
-    IOLockLock(gWorkerLock);
-    if (gTail)
-        gTail->next = record;
-    else
-        gHead = record;
-    gTail = record;
-    ++gPending;
-    IOLockUnlock(gWorkerLock);
-    thread_call_enter(gWorker);
+    gWorker.submit(record);
 }
 
 const TegraNVDECEntry *statusEntry(const TegraNVDECSubmit &submit)
@@ -138,123 +67,46 @@ const TegraNVDECEntry *statusEntry(const TegraNVDECSubmit &submit)
 
 bool switch_nvdec_completions_start()
 {
-    if (gWorker)
-        return true;
-    gWorkerLock = IOLockAlloc();
-    if (!gWorkerLock)
-        return false;
-    gWorker =
-        thread_call_allocate_with_options(workerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-    if (!gWorker) {
-        IOLockFree(gWorkerLock);
-        gWorkerLock = nullptr;
-        return false;
-    }
-    gHead = gTail = nullptr;
-    gPending = gDrainWaiters = 0;
-    gWorkerRunning = false;
-    return true;
+    return gWorker.start(deliver);
 }
 
 void switch_nvdec_completions_drain()
 {
-    if (!gWorkerLock)
-        return;
-    IOLockLock(gWorkerLock);
-    while (gPending || gWorkerRunning) {
-        ++gDrainWaiters;
-        IOLockSleep(gWorkerLock, &gPending, THREAD_UNINT);
-        --gDrainWaiters;
-    }
-    IOLockUnlock(gWorkerLock);
+    gWorker.drain();
 }
 
 void switch_nvdec_completions_stop()
 {
-    switch_nvdec_completions_drain();
-    if (gWorker) {
-        thread_call_cancel_wait(gWorker);
-        thread_call_free(gWorker);
-        gWorker = nullptr;
-    }
-    if (gWorkerLock) {
-        IOLockFree(gWorkerLock);
-        gWorkerLock = nullptr;
-    }
+    gWorker.stop();
 }
 
 SwitchNVDECCompletions *switch_nvdec_completions_create(const SwitchNVDECCompletionPort &ops)
 {
-    if (!gWorker)
-        return nullptr;
-    auto *completions = IONewZero(SwitchNVDECCompletions, 1);
-    if (!completions)
-        return nullptr;
-    completions->lock = IOLockAlloc();
-    if (!completions->lock) {
-        IODelete(completions, SwitchNVDECCompletions, 1);
-        return nullptr;
-    }
-    completions->ops = ops;
-    completions->references = 1;
-    for (auto &record : completions->records)
-        record.owner = completions;
-    return completions;
+    return gWorker.started() ? SwitchNVDECCompletions::create(ops) : nullptr;
 }
 
 void switch_nvdec_completions_release(SwitchNVDECCompletions *completions)
 {
-    if (!completions)
-        return;
-    switch_nvdec_completions_close(completions);
-    drop(completions);
+    if (completions)
+        completions->release();
 }
 
 IOReturn switch_nvdec_completions_listen(SwitchNVDECCompletions *completions, mach_port_t port, task_t task)
 {
-    if (!completions || port == MACH_PORT_NULL)
-        return kIOReturnBadArgument;
-    IOLockLock(completions->lock);
-    if (completions->closed) {
-        IOLockUnlock(completions->lock);
-        return kIOReturnNotOpen;
-    }
-    const mach_port_t old = completions->port;
-    __atomic_store_n(&completions->port, port, __ATOMIC_RELEASE);
-    completions->ops.refer(completions->reference, port, task);
-    while (old != MACH_PORT_NULL && completions->sending) {
-        ++completions->portWaiters;
-        IOLockSleep(completions->lock, &completions->sending, THREAD_UNINT);
-        --completions->portWaiters;
-    }
-    IOLockUnlock(completions->lock);
-    if (old != MACH_PORT_NULL)
-        IOUserClient::releaseNotificationPort(old);
-    return kIOReturnSuccess;
+    return completions ? completions->listen(port, task) : kIOReturnBadArgument;
 }
 
 void switch_nvdec_completions_close(SwitchNVDECCompletions *completions)
 {
-    IOLockLock(completions->lock);
-    completions->closed = true;
-    const mach_port_t old = completions->port;
-    __atomic_store_n(&completions->port, MACH_PORT_NULL, __ATOMIC_RELEASE);
-    memset(completions->reference, 0, sizeof(completions->reference));
-    while (old != MACH_PORT_NULL && completions->sending) {
-        ++completions->portWaiters;
-        IOLockSleep(completions->lock, &completions->sending, THREAD_UNINT);
-        --completions->portWaiters;
-    }
-    IOLockUnlock(completions->lock);
-    if (old != MACH_PORT_NULL)
-        IOUserClient::releaseNotificationPort(old);
+    if (completions)
+        completions->close();
 }
 
 int switch_nvdec_completions_arm(SwitchNVDECCompletions *completions, const TegraNVDECSubmit *submit,
                                  TegraNVDECResolve resolve, void *context, SwitchNVDECCompletion *out)
 {
     *out = {};
-    if (!completions || __atomic_load_n(&completions->port, __ATOMIC_ACQUIRE) == MACH_PORT_NULL)
+    if (!completions || !completions->listeningFast())
         return 0;
     const TegraNVDECEntry *entry = submit ? statusEntry(*submit) : nullptr;
     TegraNVDECBlock block = {};
@@ -267,23 +119,21 @@ int switch_nvdec_completions_arm(SwitchNVDECCompletions *completions, const Tegr
         !(entry->offset & (SWITCH_DCACHE_LINE - 1)) && entry->offset + SWITCH_DCACHE_LINE <= block.size
             ? SWITCH_DCACHE_LINE
             : sizeof(nvdec_status_s);
-    IOLockLock(completions->lock);
     Record *record = nullptr;
-    for (uint32_t i = 0; completions->port != MACH_PORT_NULL && !record && i < kRecords; ++i)
-        if (!completions->records[i].backing)
-            record = &completions->records[i];
-    const bool listening = completions->port != MACH_PORT_NULL;
-    if (record) {
-        record->backing = block.backing;
-        record->status = block.va + entry->offset;
-        record->statusBytes = statusBytes;
-        switch_gpu_backing_retain(block.backing);
-        __atomic_fetch_add(&completions->references, 1u, __ATOMIC_RELAXED);
-    }
-    IOLockUnlock(completions->lock);
+    const int err = completions->arm(
+        [](const Record &r) {
+            return !r.backing;
+        },
+        [&](Record &r) {
+            r.backing = block.backing;
+            r.status = block.va + entry->offset;
+            r.statusBytes = statusBytes;
+            switch_gpu_backing_retain(block.backing);
+        },
+        &record);
     if (record)
         *out = {completed, record};
-    return listening && !record ? -12 : 0;
+    return err;
 }
 
 void switch_nvdec_completions_disarm(const SwitchNVDECCompletion *armed)
@@ -291,11 +141,9 @@ void switch_nvdec_completions_disarm(const SwitchNVDECCompletion *armed)
     if (!armed || armed->done != completed)
         return;
     auto *record = static_cast<Record *>(armed->context);
-    auto *completions = record->owner;
     auto *backing = record->backing;
-    IOLockLock(completions->lock);
-    record->backing = nullptr;
-    IOLockUnlock(completions->lock);
+    record->owner->disarm([&] {
+        record->backing = nullptr;
+    });
     switch_gpu_backing_release(backing);
-    drop(completions);
 }

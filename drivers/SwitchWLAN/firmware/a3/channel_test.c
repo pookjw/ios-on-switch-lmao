@@ -2,7 +2,7 @@
 #include "channel.h"
 #include "diagnostic.h"
 #include "wire.h"
-#include <stddef.h>
+#include "test_support.h"
 
 static uint64_t switch_wlc[192], switch_cfg[40], switch_scan[8], switch_private[96];
 static struct switch_a3_channel_binding switch_binding;
@@ -20,28 +20,9 @@ volatile uint32_t switch_channel_test_done;
 extern void switch_channel_test_invoke(void *wlc, uint32_t chanspec);
 extern void switch_a3_chanim_close_guard(void *a, void *b, void *c, void *stats);
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
+#define switch_zero switch_test_zero
 
-static void switch_zero(void *memory, size_t count)
-{
-    uint8_t *bytes = memory;
-    for (size_t index = 0; index < count; ++index)
-        bytes[index] = 0;
-}
-
-static uint64_t switch_channel_heap[16];
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    if (length > sizeof switch_channel_heap)
-        return NULL;
-    switch_zero(switch_channel_heap, length);
-    return switch_channel_heap;
-}
+SWITCH_A3_DEFINE_SINGLE_HEAP(128)
 
 static void switch_pointer(void *base, size_t offset, const void *value)
 {

@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -126,7 +127,7 @@ static inline void swlan_peer_parse(const uint8_t *ie, size_t length, struct swl
                 }
             }
         } else if (id == 45 && n >= 7) {  // HT Capabilities: info (2), A-MPDU (1), MCS set (16)
-            const uint16_t info = (uint16_t)(v[0] | (unsigned)v[1] << 8);
+            const uint16_t info = switch_le16(v);
             out->ht = true;
             out->sgi20 = (info & 0x20) != 0;
             out->sgi40 = (info & 0x40) != 0;
@@ -138,8 +139,8 @@ static inline void swlan_peer_parse(const uint8_t *ie, size_t length, struct swl
             out->primary = v[0];
             out->ht_width = ((v[1] & 0x03) && (v[1] & 0x04)) ? 40 : 20;
         } else if (id == 191 && n >= 12) {  // VHT Capabilities: info (4), RX MCS map (2), ...
-            const uint32_t info = (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
-            const uint16_t map = (uint16_t)(v[4] | (unsigned)v[5] << 8);
+            const uint32_t info = switch_le32(v);
+            const uint16_t map = switch_le16(v + 4);
             out->vht = true;
             out->sgi80 = (info & 0x20) != 0;
             for (unsigned s = 0; s < 8; ++s) {

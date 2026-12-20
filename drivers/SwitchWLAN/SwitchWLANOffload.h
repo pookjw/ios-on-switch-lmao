@@ -5,7 +5,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "SwitchWLANStation.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -80,6 +82,7 @@ enum {
     SWLAN_MKEEP_ALIVE_SIZE = 11u,
     SWLAN_MKEEP_ALIVE_SLOT = 0u,
     SWLAN_MKEEP_ALIVE_PERIOD_MS = 30000u,
+    SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS = 110000u,
     SWLAN_MKEEP_ALIVE_SLOT_COUNT = 4u,
     SWLAN_MKEEP_ALIVE_OFFLOAD_FIRST = 1u,
     SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT = 3u,
@@ -183,48 +186,11 @@ struct swlan_pkt_filter_spec {
     const uint8_t *pattern;
 };
 
-static inline void swlan_offload_put16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-}
-
-static inline void swlan_offload_put32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
-static inline uint32_t swlan_offload_be32_to_host(uint32_t be)
-{
-    const uint8_t *p = (const uint8_t *)&be;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static inline uint16_t swlan_offload_be16(const uint8_t *p)
-{
-    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static inline uint32_t swlan_offload_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static inline uint32_t swlan_offload_get32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 static inline bool swlan_cap_has(const uint8_t *cap, size_t cap_len, const char *token)
 {
     if (!cap || !token)
         return false;
-    size_t tlen = 0;
-    while (token[tlen])
-        ++tlen;
+    const size_t tlen = strlen(token);
     if (!tlen)
         return false;
     size_t i = 0;
@@ -234,28 +200,17 @@ static inline bool swlan_cap_has(const uint8_t *cap, size_t cap_len, const char 
         const size_t start = i;
         while (i < cap_len && cap[i] && cap[i] != ' ')
             ++i;
-        if (i - start == tlen) {
-            bool match = true;
-            for (size_t k = 0; k < tlen; ++k) {
-                if (cap[start + k] != (uint8_t)token[k]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match)
-                return true;
-        }
+        if (i - start == tlen && memcmp(cap + start, token, tlen) == 0)
+            return true;
     }
     return false;
 }
 
 static inline bool swlan_arp_ipv4_usable(uint32_t ip_be)
 {
-    const uint32_t host = swlan_offload_be32_to_host(ip_be);
+    const uint32_t host = switch_be32(&ip_be);
     const uint8_t first = (uint8_t)(host >> 24);
-    if (host == 0u || first == 127u || first >= 224u)
-        return false;
-    return true;
+    return host != 0u && first != 127u && first < 224u;
 }
 
 static inline bool swlan_arp_ipv4_append(uint32_t ip_be, uint32_t *out_be, unsigned *count, unsigned max_out)
@@ -286,13 +241,7 @@ static inline unsigned swlan_arp_filter_ipv4(const uint32_t *in_be, size_t in_co
 
 static inline bool swlan_arp_ipv4_equal(const uint32_t *a, unsigned a_count, const uint32_t *b, unsigned b_count)
 {
-    if (a_count != b_count)
-        return false;
-    for (unsigned i = 0; i < a_count; ++i) {
-        if (a[i] != b[i])
-            return false;
-    }
-    return true;
+    return a_count == b_count && (!a_count || memcmp(a, b, (size_t)a_count * sizeof(*a)) == 0);
 }
 
 static inline bool swlan_nd_ipv6_usable(const uint8_t ip[16])
@@ -302,9 +251,7 @@ static inline bool swlan_nd_ipv6_usable(const uint8_t ip[16])
     uint8_t prefix_or = 0u;
     for (size_t i = 0; i < 15u; ++i)
         prefix_or |= ip[i];
-    if (prefix_or == 0u && ip[15] <= 1u)
-        return false;
-    return true;
+    return !(prefix_or == 0u && ip[15] <= 1u);
 }
 
 static inline bool swlan_nd_ipv6_is_link_local(const uint8_t ip[16])
@@ -314,11 +261,7 @@ static inline bool swlan_nd_ipv6_is_link_local(const uint8_t ip[16])
 
 static inline bool swlan_nd_ipv6_bytes_equal(const uint8_t a[16], const uint8_t b[16])
 {
-    for (size_t i = 0; i < 16u; ++i) {
-        if (a[i] != b[i])
-            return false;
-    }
-    return true;
+    return memcmp(a, b, 16u) == 0;
 }
 
 static inline bool swlan_nd_ipv6_append(const uint8_t ip[16], uint8_t (*out)[16], unsigned *count, unsigned max_out)
@@ -329,12 +272,10 @@ static inline bool swlan_nd_ipv6_append(const uint8_t ip[16], uint8_t (*out)[16]
     if (*count >= cap)
         return false;
     for (unsigned i = 0; i < *count; ++i) {
-        if (swlan_nd_ipv6_bytes_equal(out[i], ip))
+        if (memcmp(out[i], ip, 16u) == 0)
             return false;
     }
-    for (size_t k = 0; k < 16u; ++k)
-        out[*count][k] = ip[k];
-    ++(*count);
+    memcpy(out[(*count)++], ip, 16u);
     return true;
 }
 
@@ -348,11 +289,9 @@ static inline unsigned swlan_nd_ipv6_prioritize(const uint8_t (*in)[16], const b
     for (unsigned tier = 0u; tier < 3u && count < cap; ++tier) {
         for (size_t i = 0; i < in_count && count < cap; ++i) {
             const bool dep = deprecated ? deprecated[i] : false;
-            const bool ll = swlan_nd_ipv6_is_link_local(in[i]);
-            const unsigned entry_tier = dep ? 2u : (ll ? 0u : 1u);
-            if (entry_tier != tier)
-                continue;
-            swlan_nd_ipv6_append(in[i], out, &count, cap);
+            const unsigned entry_tier = dep ? 2u : (swlan_nd_ipv6_is_link_local(in[i]) ? 0u : 1u);
+            if (entry_tier == tier)
+                swlan_nd_ipv6_append(in[i], out, &count, cap);
         }
     }
     return count;
@@ -365,13 +304,7 @@ static inline bool swlan_nd_ipv6_equal(const uint8_t (*a)[16], unsigned a_count,
         return false;
     if (a_count == 0u)
         return true;
-    if (!a || !b)
-        return false;
-    for (unsigned i = 0; i < a_count; ++i) {
-        if (!swlan_nd_ipv6_bytes_equal(a[i], b[i]))
-            return false;
-    }
-    return true;
+    return a && b && memcmp(a, b, (size_t)a_count * 16u) == 0;
 }
 
 static inline size_t swlan_pkt_filter_add_size(size_t size_bytes)
@@ -391,96 +324,55 @@ static inline size_t swlan_pkt_filter_add_encode(const struct swlan_pkt_filter_s
     const size_t encoded_size = swlan_pkt_filter_add_size(n);
     if (encoded_size > out_cap)
         return 0u;
-    swlan_offload_put32(out + 0, spec->id);
-    swlan_offload_put32(out + 4, spec->type);
-    swlan_offload_put32(out + 8, spec->negate_match);
-    swlan_offload_put32(out + 12, (uint32_t)spec->offset);
-    swlan_offload_put32(out + 16, spec->size_bytes);
-    for (size_t i = 0; i < n; ++i)
-        out[SWLAN_PKT_FILTER_HEADER_SIZE + i] = spec->mask[i];
-    for (size_t i = 0; i < n; ++i)
-        out[SWLAN_PKT_FILTER_HEADER_SIZE + n + i] = spec->pattern[i];
+    switch_put_le32(out + 0, spec->id);
+    switch_put_le32(out + 4, spec->type);
+    switch_put_le32(out + 8, spec->negate_match);
+    switch_put_le32(out + 12, (uint32_t)spec->offset);
+    switch_put_le32(out + 16, spec->size_bytes);
+    memcpy(out + SWLAN_PKT_FILTER_HEADER_SIZE, spec->mask, n);
+    memcpy(out + SWLAN_PKT_FILTER_HEADER_SIZE + n, spec->pattern, n);
     return encoded_size;
 }
 
 static inline size_t swlan_pkt_filter_enable_encode(uint8_t out[SWLAN_PKT_FILTER_ENABLE_SIZE], uint32_t id, bool enable)
 {
-    swlan_offload_put32(out + 0, id);
-    swlan_offload_put32(out + 4, enable ? 1u : 0u);
+    switch_put_le32(out + 0, id);
+    switch_put_le32(out + 4, enable ? 1u : 0u);
     return SWLAN_PKT_FILTER_ENABLE_SIZE;
 }
 
 static inline uint32_t swlan_pkt_filter_awake_id(unsigned index)
 {
-    static const uint32_t kIds[SWLAN_PKT_FILTER_AWAKE_COUNT] = {
-        SWLAN_PKT_FILTER_ID_LLDP,     SWLAN_PKT_FILTER_ID_IPX,         SWLAN_PKT_FILTER_ID_WOL,
-        SWLAN_PKT_FILTER_ID_CTP,      SWLAN_PKT_FILTER_ID_NETBIOS_DGM, SWLAN_PKT_FILTER_ID_NETBIOS_NS,
-        SWLAN_PKT_FILTER_ID_LLMNR_V4, SWLAN_PKT_FILTER_ID_LLMNR_V6,    SWLAN_PKT_FILTER_ID_WSD_V4,
-        SWLAN_PKT_FILTER_ID_WSD_V6,   SWLAN_PKT_FILTER_ID_DROPBOX_LSP,
-    };
-    return index < SWLAN_PKT_FILTER_AWAKE_COUNT ? kIds[index] : 0u;
+    return index < SWLAN_PKT_FILTER_AWAKE_COUNT ? index + 1u : 0u;
 }
 
-static inline size_t swlan_pkt_filter_encode_ipv4_udp(uint32_t id, const uint8_t dst_mac[6], uint16_t dst_port,
-                                                      uint8_t *out, size_t out_cap, uint32_t *out_id)
-{
-    uint8_t mask[38];
-    uint8_t pattern[38];
-    for (size_t i = 0; i < sizeof(mask); ++i) {
-        mask[i] = 0u;
-        pattern[i] = 0u;
-    }
-    for (size_t i = 0; i < 6u; ++i) {
-        mask[i] = 0xFFu;
-        pattern[i] = dst_mac[i];
-    }
-    mask[12] = 0xFFu;
-    mask[13] = 0xFFu;
-    pattern[12] = 0x08u;
-    pattern[13] = 0x00u;
-    mask[14] = 0xFFu;
-    pattern[14] = 0x45u;
-    mask[23] = 0xFFu;
-    pattern[23] = 17u;
-    mask[36] = 0xFFu;
-    mask[37] = 0xFFu;
-    pattern[36] = (uint8_t)(dst_port >> 8);
-    pattern[37] = (uint8_t)(dst_port & 0xFFu);
-
-    const struct swlan_pkt_filter_spec spec = {
-        id, SWLAN_PKT_FILTER_TYPE_PATTERN, 0u, 0, (uint32_t)sizeof(mask), mask, pattern,
-    };
-    if (out_id)
-        *out_id = id;
-    return swlan_pkt_filter_add_encode(&spec, out, out_cap);
-}
-
-static inline size_t swlan_pkt_filter_encode_ipv6_udp(uint32_t id, const uint8_t dst_mac[6], uint16_t dst_port,
-                                                      uint8_t *out, size_t out_cap, uint32_t *out_id)
+static inline size_t swlan_pkt_filter_encode_udp(uint32_t id, const uint8_t dst_mac[6], bool ipv6, uint16_t dst_port,
+                                                 uint8_t *out, size_t out_cap, uint32_t *out_id)
 {
     uint8_t mask[58];
     uint8_t pattern[58];
-    for (size_t i = 0; i < sizeof(mask); ++i) {
-        mask[i] = 0u;
-        pattern[i] = 0u;
-    }
-    for (size_t i = 0; i < 6u; ++i) {
-        mask[i] = 0xFFu;
-        pattern[i] = dst_mac[i];
-    }
+    const size_t size = ipv6 ? 58u : 38u;
+    memset(mask, 0, size);
+    memset(pattern, 0, size);
+    memset(mask, 0xFF, 6u);
+    memcpy(pattern, dst_mac, 6u);
     mask[12] = 0xFFu;
     mask[13] = 0xFFu;
-    pattern[12] = 0x86u;
-    pattern[13] = 0xDDu;
-    mask[20] = 0xFFu;
-    pattern[20] = 17u;
-    mask[56] = 0xFFu;
-    mask[57] = 0xFFu;
-    pattern[56] = (uint8_t)(dst_port >> 8);
-    pattern[57] = (uint8_t)(dst_port & 0xFFu);
+    switch_put_be16(pattern + 12, ipv6 ? 0x86DDu : 0x0800u);
+    if (!ipv6) {
+        mask[14] = 0xFFu;
+        pattern[14] = 0x45u;
+    }
+    const size_t proto_off = ipv6 ? 20u : 23u;
+    const size_t port_off = ipv6 ? 56u : 36u;
+    mask[proto_off] = 0xFFu;
+    pattern[proto_off] = 17u;
+    mask[port_off] = 0xFFu;
+    mask[port_off + 1u] = 0xFFu;
+    switch_put_be16(pattern + port_off, dst_port);
 
     const struct swlan_pkt_filter_spec spec = {
-        id, SWLAN_PKT_FILTER_TYPE_PATTERN, 0u, 0, (uint32_t)sizeof(mask), mask, pattern,
+        id, SWLAN_PKT_FILTER_TYPE_PATTERN, 0u, 0, (uint32_t)size, mask, pattern,
     };
     if (out_id)
         *out_id = id;
@@ -496,11 +388,22 @@ static inline size_t swlan_pkt_filter_awake_encode(unsigned index, uint8_t *out,
         {0x08u, 0x42u},  // Raw Wake-on-LAN
         {0x90u, 0x00u},  // Ethernet CTP/Loopback
     };
-    static const uint8_t kBcastMac[6] = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
-    static const uint8_t kLlmnrV4Mac[6] = {0x01u, 0x00u, 0x5Eu, 0x00u, 0x00u, 0xFCu};  // 224.0.0.252
-    static const uint8_t kLlmnrV6Mac[6] = {0x33u, 0x33u, 0x00u, 0x01u, 0x00u, 0x03u};  // ff02::1:3
-    static const uint8_t kWsdV4Mac[6] = {0x01u, 0x00u, 0x5Eu, 0x7Fu, 0xFFu, 0xFAu};    // 239.255.255.250
-    static const uint8_t kWsdV6Mac[6] = {0x33u, 0x33u, 0x00u, 0x00u, 0x00u, 0x0Cu};    // ff02::c
+
+    struct swlan_udp_filter_row {
+        uint32_t id;
+        uint8_t mac[6];
+        bool ipv6;
+        uint16_t port;
+    };
+    static const struct swlan_udp_filter_row kUdpRows[7] = {
+        {SWLAN_PKT_FILTER_ID_NETBIOS_DGM, {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}, false, 138u},
+        {SWLAN_PKT_FILTER_ID_NETBIOS_NS, {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}, false, 137u},
+        {SWLAN_PKT_FILTER_ID_LLMNR_V4, {0x01u, 0x00u, 0x5Eu, 0x00u, 0x00u, 0xFCu}, false, 5355u},
+        {SWLAN_PKT_FILTER_ID_LLMNR_V6, {0x33u, 0x33u, 0x00u, 0x01u, 0x00u, 0x03u}, true, 5355u},
+        {SWLAN_PKT_FILTER_ID_WSD_V4, {0x01u, 0x00u, 0x5Eu, 0x7Fu, 0xFFu, 0xFAu}, false, 3702u},
+        {SWLAN_PKT_FILTER_ID_WSD_V6, {0x33u, 0x33u, 0x00u, 0x00u, 0x00u, 0x0Cu}, true, 3702u},
+        {SWLAN_PKT_FILTER_ID_DROPBOX_LSP, {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}, false, 17500u},
+    };
 
     if (index < 4u) {
         const struct swlan_pkt_filter_spec spec = {
@@ -510,25 +413,9 @@ static inline size_t swlan_pkt_filter_awake_encode(unsigned index, uint8_t *out,
             *out_id = spec.id;
         return swlan_pkt_filter_add_encode(&spec, out, out_cap);
     }
-
-    switch (swlan_pkt_filter_awake_id(index)) {
-    case SWLAN_PKT_FILTER_ID_NETBIOS_DGM:
-        return swlan_pkt_filter_encode_ipv4_udp(SWLAN_PKT_FILTER_ID_NETBIOS_DGM, kBcastMac, 138u, out, out_cap, out_id);
-    case SWLAN_PKT_FILTER_ID_NETBIOS_NS:
-        return swlan_pkt_filter_encode_ipv4_udp(SWLAN_PKT_FILTER_ID_NETBIOS_NS, kBcastMac, 137u, out, out_cap, out_id);
-    case SWLAN_PKT_FILTER_ID_LLMNR_V4:
-        return swlan_pkt_filter_encode_ipv4_udp(SWLAN_PKT_FILTER_ID_LLMNR_V4, kLlmnrV4Mac, 5355u, out, out_cap, out_id);
-    case SWLAN_PKT_FILTER_ID_LLMNR_V6:
-        return swlan_pkt_filter_encode_ipv6_udp(SWLAN_PKT_FILTER_ID_LLMNR_V6, kLlmnrV6Mac, 5355u, out, out_cap, out_id);
-    case SWLAN_PKT_FILTER_ID_WSD_V4:
-        return swlan_pkt_filter_encode_ipv4_udp(SWLAN_PKT_FILTER_ID_WSD_V4, kWsdV4Mac, 3702u, out, out_cap, out_id);
-    case SWLAN_PKT_FILTER_ID_WSD_V6:
-        return swlan_pkt_filter_encode_ipv6_udp(SWLAN_PKT_FILTER_ID_WSD_V6, kWsdV6Mac, 3702u, out, out_cap, out_id);
-    case SWLAN_PKT_FILTER_ID_DROPBOX_LSP:
-        return swlan_pkt_filter_encode_ipv4_udp(SWLAN_PKT_FILTER_ID_DROPBOX_LSP, kBcastMac, 17500u, out, out_cap,
-                                                out_id);
-    default:
-        break;
+    if (index < SWLAN_PKT_FILTER_AWAKE_COUNT) {
+        const struct swlan_udp_filter_row *r = &kUdpRows[index - 4u];
+        return swlan_pkt_filter_encode_udp(r->id, r->mac, r->ipv6, r->port, out, out_cap, out_id);
     }
 
     if (out_id)
@@ -550,10 +437,7 @@ static inline size_t swlan_wowl_pattern_clr_encode(uint8_t out[SWLAN_WOWL_PATTER
 {
     if (!out)
         return 0u;
-    out[0] = (uint8_t)'c';
-    out[1] = (uint8_t)'l';
-    out[2] = (uint8_t)'r';
-    out[3] = 0u;
+    memcpy(out, "clr", SWLAN_WOWL_PATTERN_CLR_WIRE);
     return SWLAN_WOWL_PATTERN_CLR_WIRE;
 }
 
@@ -564,40 +448,40 @@ static inline size_t swlan_wowl_pattern_add_encode(uint32_t id, uint32_t offset,
         return 0u;
     const uint32_t masksize = (len + 7u) / 8u;
     const uint32_t patternoffset = SWLAN_WOWL_PATTERN_HDR_SIZE + masksize;
-    const size_t body_len = (size_t)patternoffset + (size_t)len;
-    const size_t wire_len = 4u + body_len;
+    const size_t wire_len = 4u + (size_t)patternoffset + (size_t)len;
     if (wire_len > out_cap)
         return 0u;
-    out[0] = (uint8_t)'a';
-    out[1] = (uint8_t)'d';
-    out[2] = (uint8_t)'d';
-    out[3] = 0u;
-    swlan_offload_put32(out + 4u, masksize);
-    swlan_offload_put32(out + 8u, offset);
-    swlan_offload_put32(out + 12u, patternoffset);
-    swlan_offload_put32(out + 16u, len);
-    swlan_offload_put32(out + 20u, id);
-    swlan_offload_put32(out + 24u, 0u);
-    swlan_offload_put32(out + 28u, 0u);
+    memcpy(out, "add", 4u);
+    switch_put_le32(out + 4u, masksize);
+    switch_put_le32(out + 8u, offset);
+    switch_put_le32(out + 12u, patternoffset);
+    switch_put_le32(out + 16u, len);
+    switch_put_le32(out + 20u, id);
+    switch_put_le32(out + 24u, 0u);
+    switch_put_le32(out + 28u, 0u);
     const uint32_t full_bytes = len / 8u;
     const uint32_t rem_bits = len & 7u;
-    for (uint32_t i = 0u; i < full_bytes; ++i)
-        out[4u + SWLAN_WOWL_PATTERN_HDR_SIZE + i] = 0xFFu;
+    memset(out + 4u + SWLAN_WOWL_PATTERN_HDR_SIZE, 0xFF, full_bytes);
     if (rem_bits)
         out[4u + SWLAN_WOWL_PATTERN_HDR_SIZE + full_bytes] = (uint8_t)((1u << rem_bits) - 1u);
-    for (uint32_t i = 0u; i < len; ++i)
-        out[4u + patternoffset + i] = pattern[i];
+    memcpy(out + 4u + patternoffset, pattern, len);
     return wire_len;
+}
+
+static inline void swlan_mkeep_alive_put_hdr(uint8_t out[SWLAN_MKEEP_ALIVE_SIZE], uint8_t keep_alive_id,
+                                             uint32_t period_msec, uint16_t eth_len)
+{
+    switch_put_le16(out + 0, SWLAN_MKEEP_ALIVE_VERSION);
+    switch_put_le16(out + 2, (uint16_t)(SWLAN_MKEEP_ALIVE_SIZE + eth_len));
+    switch_put_le32(out + 4, period_msec);
+    switch_put_le16(out + 8, eth_len);
+    out[10] = keep_alive_id;
 }
 
 static inline size_t swlan_mkeep_alive_null_encode(uint8_t out[SWLAN_MKEEP_ALIVE_SIZE], uint8_t keep_alive_id,
                                                    uint32_t period_msec)
 {
-    swlan_offload_put16(out + 0, SWLAN_MKEEP_ALIVE_VERSION);
-    swlan_offload_put16(out + 2, SWLAN_MKEEP_ALIVE_SIZE);
-    swlan_offload_put32(out + 4, period_msec);
-    swlan_offload_put16(out + 8, 0u);
-    out[10] = keep_alive_id;
+    swlan_mkeep_alive_put_hdr(out, keep_alive_id, period_msec, 0u);
     return SWLAN_MKEEP_ALIVE_SIZE;
 }
 
@@ -616,13 +500,8 @@ static inline size_t swlan_mkeep_alive_frame_encode(uint8_t *out, size_t out_cap
     const size_t encoded_size = SWLAN_MKEEP_ALIVE_SIZE + eth_len;
     if (out_cap < encoded_size)
         return 0u;
-    swlan_offload_put16(out + 0, SWLAN_MKEEP_ALIVE_VERSION);
-    swlan_offload_put16(out + 2, (uint16_t)encoded_size);
-    swlan_offload_put32(out + 4, period_msec);
-    swlan_offload_put16(out + 8, (uint16_t)eth_len);
-    out[10] = keep_alive_id;
-    for (size_t i = 0u; i < eth_len; ++i)
-        out[SWLAN_MKEEP_ALIVE_SIZE + i] = eth[i];
+    swlan_mkeep_alive_put_hdr(out, keep_alive_id, period_msec, (uint16_t)eth_len);
+    memcpy(out + SWLAN_MKEEP_ALIVE_SIZE, eth, eth_len);
     return encoded_size;
 }
 
@@ -635,14 +514,10 @@ static inline size_t swlan_keepalive_frame_build_eth(uint8_t *out_eth, size_t ou
     const size_t frame_len = 14u + ip_len;
     if (out_cap < frame_len)
         return 0u;
-    for (size_t i = 0u; i < 6u; ++i)
-        out_eth[i] = dst_mac[i];
-    for (size_t i = 0u; i < 6u; ++i)
-        out_eth[6u + i] = src_mac[i];
-    out_eth[12] = (uint8_t)(ethertype >> 8);
-    out_eth[13] = (uint8_t)(ethertype & 0xFFu);
-    for (size_t i = 0u; i < ip_len; ++i)
-        out_eth[14u + i] = ip_pkt[i];
+    memcpy(out_eth, dst_mac, 6u);
+    memcpy(out_eth + 6u, src_mac, 6u);
+    switch_put_be16(out_eth + 12u, ethertype);
+    memcpy(out_eth + 14u, ip_pkt, ip_len);
     return frame_len;
 }
 
@@ -650,9 +525,7 @@ static inline size_t swlan_keepalive_frame_build_eth(uint8_t *out_eth, size_t ou
 // in TCP_RETRANSHZ (1000 Hz / ms) ticks without dividing by TCP_RETRANSHZ.
 static inline uint16_t swlan_tcpka_xnu_ticks_to_sec(uint16_t ticks_ms)
 {
-    if (ticks_ms == 0u)
-        return 0u;
-    return (uint16_t)(((uint32_t)ticks_ms + 999u) / 1000u);
+    return ticks_ms == 0u ? 0u : (uint16_t)(((uint32_t)ticks_ms + 999u) / 1000u);
 }
 
 static inline bool swlan_tcpka_parse_ipv4_probe(const uint8_t *ip, size_t ip_len, const uint8_t dst_mac[6],
@@ -663,20 +536,16 @@ static inline bool swlan_tcpka_parse_ipv4_probe(const uint8_t *ip, size_t ip_len
         return false;
     if (((unsigned)dst_mac[0] | dst_mac[1] | dst_mac[2] | dst_mac[3] | dst_mac[4] | dst_mac[5]) == 0u)
         return false;
-    if ((ip[0] >> 4) != 4u)
+    if ((ip[0] >> 4) != 4u || ip[9] != 6u)
         return false;
     const size_t ihl = (size_t)(ip[0] & 0x0Fu) * 4u;
     if (ihl < 20u || ip_len < ihl + 20u)
         return false;
-    if (ip[9] != 6u)
-        return false;
 
     const uint8_t *tcp = ip + ihl;
-    const uint16_t src_port = swlan_offload_be16(tcp + 0u);
-    const uint16_t dst_port = swlan_offload_be16(tcp + 2u);
-    if (src_port == 0u || dst_port == 0u)
-        return false;
-    if (swlan_offload_be32(ip + 12u) == 0u || swlan_offload_be32(ip + 16u) == 0u)
+    const uint16_t src_port = switch_be16(tcp + 0u);
+    const uint16_t dst_port = switch_be16(tcp + 2u);
+    if (src_port == 0u || dst_port == 0u || switch_be32(ip + 12u) == 0u || switch_be32(ip + 16u) == 0u)
         return false;
 
     const uint16_t interval_sec = swlan_tcpka_xnu_ticks_to_sec(xnu_interval_ms);
@@ -686,22 +555,17 @@ static inline bool swlan_tcpka_parse_ipv4_probe(const uint8_t *ip, size_t ip_len
     uint16_t retry_total_sec = 0u;
     if (retry_step_sec > 0u) {
         const uint32_t retries = keep_cnt ? (uint32_t)keep_cnt : 1u;
-        uint32_t retry_sec = (uint32_t)interval_sec + retries * (uint32_t)retry_step_sec;
-        if (retry_sec > 0xFFFFu)
-            retry_sec = 0xFFFFu;
-        retry_total_sec = (uint16_t)retry_sec;
+        const uint32_t retry_sec = (uint32_t)interval_sec + retries * (uint32_t)retry_step_sec;
+        retry_total_sec = retry_sec > 0xFFFFu ? (uint16_t)0xFFFFu : (uint16_t)retry_sec;
     }
 
-    for (size_t i = 0u; i < 6u; ++i)
-        out->dst_mac[i] = dst_mac[i];
-    for (size_t i = 0u; i < 4u; ++i) {
-        out->src_ip[i] = ip[12u + i];
-        out->dst_ip[i] = ip[16u + i];
-    }
+    memcpy(out->dst_mac, dst_mac, 6u);
+    memcpy(out->src_ip, ip + 12u, 4u);
+    memcpy(out->dst_ip, ip + 16u, 4u);
     out->src_port = src_port;
     out->dst_port = dst_port;
-    out->ipid = swlan_offload_be16(ip + 4u);
-    out->tcp_win = swlan_offload_be16(tcp + 14u);
+    out->ipid = switch_be16(ip + 4u);
+    out->tcp_win = switch_be16(tcp + 14u);
     out->tcp_flags = (uint16_t)(tcp[13] & 0x3Fu);
     if (out->tcp_flags == 0u)
         out->tcp_flags = SWLAN_TCPKA_TH_ACK;
@@ -711,22 +575,18 @@ static inline bool swlan_tcpka_parse_ipv4_probe(const uint8_t *ip, size_t ip_len
     out->pad = 0u;
     // XNU tcp_make_keepalive_frame(is_probe=TRUE) sets th_seq = htonl(snd_una - 1); BCM4356A3
     // tcpka_build_pkt transmits seq - 1 when payload_len == 0 and replies to peer probes with seq.
-    out->seq = swlan_offload_be32(tcp + 4u) + 1u;
-    out->ack = swlan_offload_be32(tcp + 8u);
+    out->seq = switch_be32(tcp + 4u) + 1u;
+    out->ack = switch_be32(tcp + 8u);
     return true;
 }
 
 static inline size_t swlan_tcpka_conn_add_encode(const struct swlan_tcp_keepalive *ka, uint8_t *out, size_t out_cap)
 {
-    if (!ka || !out || out_cap < SWLAN_TCPKA_CONN_ADD_SIZE)
-        return 0u;
-    if (ka->src_port == 0u || ka->dst_port == 0u)
+    if (!ka || !out || out_cap < SWLAN_TCPKA_CONN_ADD_SIZE || ka->src_port == 0u || ka->dst_port == 0u)
         return 0u;
     if (((unsigned)ka->dst_mac[0] | ka->dst_mac[1] | ka->dst_mac[2] | ka->dst_mac[3] | ka->dst_mac[4] |
-         ka->dst_mac[5]) == 0u)
-        return 0u;
-    if (((unsigned)ka->src_ip[0] | ka->src_ip[1] | ka->src_ip[2] | ka->src_ip[3]) == 0u ||
-        ((unsigned)ka->dst_ip[0] | ka->dst_ip[1] | ka->dst_ip[2] | ka->dst_ip[3]) == 0u)
+         ka->dst_mac[5]) == 0u ||
+        switch_le32(ka->src_ip) == 0u || switch_le32(ka->dst_ip) == 0u)
         return 0u;
 
     // Firmware fires periodic probes when cnt == interval (interval + 1 s) and skips TX when 0.
@@ -744,35 +604,26 @@ static inline size_t swlan_tcpka_conn_add_encode(const struct swlan_tcp_keepaliv
             if (retry < min_retry)
                 retry = min_retry;
         }
-        if (retry > 0xFFFFu)
-            retry = 0xFFFFu;
-        wire_retry = (uint16_t)retry;
+        wire_retry = retry > 0xFFFFu ? (uint16_t)0xFFFFu : (uint16_t)retry;
     }
 
-    for (size_t i = 0u; i < SWLAN_TCPKA_CONN_ADD_SIZE; ++i)
-        out[i] = 0u;
-
-    swlan_offload_put32(out + 0x00u, 0u);
-    swlan_offload_put16(out + 0x04u, wire_interval);
-    swlan_offload_put16(out + 0x06u, wire_retry);
-    for (size_t i = 0u; i < 6u; ++i)
-        out[0x08u + i] = ka->dst_mac[i];
-    for (size_t i = 0u; i < 4u; ++i) {
-        out[0x0Eu + i] = ka->src_ip[i];
-        out[0x12u + i] = ka->dst_ip[i];
-    }
-    swlan_offload_put16(out + 0x16u, ka->ipid);
-    swlan_offload_put16(out + 0x18u, ka->src_port);
-    swlan_offload_put16(out + 0x1Au, ka->dst_port);
+    memset(out, 0, SWLAN_TCPKA_CONN_ADD_SIZE);
+    switch_put_le16(out + 0x04u, wire_interval);
+    switch_put_le16(out + 0x06u, wire_retry);
+    memcpy(out + 0x08u, ka->dst_mac, 6u);
+    memcpy(out + 0x0Eu, ka->src_ip, 4u);
+    memcpy(out + 0x12u, ka->dst_ip, 4u);
+    switch_put_le16(out + 0x16u, ka->ipid);
+    switch_put_le16(out + 0x18u, ka->src_port);
+    switch_put_le16(out + 0x1Au, ka->dst_port);
     out[0x1Cu] = ka->ip_ttl;
-    swlan_offload_put32(out + 0x20u, ka->seq);
-    swlan_offload_put32(out + 0x24u, ka->ack);
+    switch_put_le32(out + 0x20u, ka->seq);
+    switch_put_le32(out + 0x24u, ka->ack);
     // Keep payload_len == 0: avoids the stock firmware session-list head bug and sends RFC 1122 probes.
-    swlan_offload_put32(out + 0x28u, 0u);
     const uint16_t flags = (uint16_t)(ka->tcp_flags & 0x003Fu);
-    swlan_offload_put16(out + 0x2Cu, flags ? flags : SWLAN_TCPKA_TH_ACK);
-    swlan_offload_put16(out + 0x2Eu, ka->tcp_win);
-    swlan_offload_put32(out + 0x70u, (uint32_t)(int32_t)SWLAN_TCPKA_RST_IMMEDIATE);
+    switch_put_le16(out + 0x2Cu, flags ? flags : SWLAN_TCPKA_TH_ACK);
+    switch_put_le16(out + 0x2Eu, ka->tcp_win);
+    switch_put_le32(out + 0x70u, (uint32_t)(int32_t)SWLAN_TCPKA_RST_IMMEDIATE);
     return SWLAN_TCPKA_CONN_ADD_SIZE;
 }
 
@@ -780,10 +631,9 @@ static inline size_t swlan_tcpka_conn_enable_encode(uint32_t sess_id, bool enabl
 {
     if (!out || out_cap < SWLAN_TCPKA_CONN_ENABLE_SIZE || sess_id == 0u || sess_id > SWLAN_TCPKA_MAX_SESSIONS)
         return 0u;
-    for (size_t i = 0u; i < SWLAN_TCPKA_CONN_ENABLE_SIZE; ++i)
-        out[i] = 0u;
-    swlan_offload_put32(out + 0x00u, sess_id);
-    swlan_offload_put32(out + 0x04u, enable ? 1u : 0u);
+    memset(out, 0, SWLAN_TCPKA_CONN_ENABLE_SIZE);
+    switch_put_le32(out + 0x00u, sess_id);
+    switch_put_le32(out + 0x04u, enable ? 1u : 0u);
     return SWLAN_TCPKA_CONN_ENABLE_SIZE;
 }
 
@@ -792,8 +642,8 @@ static inline bool swlan_tcpka_wake_cause_decode(const uint8_t *buf, size_t len,
 {
     if (!buf || len < SWLAN_TCPKA_WAKE_CAUSE_SIZE || !out_sess_id || !out_cause)
         return false;
-    *out_sess_id = swlan_offload_get32(buf + 0u);
-    *out_cause = swlan_offload_get32(buf + 4u);
+    *out_sess_id = switch_le32(buf + 0u);
+    *out_cause = switch_le32(buf + 4u);
     return true;
 }
 

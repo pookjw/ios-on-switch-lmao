@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include <kern/clock.h>
 #include <sys/errno.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if DEVELOPMENT || DEBUG
 #include <IOKit/IOLib.h>
 #include "SwitchWLANA3State.h"
@@ -98,15 +98,6 @@ void diagnosticReply(const SwitchWLANA3Job &job, const switch_a3_reply &reply, c
           host.tx_rejected, host.tx_sent, host.tx_expired, host.tx_cancelled, host.tx_failed, host.tx_ack_missing);
     diagnosticFault("first", snapshot.first_fault);
     diagnosticFault("latest", snapshot.latest_fault);
-}
-#endif
-
-#if DEVELOPMENT || DEBUG
-uint64_t hostNs()
-{
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
 }
 #endif
 
@@ -402,7 +393,7 @@ void switch_wlan_a3_exchange_async(const SwitchWLANA3Job &job, switch_a3_exchang
     gExchange.ctx = ctx;
     gExchange.token = token;
 #if DEVELOPMENT || DEBUG
-    gExchange.diagnostic = diagnosticRequest(job, hostNs());
+    gExchange.diagnostic = diagnosticRequest(job, switch_now_ns());
     gExchange.capacity =
         gExchange.diagnostic ? sizeof(switch_a3_reply) + sizeof(struct switch_a3_diagnostic) : sizeof(switch_a3_reply);
 #else

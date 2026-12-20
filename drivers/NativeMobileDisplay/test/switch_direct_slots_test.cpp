@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <gtest/gtest.h>
 #include <array>
+#include <atomic>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
+#include "../SwitchAsyncPresent.h"
+#include "../SwitchDirectSlotOwner.h"
+#include "../SwitchDisplayCde.h"
 #include "../../TegraVIC/SwitchNativeScanout.h"
+#include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/TegraGM20BLayout.h"
+#include "display_dc_test_model.h"
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 constexpr int kIOMemoryMapperNone = 0, kIODirectionOut = 1, kIOReturnSuccess = 0;
@@ -22,20 +29,7 @@ namespace {
 std::vector<std::string> gOrder;
 }
 
-class OSObject {
-public:
-    unsigned refs = 1;
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        --refs;
-    }
-};
+class OSObject : public display_test::RefCounted {};
 
 class IOMemoryDescriptor : public OSObject {
 public:
@@ -70,6 +64,22 @@ namespace {
 void *nextHoldPtr;
 unsigned surfaceHoldCalls, surfaceUnholdCalls;
 bool surfaceIsCompressed, compressDuringHold;
+int heldInfoTiled = -1;
+uint32_t heldInfoYLog2 = 4;
+int heldInfoCompressed = 0;
+int surfaceQueryTiled = -1;
+int surfaceQueryCompressed = 0;
+uint32_t surfaceQueryYLog2 = 4;
+bool cdeInfoEnabled = false;
+switch_gpu_cde_info nextCdeInfo = {};
+}
+
+extern "C" int tegra_gm20b_surface_cde_info(uint64_t, uint32_t, uint32_t, uint32_t, struct switch_gpu_cde_info *out)
+{
+    if (!cdeInfoEnabled || !out)
+        return -1;
+    *out = nextCdeInfo;
+    return 0;
 }
 
 void *tegra_gm20b_surface_hold(uint64_t, int *tiled)
@@ -98,8 +108,35 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t)
     return surfaceIsCompressed ? 1 : 0;
 }
 
+extern "C" int tegra_gm20b_surface_query(uint64_t, tgm_layout *layout, int *compressed)
+{
+    if (surfaceQueryTiled < 0)
+        return -1;
+    if (layout) {
+        *layout = {};
+        layout->y_log2 = surfaceQueryYLog2;
+    }
+    if (compressed)
+        *compressed = surfaceQueryCompressed;
+    return surfaceQueryTiled;
+}
+
+extern "C" int tegra_gm20b_surface_held_info(const void *, tgm_layout *layout, int *compressed)
+{
+    if (heldInfoTiled < 0)
+        return -1;
+    if (layout) {
+        *layout = {};
+        layout->y_log2 = heldInfoYLog2;
+    }
+    if (compressed)
+        *compressed = heldInfoCompressed;
+    return heldInfoTiled;
+}
+
 namespace {
 SwitchNativeScanout next;
+uint64_t freshContent;  // nonzero: each snapshot finds the surface written again since the last
 unsigned leases, lookups, heldSnapshots;
 int error, heldError;
 switch_gpu_backing *heldSeen;
@@ -127,6 +164,11 @@ struct Display {
     static constexpr int kSlot0 = 3, kNoBuffer = -1;
     static constexpr unsigned kSlots = 5;
     static constexpr uint64_t kProbeSlot = 0x10000000, kSlotSpan = 4u << 20;
+    static constexpr uint64_t kSlotCdeBytes = 64ULL << 10, kSlotCdeOffset = kSlotSpan - kSlotCdeBytes;
+    static constexpr uint32_t kSlotCdeMaxPages = static_cast<uint32_t>(kSlotCdeBytes / 4096ULL);
+    static constexpr uint32_t kNativeBlockWidth = 720u, kNativeBlockHeight = 1280u;
+    static constexpr uint32_t kBlockSurfaceKind = 2u | (4u << 4);
+    static constexpr uint32_t kScanCdeMode = TEGRA_SCANOUT_COPY_CDE_H;
 
     struct DirectSlot {
         IOMemoryDescriptor *memory;
@@ -138,6 +180,12 @@ struct Display {
         SwitchNativeScanout *read = nullptr;
         uint64_t allocationId = 0, allocationGeneration = 0, sourceOffset = 0;
         addr64_t firstPa = 0;
+        bool compressed = false;
+        bool cdePromised = false;
+        uint32_t cdePages = 0;
+        uint64_t cdeIova = 0;
+        uint64_t cdeCompbitsPa = 0;
+        native_planes::CdeState cde = {};
     } slots[kSlots] = {};
 
     TegraScanoutRing ring;
@@ -164,7 +212,25 @@ struct Display {
         ++cleanDomainGranulesCalls;
     }
 
+    bool directSlotPinned(unsigned k) const
+    {
+        const int entry = kSlot0 + static_cast<int>(k);
+        return ring.busy(entry) || gpuDirect == entry || gpuPresentedEntry == entry;
+    }
+
+    void lockDomain()
+    {}
+
+    void unlockDomain()
+    {}
+
+    void scheduleIdleDirectReadRelease()
+    {
+        releaseIdleDirectReadsWorker();
+    }
+
     // SwitchDirectVisibleDisplay.h's: the slot's backing held scanned from its mapping to its drop.
+    static constexpr uint32_t kScanBlockLog2 = 4;
     switch_gpu_backing *scanoutHeld[kSlots] = {};
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     switch_gpu_scanout_look directLook = {};
@@ -202,6 +268,8 @@ int switch_native_scanout_pitch_held(OSObject *, switch_gpu_backing *held, Switc
     ++heldSnapshots;
     heldSeen = held;
     *out = heldError ? SwitchNativeScanout{} : next;
+    if (freshContent && out->lease)
+        out->allocation.content_generation = ++freshContent;
     if (out->lease)
         ++leases;
     return heldError;
@@ -211,6 +279,8 @@ int switch_native_scanout_pitch(OSObject *, SwitchNativeScanout *out)
 {
     ++lookups;
     *out = error ? SwitchNativeScanout{} : next;
+    if (freshContent && out->lease)
+        out->allocation.content_generation = ++freshContent;
     if (out->lease)
         ++leases;
     return error;
@@ -249,18 +319,25 @@ protected:
         for (unsigned p = 0; p < pages.size(); ++p)
             pages[p] = 0x80000000ULL + p * 4096;
         next = {};
-        next.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        next.lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
         next.allocation.pages = pages.data();
         next.allocation.page_count = unsigned(pages.size());
         next.allocation.allocation_id = 1;
         next.allocation.allocation_generation = 1;
         next.allocation.content_generation = 1;
         error = heldError = 0;
+        freshContent = 0;
         leases = lookups = heldSnapshots = 0;
         heldSeen = nullptr;
         nextHoldPtr = nullptr;
         surfaceHoldCalls = surfaceUnholdCalls = 0;
         surfaceIsCompressed = compressDuringHold = false;
+        heldInfoTiled = -1;
+        heldInfoYLog2 = 4;
+        heldInfoCompressed = 0;
+        surfaceQueryTiled = -1;
+        surfaceQueryCompressed = 0;
+        surfaceQueryYLog2 = 4;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
         nextLook = {};
 #endif
@@ -534,4 +611,193 @@ TEST_F(DirectSlots, EvictionAndDropFlushSmmuBeforeUnpinningPages)
     ASSERT_LT(dropComplete, gOrder.size());
     EXPECT_LT(dropUnmap, dropFlush);
     EXPECT_LT(dropFlush, dropComplete);
+}
+
+TEST_F(DirectSlots, IdleSlotWithStaleReadReplacesSnapshotWithoutFallback)
+{
+    ASSERT_EQ(offer(), 3);
+    EXPECT_EQ(leases, 1u);
+    // Slot 0 is NOT pinned (ring does not hold it), yet releaseIdleDirectReads() has not run yet.
+    // A newer content_generation on the same surface must replace the stale idle read in place instead of failing.
+    next.allocation.content_generation = 2;
+    ASSERT_EQ(offer(), 3);
+    EXPECT_EQ(leases, 1u);
+    EXPECT_EQ(display->slots[0].read->allocation.content_generation, 2u);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(display->probeDomain.unmaps, 0u);
+}
+
+TEST_F(DirectSlots, DisallowingMapHitsWarmSlotAndReportsMissWithoutMapping)
+{
+    int snapError = 0;
+    bool mapNeeded = false;
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false, &snapError, false, &mapNeeded), -1);
+    EXPECT_EQ(snapError, 0);
+    EXPECT_TRUE(mapNeeded);
+    EXPECT_EQ(display->probeDomain.maps, 0u);
+    EXPECT_EQ(memory.prepareCalls, 0u);
+    EXPECT_EQ(leases, 0u);
+
+    ASSERT_EQ(offer(), 3);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    const unsigned preparesAfterMap = memory.prepareCalls;
+
+    mapNeeded = false;
+    next.allocation.content_generation = 2;
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false, &snapError, false, &mapNeeded), 3);
+    EXPECT_FALSE(mapNeeded);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(memory.prepareCalls, preparesAfterMap);
+
+    // Allocation growth requires a remap; allowMap=false reports mapNeeded without touching the SMMU domain.
+    next.allocation.allocation_generation = 2;
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false, &snapError, false, &mapNeeded), -1);
+    EXPECT_TRUE(mapNeeded);
+    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(memory.prepareCalls, preparesAfterMap);
+}
+
+// The display's present worker and its gate on two threads around the real slot code, with the display's rule
+// (SwitchDirectSlotOwner.h; its call sites are held by AsyncPresentDisplaySource.TheDirectSlotsHaveOneOwnerAtATime):
+// the worker's prepare runs directSlotFor only between the gate's post and drain; the gate releases idle reads and runs
+// its own offer only when it owns the slots, and a release it wanted meanwhile runs at the drain. Every snapshot finds
+// a new frame, so each one replaces the slot's read and releases the last. No step of one side may overlap the other's,
+// and the leases come out even.
+TEST_F(DirectSlots, ThePresentWorkerAndTheGateNeverRunTheSlotCodeAtOnce)
+{
+    freshContent = 1;
+    std::atomic<int> inside{0};
+    const auto exclusive = [&](auto step) {
+        EXPECT_EQ(inside.fetch_add(1), 0) << "the gate and the worker ran the slot code at once";
+        step();
+        inside.fetch_sub(1);
+    };
+    switch_display::DirectSlotOwner owner;
+    switch_display::SpscQueue<int, 8> toWorker, fromWorker;
+    std::atomic<bool> stop{false};
+    std::thread worker([&] {
+        int item = 0;
+        while (!stop.load(std::memory_order_acquire) || !toWorker.empty()) {
+            if (!toWorker.pop(item)) {
+                std::this_thread::yield();
+                continue;
+            }
+            int entry = 0;
+            exclusive([&] {
+                entry = offer();
+            });
+            while (!fromWorker.push(entry))
+                std::this_thread::yield();
+        }
+    });
+    unsigned posted = 0, drained = 0;
+    const auto drain = [&] {
+        int entry = 0;
+        while (fromWorker.pop(entry)) {
+            ++drained;
+            EXPECT_EQ(entry, 3);
+            if (owner.drained())
+                exclusive([&] {
+                    display->releaseIdleDirectReadsWorker();
+                });
+        }
+    };
+    for (int step = 0; step < 4000; ++step) {
+        drain();
+        switch (step % 4) {
+        case 0:
+            if (posted - drained < 2) {
+                owner.posted();
+                if (toWorker.push(step))
+                    ++posted;
+                else
+                    owner.unposted();
+            }
+            break;
+        case 1:
+            if (owner.releaseNow())
+                exclusive([&] {
+                    display->releaseIdleDirectReadsWorker();
+                });
+            break;
+        default:
+            if (owner.gateOwns())
+                exclusive([&] {
+                    EXPECT_EQ(offer(), 3);
+                });
+            break;
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    worker.join();
+    drain();
+    EXPECT_EQ(drained, posted);
+    EXPECT_TRUE(owner.gateOwns());
+    EXPECT_EQ(leases, display->slots[0].read && display->slots[0].read->lease ? 1u : 0u)
+        << "a lease leaked or was released twice";
+}
+
+TEST_F(DirectSlots, ReusedSlotRefreshesLiveLayoutWhenSurfaceUntiles)
+{
+    nextHoldPtr = reinterpret_cast<void *>(0x4200);
+    heldInfoTiled = 1;
+    heldInfoYLog2 = 4;
+    ASSERT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, true), 3);
+    EXPECT_TRUE(display->slots[0].tiled);
+
+    heldInfoTiled = 0;
+    ASSERT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, false), 3);
+    EXPECT_FALSE(display->slots[0].tiled);
+
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nextHoldPtr, pages[0], true));
+    EXPECT_FALSE(Display::surfaceHeldUnscannable(nextHoldPtr, pages[0], false));
+}
+
+TEST_F(DirectSlots, UnheldTiledSlotAndTiledQueryAreRejectedAsUnscannable)
+{
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nullptr, pages[0], true));
+    EXPECT_EQ(display->directSlotFor(&surface, &memory, 256, 16384, true), -1);
+    EXPECT_EQ(leases, 0u);
+
+    surfaceQueryTiled = 1;
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
+    EXPECT_EQ(offer(), -1);
+    EXPECT_EQ(leases, 0u);
+
+    surfaceQueryTiled = 0;
+    surfaceQueryCompressed = 1;
+    EXPECT_TRUE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
+    surfaceQueryCompressed = 0;
+    EXPECT_FALSE(Display::surfaceHeldUnscannable(nullptr, pages[0], false));
+}
+
+TEST_F(DirectSlots, CompressedSlotMapsCompbitsAtSlotCdeOffsetAndUnmapsOnDetach)
+{
+    nextHoldPtr = reinterpret_cast<void *>(0x4200);
+    heldInfoTiled = 1;
+    heldInfoYLog2 = 4;
+    heldInfoCompressed = 1;
+    cdeInfoEnabled = true;
+    nextCdeInfo = {};
+    nextCdeInfo.compressed = 1;
+    nextCdeInfo.contiguous = 1;
+    nextCdeInfo.zbc_color = 0xff334455u;
+    nextCdeInfo.compbits_pa = 0x90000000ULL;
+    nextCdeInfo.compbits_pages = 5u;
+
+    const int entry = display->directSlotFor(&surface, &memory, 3072, 16384, true);
+    ASSERT_EQ(entry, 3);
+    EXPECT_TRUE(display->slots[0].compressed);
+    EXPECT_TRUE(display->slots[0].cde.enabled());
+    EXPECT_EQ(display->slots[0].cdePages, 5u);
+    EXPECT_EQ(display->slots[0].cdeIova, Display::kProbeSlot + Display::kSlotCdeOffset);
+    EXPECT_EQ(display->slots[0].cde.comptagBaseLo, static_cast<uint32_t>(Display::kProbeSlot + Display::kSlotCdeOffset));
+    EXPECT_EQ(display->slots[0].cde.zbcColor, 0xff334455u);
+    EXPECT_EQ(display->probeDomain.maps, 2u);
+
+    display->dropSlot(0);
+    EXPECT_EQ(display->probeDomain.unmaps, 2u);
+    EXPECT_EQ(display->slots[0].cdePages, 0u);
+    cdeInfoEnabled = false;
+    nextCdeInfo = {};
 }

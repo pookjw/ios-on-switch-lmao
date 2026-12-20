@@ -4,12 +4,13 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <fstream>
-#include <sstream>
 #include <string>
+
+#include "kernel/tests/test_text.h"
 
 #include <switch/sched_clutch_ageout.h>
 
+using switch_ios::test::ReadRunfile;
 using testing::HasSubstr;
 using testing::Not;
 
@@ -19,14 +20,6 @@ constexpr uint64_t kThreshold = 9600000;
 constexpr uint64_t kRatio = 10;
 constexpr uint64_t kMinWindow = kThreshold / kRatio;
 constexpr uint8_t kInteractivePri = 8;
-
-std::string Text(const char *path)
-{
-    std::ifstream file(path, std::ios::binary);
-    std::stringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
 
 TEST(SwitchSchedClutchAgeout, ZeroPendingIntervalsLeavesCountersUntouchedWithoutDivByZero)
 {
@@ -99,7 +92,7 @@ TEST(SwitchSchedClutchAgeout, ClampsPendingIntervalsWithoutUint8Wrap)
 TEST(SwitchSchedClutchAgeout, BothTreesWireAgeoutAndNonDispatchRemoval)
 {
     for (const char *path : {SCHED_CLUTCH_10063, SCHED_CLUTCH_12377}) {
-        const std::string s = Text(path);
+        const std::string s = ReadRunfile(path);
         EXPECT_THAT(s, HasSubstr("#include <switch/sched_clutch_ageout.h>")) << path;
         EXPECT_THAT(s, HasSubstr("switch_sched_clutch_pending_adjust(")) << path;
         EXPECT_THAT(s, HasSubstr("switch_sched_clutch_pending_intervals(")) << path;

@@ -105,17 +105,35 @@ host_test(
     deps = [":hci_harness"],
 )
 
+host_library(
+    name = "sleep_le_harness",
+    srcs = [
+        "switch_bluetooth_sleep_le_harness.c",
+        "//drivers/SwitchBluetooth:SwitchBluetoothSleepLe.h",
+    ],
+    hdrs = ["switch_bluetooth_sleep_le_harness.h"],
+    copts = C_FLAGS,
+)
+
+host_test(
+    name = "switch_bluetooth_sleep_le_test",
+    srcs = ["switch_bluetooth_sleep_le_test.cpp"],
+    deps = [":sleep_le_harness"],
+)
+
 host_test(
     name = "switch_bluetooth_source_test",
     srcs = ["switch_bluetooth_source_test.cpp"],
     data = [
+        "//drivers/SwitchBluetooth:BlueTool/BlueTool.c",
         "//drivers/SwitchBluetooth:BlueTool/BlueTool.entitlements",
         "//drivers/SwitchBluetooth:BlueTool/BlueTool27.entitlements",
         "//drivers/SwitchBluetooth:SwitchBluetooth.cpp",
+        "//drivers/SwitchBluetooth:SwitchBluetooth.h",
         "//drivers/SwitchBluetooth:SwitchBluetoothHci.h",
         "//drivers/SwitchBluetooth:SwitchBluetoothLinks.h",
-        "//drivers/SwitchBluetooth:SwitchBluetoothWorkSignal.cpp",
-        "//drivers/SwitchBluetooth:SwitchBluetoothWorkSignal.h",
+        "//kits/SwitchLock:SwitchWorkSignal.cpp",
+        "//kits/SwitchLock:SwitchWorkSignal.h",
     ],
 )
 

@@ -287,4 +287,29 @@ TEST(SwitchNVENCFlight, SuspendingReturnsRetryAndDirectStateRetiresOutsideLock)
     EXPECT_EQ(p.retiredDirect[1],
               (std::pair<void *, void *>{reinterpret_cast<void *>(0x33), reinterpret_cast<void *>(0x44)}));
 }
+
+TEST(SwitchNVENCFlight, AbortActiveUnlinksAndAllowsDrainWithoutHanging)
+{
+    SwitchNVENCFlight<HostFlightPlatform> flight;
+    auto &p = flight.platform();
+
+    std::vector<std::pair<uint32_t, int>> seen;
+    auto cb = [](void *ctx, uint32_t fence, int result) {
+        static_cast<std::vector<std::pair<uint32_t, int>> *>(ctx)->emplace_back(fence, result);
+    };
+
+    p.lock();
+    flight.armLocked(1, 201, {cb, &seen});
+    flight.armLocked(2, 202, {cb, &seen});
+    flight.abortActiveLocked([](switch_host1x_fence *) {
+        return true;
+    });
+    flight.drainOverdueAndWaitLocked(-5);
+    EXPECT_EQ(flight.inFlight(), 0u);
+    p.unlock();
+
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(seen[0], (std::pair<uint32_t, int>{201u, -5}));
+    EXPECT_EQ(seen[1], (std::pair<uint32_t, int>{202u, -5}));
+}
 }  // namespace

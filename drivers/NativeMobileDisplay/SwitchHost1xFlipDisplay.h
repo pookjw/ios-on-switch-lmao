@@ -49,12 +49,6 @@ static int host1xFlipSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
-static int host1xFlipsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-    const int value = static_cast<int>(__atomic_load_n(&host1xFlipsLatched, __ATOMIC_RELAXED));
-    return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
 static void host1xFlipRegister()
 {
     if (host1xFlipRegistered)
@@ -66,20 +60,16 @@ static void host1xFlipRegister()
                       "flip's producer fails); read: the run");
     sysctl_register_oid(&host1xFlipOid);
     switch_sysctl_oid(&host1xFlipsOid, &sysctl__kern_children, "switch_flips_host1x",
-                      static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), host1xFlipsSysctl, "I",
+                      static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), switch_sysctl_u32, "I",
                       "window A flips since boot that host1x wrote and window A latched as written");
+    host1xFlipsOid.oid_arg1 = &host1xFlipsLatched;
     sysctl_register_oid(&host1xFlipsOid);
     host1xFlipRegistered = true;
 }
 
-template <typename Body> void host1xFlipOnLoop(Body body)
+template <typename Body> void host1xFlipOnLoop(Body &&body)
 {
-    getWorkLoop()->runAction(
-        [](OSObject *, void *b, void *, void *, void *) -> IOReturn {
-            (*static_cast<Body *>(b))();
-            return kIOReturnSuccess;
-        },
-        this, &body);
+    switch_run_on_workloop(getWorkLoop(), this, body);
 }
 
 void host1xFlipLine(char *line, size_t size)

@@ -138,8 +138,13 @@
 #include <vm/vm_compressor_info.h>
 #endif /* DEVELOPMENT || DEBUG */
 #include <switch/prefetch_vm.h>
+#include <switch/tiled_fault.h>
 #include <switch/vm_protect.h>
 #include <switch/vm_lazy_cow.h>
+#if CONFIG_A64X
+#include <arm/caches_internal.h>
+#include <switch/a64x_jit_pool.h>
+#endif
 #include <ptrcheck.h>
 #include <san/kasan.h>
 
@@ -2448,6 +2453,9 @@ vm_map_destroy_options(vm_map_t map, vm_map_destroy_options_t options __unused)
 	assert(map->guard_object_user == NULL);
 
 	switch_vm_lazy_rw_destroy(map);
+#if CONFIG_A64X
+	a64x_jit_pool_destroy(map);
+#endif
 
 	lck_rw_destroy(&map->ilock, &vm_map_lck_grp);
 
@@ -5249,6 +5257,9 @@ vm_map_enter_mem_object(
 					result = KERN_MEMORY_ERROR;
 					break;
 				}
+			} else if (__improbable(!kernel_prefault &&
+			    target_map != kernel_map && target_map->pmap != kernel_pmap &&
+			    switch_vm_tiled_page_maybe(UPL_PHYS_PAGE(page_list, i)))) {
 			} else {
 				if (object->phys_contiguous) {
 					/* no VM page to look up... */
@@ -5753,6 +5764,207 @@ switch_vm_lazy_rw_destroy(vm_map_t map)
 	lck_mtx_destroy(&victim->op_lock, &vm_map_lck_grp);
 	kfree_type(struct switch_vm_lazy_rw, victim);
 }
+
+#if CONFIG_A64X
+static bool
+a64x_vm_map_find_jit_gap(vm_map_t map, vm_map_offset_t pc, vm_map_size_t size,
+    vm_map_offset_t *va_out)
+{
+	uint64_t win_lo = 0, win_hi = 0;
+	a64x_jit_pool_search_window((uint64_t)pc, (uint64_t)map->min_offset,
+	    (uint64_t)map->max_offset, &win_lo, &win_hi);
+	if (win_lo >= win_hi || win_hi - win_lo < size) {
+		return false;
+	}
+	uint64_t align = (uint64_t)size;
+	uint64_t best = 0;
+	uint64_t best_dist = UINT64_MAX;
+	bool found = false;
+
+	vm_map_ilk_lock_shared(map);
+	vm_map_entry_t entry = VM_MAP_ENTRY_NULL;
+	vm_map_lookup_or_next(map, (vm_map_offset_t)win_lo, &entry);
+	uint64_t cursor = win_lo;
+	for (; entry != vm_map_to_entry(map) && (uint64_t)entry->vme_start < win_hi;
+	    entry = entry->vme_next) {
+		if ((uint64_t)entry->vme_start > cursor) {
+			uint64_t cand = 0;
+			if (a64x_jit_pool_gap_candidate((uint64_t)pc, cursor,
+			    (uint64_t)entry->vme_start, win_lo, win_hi,
+			    (uint64_t)size, align, &cand)) {
+				uint64_t d = a64x_jit_pool_abs_diff(cand, (uint64_t)pc);
+				if (!found || d < best_dist) {
+					best = cand;
+					best_dist = d;
+					found = true;
+				}
+			}
+		}
+		if ((uint64_t)entry->vme_end > cursor) {
+			cursor = (uint64_t)entry->vme_end;
+		}
+		if (cursor >= win_hi) {
+			break;
+		}
+	}
+	if (cursor < win_hi) {
+		uint64_t cand = 0;
+		if (a64x_jit_pool_gap_candidate((uint64_t)pc, cursor, win_hi,
+		    win_lo, win_hi, (uint64_t)size, align, &cand)) {
+			uint64_t d = a64x_jit_pool_abs_diff(cand, (uint64_t)pc);
+			if (!found || d < best_dist) {
+				best = cand;
+				found = true;
+			}
+		}
+	}
+	vm_map_ilk_unlock_shared(map);
+	if (found) {
+		*va_out = (vm_map_offset_t)best;
+	}
+	return found;
+}
+
+kern_return_t
+a64x_vm_map_alloc_jit_slab(vm_map_t map, vm_map_offset_t pc, vm_map_size_t size,
+    vm_map_offset_t *uva_out, vm_offset_t *kva_out)
+{
+	if (map == VM_MAP_NULL || map == kernel_map || vm_map_is_sealed(map) ||
+	    size == 0 || (size & PAGE_MASK) != 0 || (size & (size - 1)) != 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	vm_map_offset_t uva = 0;
+	if (!a64x_vm_map_find_jit_gap(map, pc, size, &uva)) {
+		return KERN_NO_SPACE;
+	}
+
+	vm_object_t obj = vm_object_allocate(size, map->serial_id);
+	if (obj == VM_OBJECT_NULL) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	/* Two refs: one transferred to kernel_map, one to user map. */
+	vm_object_reference(obj);
+
+	vm_map_offset_t kva = 0;
+	vm_map_kernel_flags_t kflags = VM_MAP_KERNEL_FLAGS_DATA_SHARED_ANYWHERE(.vm_tag = VM_KERN_MEMORY_OSFMK);
+	kern_return_t kr = vm_map_enter(kernel_map, &kva, size, 0, kflags, obj, 0, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+	if (kr != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		vm_object_deallocate(obj);
+		return kr;
+	}
+
+	kr = vm_map_wire_kernel(kernel_map, vm_sanitize_wrap_addr(kva),
+	    vm_sanitize_wrap_addr(kva + size), vm_sanitize_wrap_prot(VM_PROT_READ | VM_PROT_WRITE),
+	    VM_KERN_MEMORY_OSFMK, FALSE);
+	if (kr != KERN_SUCCESS) {
+		(void)mach_vm_deallocate_kernel(kernel_map, vm_sanitize_wrap_addr(kva),
+		    vm_sanitize_wrap_size(size));
+		vm_object_deallocate(obj);
+		return kr;
+	}
+
+	uint32_t *words = (uint32_t *)(uintptr_t)kva;
+	for (vm_map_size_t i = 0; i < size / sizeof(uint32_t); i++) {
+		words[i] = 0xD4200020u;
+	}
+	flush_dcache((vm_offset_t)kva, (unsigned int)size, FALSE);
+
+	/* Keep map ilocked so vme_resilient_codesign is set before any user thread can fault the slab. */
+	vm_map_kernel_flags_t uflags = VM_MAP_KERNEL_FLAGS_FIXED(
+	    .vm_tag = VM_MEMORY_OS_ALLOC_ONCE,
+	    .vmkf_keep_map_ilocked = true);
+	kr = vm_map_enter(map, &uva, size, 0, uflags, obj, 0, FALSE,
+	    VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_NONE);
+	if (kr != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		(void)vm_map_unwire(kernel_map, vm_sanitize_wrap_addr(kva),
+		    vm_sanitize_wrap_addr(kva + size), FALSE);
+		(void)mach_vm_deallocate_kernel(kernel_map, vm_sanitize_wrap_addr(kva),
+		    vm_sanitize_wrap_size(size));
+		return kr;
+	}
+
+	vm_map_entry_t entry = vm_map_store_lookup_entry(map, uva, false);
+	if (entry != VM_MAP_ENTRY_NULL && entry != vm_map_to_entry(map) &&
+	    entry->vme_start == uva && entry->vme_end == uva + size) {
+		entry->vme_resilient_codesign = TRUE;
+	}
+	vm_map_ilk_unlock(map);
+
+	*uva_out = uva;
+	*kva_out = (vm_offset_t)kva;
+	return KERN_SUCCESS;
+}
+
+void
+a64x_vm_map_free_jit_slab_kva(vm_offset_t kva, vm_map_size_t size)
+{
+	if (kva == 0 || size == 0) {
+		return;
+	}
+	(void)vm_map_unwire(kernel_map, vm_sanitize_wrap_addr(kva),
+	    vm_sanitize_wrap_addr(kva + size), FALSE);
+	(void)mach_vm_deallocate_kernel(kernel_map, vm_sanitize_wrap_addr(kva),
+	    vm_sanitize_wrap_size(size));
+}
+
+struct a64x_jit_pool *
+a64x_vm_map_get_jit_pool(vm_map_t map)
+{
+	return os_atomic_load(&map->a64x_jit_pool, acquire);
+}
+
+bool
+a64x_vm_map_install_jit_pool(vm_map_t map, struct a64x_jit_pool *pool,
+    struct a64x_jit_pool **existing_out)
+{
+	return os_atomic_cmpxchgv(&map->a64x_jit_pool, NULL, pool, existing_out, acq_rel);
+}
+
+struct a64x_jit_pool *
+a64x_vm_map_take_jit_pool(vm_map_t map)
+{
+	return os_atomic_xchg(&map->a64x_jit_pool, NULL, acq_rel);
+}
+
+kern_return_t
+a64x_vm_map_enter_aot_text(vm_map_t map, vm_map_offset_t va, vm_map_size_t size,
+    memory_object_control_t control)
+{
+	if (map == VM_MAP_NULL || map == kernel_map || size == 0 || control == MEMORY_OBJECT_CONTROL_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(
+	    .vmf_overwrite = true,
+	    .vmkf_keep_map_ilocked = true);
+	vmk_flags.vmkf_no_copy_on_read = 1;
+	vm_map_offset_ut map_va = vm_sanitize_wrap_addr(va);
+	kern_return_t kr = vm_map_enter_mem_object_control(
+	    map, &map_va, vm_sanitize_wrap_size(size), vm_sanitize_wrap_addr(0),
+	    vmk_flags, control, vm_sanitize_wrap_addr(0), TRUE,
+	    vm_sanitize_wrap_prot(VM_PROT_READ | VM_PROT_EXECUTE),
+	    vm_sanitize_wrap_prot(VM_PROT_READ | VM_PROT_EXECUTE),
+	    vm_sanitize_wrap_inherit(VM_INHERIT_DEFAULT));
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	vm_map_entry_t entry = vm_map_store_lookup_entry(map, va, false);
+	bool ok = entry != VM_MAP_ENTRY_NULL && entry != vm_map_to_entry(map) &&
+	    entry->vme_start == va && entry->vme_end == va + size;
+	if (ok) {
+		entry->vme_resilient_codesign = TRUE;
+	}
+	vm_map_ilk_unlock(map);
+	if (!ok) {
+		(void)mach_vm_deallocate_kernel(map, vm_sanitize_wrap_addr(va), vm_sanitize_wrap_size(size));
+		return KERN_FAILURE;
+	}
+	return KERN_SUCCESS;
+}
+#endif /* CONFIG_A64X */
 
 static bool
 switch_vm_lazy_rw_object_valid(vm_object_t obj)
@@ -6320,7 +6532,7 @@ vm_map_protect(
 		struct switch_vm_lazy_rw *lrw = switch_vm_lazy_rw_lookup(original_map);
 		if (lrw != NULL) {
 			lck_mtx_lock(&lrw->op_lock);
-			if (!set_max && new_prot == VM_PROT_READ) {
+			if (new_prot == VM_PROT_READ) {
 				lck_spin_lock(&lrw->table_lock);
 				bool overflow = switch_vm_lazy_rw_table_subtract_would_overflow(&lrw->table, start, end);
 				lck_spin_unlock(&lrw->table_lock);

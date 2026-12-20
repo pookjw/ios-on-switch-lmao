@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "../../kits/SwitchEndian/SwitchEndian.h"
+#include "../../kits/SwitchEndian/SwitchHex.h"
 #include "firmware/a3/sec_wire.h"
 
 namespace swlan::sec {
@@ -24,7 +26,7 @@ inline constexpr uint8_t kAkmSae = 8;
 
 inline bool isEapol(const uint8_t *frame, size_t length)
 {
-    return length >= 14 && ((static_cast<unsigned>(frame[12]) << 8) | frame[13]) == kEthPae;
+    return length >= 14 && switch_be16(frame + 12) == kEthPae;
 }
 
 inline uint16_t copyCompleteIes(uint8_t *dst, size_t dstCap, const uint8_t *src, size_t srcLen)
@@ -59,27 +61,7 @@ inline const uint8_t *element(const uint8_t *ies, size_t length, uint8_t id, siz
 
 inline bool pmkFromHex(const uint8_t *text, size_t length, uint8_t pmk[32])
 {
-    if (!text || length != 64)
-        return false;
-    for (size_t i = 0; i < 32; ++i) {
-        uint8_t byte = 0;
-        for (size_t nibble = 0; nibble < 2; ++nibble) {
-            const uint8_t c = text[2 * i + nibble];
-            uint8_t v = 0;
-            if (c >= '0' && c <= '9') {
-                v = static_cast<uint8_t>(c - '0');
-            } else if (c >= 'a' && c <= 'f') {
-                v = static_cast<uint8_t>(c - 'a' + 10);
-            } else if (c >= 'A' && c <= 'F') {
-                v = static_cast<uint8_t>(c - 'A' + 10);
-            } else {
-                return false;
-            }
-            byte = static_cast<uint8_t>((byte << 4) | v);
-        }
-        pmk[i] = byte;
-    }
-    return true;
+    return text && length == 64 && switch_hex_decode(reinterpret_cast<const char *>(text), pmk, 32);
 }
 
 struct ApSecurity {
@@ -128,16 +110,13 @@ inline void parseApSecurity(const uint8_t *ies, size_t ieLen, uint16_t caps, ApS
     }
     const uint8_t *b = rsn + 2;
     const size_t n = rsnLen - 2;
-    const auto le16 = [](const uint8_t *p) -> uint16_t {
-        return static_cast<uint16_t>(p[0] | (static_cast<unsigned>(p[1]) << 8));
-    };
     static const uint8_t kOdf[3] = {0x00, 0x0F, 0xAC};
-    if (le16(b) != 1) {
+    if (switch_le16(b) != 1) {
         out.rsnError = "unknown RSN version";
         return;
     }
     out.groupCcmp = !memcmp(b + 2, kOdf, 3) && b[5] == 4;
-    const size_t pairwiseCount = le16(b + 6);
+    const size_t pairwiseCount = switch_le16(b + 6);
     if (8 + 4 * pairwiseCount > n) {
         out.rsnError = "truncated RSN element";
         return;
@@ -152,7 +131,7 @@ inline void parseApSecurity(const uint8_t *ies, size_t ieLen, uint16_t caps, ApS
         out.rsnError = "no key management in the RSN element";
         return;
     }
-    const size_t akmCount = le16(b + akmAt);
+    const size_t akmCount = switch_le16(b + akmAt);
     if (akmAt + 2 + 4 * akmCount > n) {
         out.rsnError = "truncated RSN element";
         return;
@@ -170,12 +149,12 @@ inline void parseApSecurity(const uint8_t *ies, size_t ieLen, uint16_t caps, ApS
     }
     size_t pos = akmAt + 2 + 4 * akmCount;
     if (pos + 2 <= n) {
-        const uint16_t rsnCaps = le16(b + pos);
+        const uint16_t rsnCaps = switch_le16(b + pos);
         out.mfpr = (rsnCaps & (1u << 6)) != 0u;
         out.mfpc = (rsnCaps & (1u << 7)) != 0u;
         pos += 2;
         if (pos + 2 <= n) {
-            const size_t pmkidCount = le16(b + pos);
+            const size_t pmkidCount = switch_le16(b + pos);
             pos += 2;
             if (pmkidCount <= (n - pos) / 16) {
                 pos += pmkidCount * 16;
@@ -333,43 +312,18 @@ inline Status selectSecurity(const JoinInput &in, Plan &out, const char **why)
         }
     }
 
+    static constexpr uint8_t kRsnBase[28] = {
+        48, 20, 1,    0,    0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4,
+        1,  0,  0x00, 0x0F, 0xAC, 0,    0,    0, 0, 0, 0x00, 0x0F, 0xAC, 6,
+    };
     const bool withMfp = (out.flags & SWITCH_A3_SEC_FLAG_MFP_CAP) != 0u;
     const uint16_t rsnCaps = static_cast<uint16_t>(((out.flags & SWITCH_A3_SEC_FLAG_MFP_CAP) ? (1u << 7) : 0u) |
                                                    ((out.flags & SWITCH_A3_SEC_FLAG_MFP_REQ) ? (1u << 6) : 0u));
-    uint8_t *ie = out.rsnIe;
-    ie[0] = 48;
-    ie[1] = withMfp ? 26 : 20;
-    ie[2] = 1;
-    ie[3] = 0;
-    ie[4] = 0x00;
-    ie[5] = 0x0F;
-    ie[6] = 0xAC;
-    ie[7] = 4;
-    ie[8] = 1;
-    ie[9] = 0;
-    ie[10] = 0x00;
-    ie[11] = 0x0F;
-    ie[12] = 0xAC;
-    ie[13] = 4;
-    ie[14] = 1;
-    ie[15] = 0;
-    ie[16] = 0x00;
-    ie[17] = 0x0F;
-    ie[18] = 0xAC;
-    ie[19] = out.akm;
-    ie[20] = static_cast<uint8_t>(rsnCaps & 0xFFu);
-    ie[21] = static_cast<uint8_t>(rsnCaps >> 8);
-    if (withMfp) {
-        ie[22] = 0;
-        ie[23] = 0;
-        ie[24] = 0x00;
-        ie[25] = 0x0F;
-        ie[26] = 0xAC;
-        ie[27] = 6;
-        out.rsnIeLen = 28;
-    } else {
-        out.rsnIeLen = 22;
-    }
+    out.rsnIeLen = withMfp ? 28 : 22;
+    memcpy(out.rsnIe, kRsnBase, out.rsnIeLen);
+    out.rsnIe[1] = static_cast<uint8_t>(out.rsnIeLen - 2);
+    out.rsnIe[19] = out.akm;
+    switch_put_le16(out.rsnIe + 20, rsnCaps);
     return Status::kOk;
 }
 

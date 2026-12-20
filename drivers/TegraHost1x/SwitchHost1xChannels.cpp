@@ -494,23 +494,6 @@ uint32_t switch_host1x_channels_filter_stuck()
     return gFilterStuck;
 }
 
-void switch_host1x_channels_stop()
-{
-    bool locked[TEGRA_HOST1X_CHANNELS];
-    lockAllChannels(locked);
-    __atomic_store_n(&gRunning, false, __ATOMIC_RELEASE);
-    for (uint32_t n = 0; n < TEGRA_HOST1X_CHANNELS; n++) {
-        if (!locked[n])
-            continue;
-        Channel &c = gChannels[n];
-        channelWrite(n, CH_DMACTRL, DMACTRL_STOP);
-        if (c.roomArmed && switch_host1x_fence_remove(&c.room))
-            c.roomArmed = false;
-        wake(c);
-    }
-    unlockAllChannels(locked);
-}
-
 extern "C" int switch_host1x_job_reserve(uint32_t channel, uint32_t capacity, uint32_t **words)
 {
     if (!words || !capacity || capacity > SWITCH_HOST1X_ARENA_WORDS || channel >= TEGRA_HOST1X_CHANNELS)
@@ -738,6 +721,69 @@ extern "C" void tegra_host1x_channel_restart(uint32_t channel)
 }
 
 #include "SwitchHost1xDisplayChannel.h"
+
+SwitchHost1xDisplayStream *switch_host1x_channels_stop_locked()
+{
+    bool locked[TEGRA_HOST1X_CHANNELS];
+    lockAllChannels(locked);
+    __atomic_store_n(&gRunning, false, __ATOMIC_RELEASE);
+    SwitchHost1xDisplayStream *cancelled = nullptr;
+    if (locked[TEGRA_HOST1X_CHANNEL_DISPLAY] && gDisplayStream) {
+        SwitchHost1xDisplayStream *stream = gDisplayStream;
+        displayCancelLocked(true);
+        if (gDisplayStream == stream && switch_host1x_fence_remove(&stream->fence))
+            cancelled = stream;
+    }
+    uint32_t stopMask = 0;
+    for (uint32_t n = 0; n < TEGRA_HOST1X_CHANNELS; n++) {
+        if (locked[n])
+            stopMask |= 1u << n;
+    }
+    if (stopMask)
+        syncStopModify(stopMask, 0);
+    for (uint32_t n = 0; n < TEGRA_HOST1X_CHANNELS; n++) {
+        if (locked[n])
+            channelWrite(n, CH_DMACTRL, DMACTRL_STOP);
+    }
+    for (uint32_t n = 0; n < TEGRA_HOST1X_CHANNELS; n++) {
+        if (!locked[n])
+            continue;
+        const uint32_t put = channelRead(n, CH_DMAPUT);
+        uint32_t prevGet = channelRead(n, CH_DMAGET);
+        uint32_t stable = 0;
+        for (uint32_t attempt = 0; attempt < 100; ++attempt) {
+            const uint32_t ctrl = channelRead(n, CH_DMACTRL);
+            const uint32_t get = channelRead(n, CH_DMAGET);
+            if ((ctrl & DMACTRL_STOP) && get == put)
+                break;
+            if ((ctrl & DMACTRL_STOP) && get == prevGet) {
+                if (++stable >= 2)
+                    break;
+            } else {
+                stable = 0;
+                prevGet = get;
+            }
+            IODelay(10);
+        }
+        Channel &c = gChannels[n];
+        if (c.roomArmed && switch_host1x_fence_remove(&c.room))
+            c.roomArmed = false;
+        wake(c);
+    }
+    unlockAllChannels(locked);
+    return cancelled;
+}
+
+void switch_host1x_channels_finish_stop(SwitchHost1xDisplayStream *cancelled)
+{
+    if (cancelled)
+        displaySignaled(&cancelled->fence, SwitchHost1xDisplayStream::kCancelled);
+}
+
+void switch_host1x_channels_stop()
+{
+    switch_host1x_channels_finish_stop(switch_host1x_channels_stop_locked());
+}
 
 void switch_host1x_channels_failed(uint32_t channel, char *line, size_t size)
 {

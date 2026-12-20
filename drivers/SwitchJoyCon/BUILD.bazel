@@ -42,6 +42,7 @@ kernel_driver(
         "drivers/SwitchSuspend",
         "drivers/TegraAPBDMA",
         "drivers/TegraGPIO",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchMMIO",

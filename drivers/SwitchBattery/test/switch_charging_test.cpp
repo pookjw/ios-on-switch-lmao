@@ -886,6 +886,18 @@ static unsigned iinlim()
     return charge::bq::decodeInputLimit(gCharger.reg[0]);
 }
 
+// [IOS-TIER]: PowerLog on 24B119 logs an error for an AdapterDetails without AdapterPowerTier; 21H461's is unchanged.
+static bool adapterTier(long long want)
+{
+    const auto &numbers = battery()->adapter.numbers;
+#if SWITCH_IPSW_KIND_24B119
+    return numbers.count("AdapterPowerTier") && numbers.at("AdapterPowerTier") == want;
+#else
+    (void)want;
+    return !numbers.count("AdapterPowerTier");
+#endif
+}
+
 static void nintendoBoot()
 {
     bootWithNintendoCharger();
@@ -905,6 +917,7 @@ static void nintendoBoot()
           "RDO: PDO 2, 1.2 A op, 2.6 A max, USB comms, no suspend");
     check(!logHas("SwitchPD: contract"), "not published before 2 s");
     check(iinlim() == 500, "input limit as detected until the contract is published");
+    check(adapterTier(charge::kAdapterTierNone), "a USB-PD source is no slow charger while its contract is pending");
     const size_t mark = gLog.size();
     const uint64_t slept = gSleptMS, delayed = gDelayedUS;
     advance(2300);
@@ -922,6 +935,7 @@ static void nintendoBoot()
               ps->adapter.numbers["AdapterVoltage"] == 15000 && ps->adapter.numbers["Current"] == 1200 &&
               ps->adapter.numbers["Watts"] == 18,
           "adapter details 15 V 1.2 A 18 W");
+    check(adapterTier(charge::kAdapterTierFull), "18 W feeds the full charge rate");
     {
         // 17 characters of Apple's serial alphabet from the digest's first 17 bytes, digit or letter but I and O.
         static const char kAlphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -1009,6 +1023,9 @@ static void hotplug()
     gCharger.unplug();
     gPd.unplug();
     advance(500);
+    check(battery()->adapter.numbers["FamilyCode"] == kIOPSFamilyCodeDisconnected &&
+              adapterTier(charge::kAdapterTierNone),
+          "no adapter: family disconnected, tier none");
     gCharger.plug(3000, 2);
     gPd.sink({}, 0, 0x8);
     advance(500);
@@ -1024,6 +1041,7 @@ static void hotplug()
     advance(500);
     check(iinlim() == 500 && !(gCharger.reg[0] & 0x80), "USB host: 500 mA, Hi-Z off: " + hex(gCharger.reg[0]));
     check(battery()->adapter.numbers["FamilyCode"] == kIOPSFamilyCodeUSBHost, "family USB host");
+    check(adapterTier(charge::kAdapterTierSlow), "a 500 mA host port is a slow charger");
     // A Mac: PD 5 V 3 A.
     gCharger.unplug();
     gPd.unplug();
@@ -2019,6 +2037,7 @@ static void zeroBudgetPowerdHold()
               battery()->adapter.numbers.count(kIOPMPSAdapterDetailsWattsKey) &&
               battery()->adapter.numbers[kIOPMPSAdapterDetailsWattsKey] == 0,
           "powerd-held input also publishes zero usable power while retaining raw attachment");
+    check(adapterTier(charge::kAdapterTierNone), "an isolated input is no slow charger");
     check(setProperty("ExternalConnected", true) == kIOReturnSuccess, "powerd DisableInflow released");
     advance(300);
     check((gCharger.reg[0] & charge::bq::kHiZ) == 0 && iinlim() == 1500,
@@ -2208,6 +2227,17 @@ static void policy()
     check(temperatureWindow(Zone::Normal, 3000) == (51u << 8 | 17u), "normal window");
     check(temperatureWindow(Zone::Hot, 6000) == (127u << 8 | 50u), "hot window");
     check(chargerSetting(Zone::Cool).reg02 == 0x10 && chargerSetting(Zone::Hot).reg02 == 0x00, "zone ICHG");
+
+    check(sleepSocAlertThreshold(true, 50) == 0xff00u, "external power disables sleep SOC alert");
+    check(sleepSocAlertThreshold(false, 50) == 0xff02u, "normal sleep SOC alert at 2%");
+    check(sleepSocAlertThreshold(false, 2) == 0xff01u, "2% sleep steps SOC alert down to 1%");
+    check(sleepSocAlertThreshold(false, 1) == 0xff00u, "1% sleep defers to voltage alert");
+    check(sleepVoltageAlertThreshold(true, 3800) == 0xff00u, "external power disables sleep voltage alert");
+    check(sleepVoltageAlertThreshold(false, 3800) == (0xff00u | (3300u / 20u)), "normal sleep VAlrt at 3300 mV");
+    check(sleepVoltageAlertThreshold(false, 3330) == (0xff00u | (3270u / 20u)),
+          "near-critical sleep steps VAlrt down instead of disabling");
+    check(sleepVoltageAlertThreshold(false, 3150) == (0xff00u | (3100u / 20u)), "VAlrt clamps at 3100 mV hard floor");
+    check(sleepVoltageAlertThreshold(false, 3140) == 0xff00u, "below hard floor margin disables VAlrt");
 }
 
 // iPadOS 27 reads the battery as an AppleSmartBattery with an AppleSmartBatteryPack under it and an
@@ -2657,10 +2687,13 @@ static void exitAsFound()
     stubSystemPowerMessage(kIOMessageSystemWillSleep);
     check((gPd.config2 & 0x1f) == 0xe && gPd.dpAlertEnable == 0, "sleep puts nothing back");
     stubSystemPowerMessage(kIOMessageSystemWillRestart);
-    check(gPd.config1 == 0x00e0 && gPd.config2 == 0x0010 && gPd.dpAlertEnable == 0x0003 && gPd.alertEnable[1] == 0xfb &&
+    check((gPd.config2 & 0x1f) == 0xe && gPd.dpAlertEnable == 0,
+          "phase-1 power notification waits for coordinated shutdown");
+    switch_pd_shutdown();
+    check(gPd.config1 == 0xc0e0 && gPd.config2 == 0x0010 && gPd.dpAlertEnable == 0x0003 && gPd.alertEnable[1] == 0xfb &&
               gPd.vendor == 0x4,
-          "every setting as found: CONFIG1 " + hex(gPd.config1) + " CONFIG2 " + hex(gPd.config2) + " DP_ALERT_EN " +
-              hex(gPd.dpAlertEnable) + " VENDOR_CONFIG " + hex(gPd.vendor));
+          "every setting as found (source switches kept off): CONFIG1 " + hex(gPd.config1) + " CONFIG2 " +
+              hex(gPd.config2) + " DP_ALERT_EN " + hex(gPd.dpAlertEnable) + " VENDOR_CONFIG " + hex(gPd.vendor));
     check(logHas("SwitchPD: BM92T36 settings back as found"), "one line");
     const size_t commands = gPd.commands.size();
     gPd.alert |= 0x1000 | 0x4000;  // a late contract: nothing answers it any more
@@ -2681,6 +2714,8 @@ static void exitAfterFaultReset()
     advance(150);
     check((gPd.config2 & 0xf) == 0xe, "role swaps set again after the reset");
     stubSystemPowerMessage(kIOMessageSystemWillPowerOff);
+    check((gPd.config2 & 0xf) == 0xe, "phase-1 notification defers to switch_pd_shutdown");
+    switch_pd_shutdown();
     check(gPd.config2 == 0 && (gPd.vendor & 0x4) == 0 && ((gPd.config1 >> 14) & 3u) == 3u, "as found at start");
 }
 

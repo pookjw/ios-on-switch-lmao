@@ -37,20 +37,24 @@ class SwitchSuspend : public IOService {
     uint32_t usecConfig = 0, usecAfter = 0;  // TIMERUS_USEC_CFG at quiesce and as SC7 exit left it
     uint32_t pad[switchsuspend::kPadWords] = {}, mux[switchsuspend::kMuxWords] = {};
     uint32_t wakeStatus = 0, wake2Status = 0;
-    uint64_t wakeArmed = 0;    // PMC wake events, bit n = event n
+    uint64_t wakeArmed = 0;  // PMC wake events, bit n = event n
+    uint32_t pendingSocWakeMs = 0;
+    volatile bool sc7Aborted = false;
     bool btWake = false;       // the Bluetooth controller was set up to wake the console for this sleep
     bool wifiWake = false;     // reserved for WoWLAN
     bool socRtcArmed = false;  // Tegra AO RTC ms-countdown alarm armed for a sub-2 s scheduled wake
 #if DEVELOPMENT || DEBUG
     bool backstopArmed = false;  // debug 180 s Tegra AO RTC backstop alarm armed
+    uint32_t dpdSampleAtWake = 0;
+    uint32_t dpdEnableAtWake = 0;
 #endif
     IOLock *wakeHoldLock = nullptr;
     switchsuspend::WakeHoldState wakeHoldState = {};
-    thread_call_t wakeHoldBegin = nullptr, wakeHoldEnd = nullptr, pagingOffCall = nullptr;
+    thread_call_t wakeHoldBegin = nullptr, wakeHoldEnd = nullptr;
     static void beginWakeHold(thread_call_param_t owner, thread_call_param_t);
     static void endWakeHold(thread_call_param_t owner, thread_call_param_t);
-    static void runPagingOff(thread_call_param_t owner, thread_call_param_t);
-    void armWakeHold();
+    void armWakeHold(uint32_t ms);
+    void drainWakeHold();
     uint64_t quiesceNS = 0, activateNS = 0, suspendedAt = 0;
     uint64_t rtcBeforeMS = 0, rtcAfterMS = 0;  // the Tegra RTC at quiesce and at activate
     bool rtcUsable = false;
@@ -68,6 +72,11 @@ class SwitchSuspend : public IOService {
     int32_t lastAvgMa = 0;
     bool lastGaugeOk = false;
     uint64_t lastPmcArmed = 0;
+    uint32_t sc7Aborts = 0;
+    int32_t lastSmmuLost = 0;
+    uint32_t lastSleepMs = 0;
+    uint32_t lastWakeMs = 0;
+    uint64_t lastSteps = 0;
 #endif
     IONotifier *powerNotifier = nullptr;
     static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
@@ -107,6 +116,11 @@ public:
     void free() override;
     IOReturn callPlatformFunction(const OSSymbol *function, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     void releaseWakeHold();
+
+    bool isSc7Aborted() const
+    {
+        return __atomic_load_n(&sc7Aborted, __ATOMIC_ACQUIRE);
+    }
 #if DEVELOPMENT || DEBUG
     void formatStatus(char *line, size_t size) const;
 #endif

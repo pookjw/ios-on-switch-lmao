@@ -39,6 +39,7 @@ kernel_driver(
     hdr_deps = [
         "drivers/TegraSE",
         "kits/SwitchRefusal",
+        "kits/SwitchLock",
     ],
     prelink = select({
         "//ipsw:21H461": [],

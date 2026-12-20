@@ -5,6 +5,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <sys/errno.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "SwitchWLANA3Radio.h"
 #include "SwitchWLANA3Wire.h"
 #include "SwitchWLANA3Clock.h"
@@ -85,7 +86,35 @@ extern void *gFullmacEventContext;
 extern swlan_tx_ready_fn gTxReady;
 extern void *gTxReadyContext;
 extern bool gEthTxWaiting;
-uint64_t hostNs();
+
+inline uint64_t hostNs()
+{
+    return switch_now_ns();
+}
+
+inline bool hasPendingWork()
+{
+    return gCount || gTxCount || gCancelCount || gDrainPending || gVerifyState || gScheduleUpdatePending;
+}
+
+inline void scheduleWorkIfPending()
+{
+    if (hasPendingWork())
+        switch_wlan_a3_schedule_work();
+}
+
+inline bool isFullmacTxReady()
+{
+    return gAttached && gPowered && !gRecoveryRequired && gState.ready && !gScheduleUpdatePending &&
+           !gScheduleRejected && !gStationPaused && gKnownEpoch && (gFeatures & SWITCH_A3_FEATURE_FULLMAC_DATA);
+}
+
+inline bool isReceiveReady()
+{
+    return gAttached && gPowered && gState.ready && !gClosing && !gDrainPending && !gRecoveryRequired && gKnownEpoch &&
+           gKnownEpoch == gObservedEpoch;
+}
+
 unsigned pendingCount();
 uint32_t creditRoom();
 bool takeTxReady(uint32_t prevCredits, swlan_tx_ready_fn &fn, void *&ctx);

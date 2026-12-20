@@ -15,12 +15,9 @@ constexpr IOOptionBits kIOMemoryMapperNone = 0, kIOMapAnywhere = 1, kIOMapOverwr
 		       kIOMapCacheShift = 8;
 #define PAGE_SIZE 16384
 #define PAGE_MASK (PAGE_SIZE - 1)
-#define OSSafeReleaseNULL(x)            \
-	do {                            \
-		if (x)                  \
-			(x)->release(); \
-		(x) = nullptr;          \
-	} while (0)
+#define GM20B_STUB_OSSAFERELEASE 1
+#define GM20B_STUB_IOLOG_NOOP 1
+#include "gm20b_test_stubs.h"
 
 class OSObject
 {
@@ -158,10 +155,6 @@ inline void lck_mtx_lock(lck_mtx_t *lock) __attribute__((no_thread_safety_analys
 inline void lck_mtx_unlock(lck_mtx_t *lock) __attribute__((no_thread_safety_analysis))
 {
 	lock->unlock();
-}
-
-inline void IOLog(const char *, ...)
-{
 }
 
 namespace OriginalIOSurface

@@ -14,6 +14,9 @@
 #include "TegraSPIWords.h"
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchLock/SwitchBusQueue.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if SWITCH_STATS_IO
 #include <os/log.h>
 #endif
@@ -74,15 +77,8 @@ enum : uint32_t {
     kDone,
 };
 
-enum BusPhase : uint8_t {
-    kPhaseIdle = 0,
-    kPhaseStarting,
-    kPhaseWire,
-    kPhaseFinishing,
-};
-
 enum : uint8_t {
-    kReqSync = 1u << 0,
+    kReqSync = kSwitchBusReqSync,
 };
 
 struct BusInfo {
@@ -134,7 +130,7 @@ struct Bus {
     bool pumpOwnsFinish;
     bool activePacked;
     bool timeoutGrace;
-    BusPhase phase;
+    SwitchBusPhase phase;
     int pendingResult;
     uint32_t state;  // kIdle, kActive, kDone (shared with spiInterrupt)
     uint32_t fifo;   // FIFO_STATUS when the handler saw RDY: the RX word count and the error bits
@@ -246,9 +242,8 @@ bool noteBlockLocked(Bus &b, size_t len, int result)
     BusStats &s = b.stats;
     const bool packed = tegra_spi_packed(len);
     const uint64_t now = mach_absolute_time();
-    uint64_t window = 0, pause = 0, ns = 0;
-    nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &window);
-    nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &pause);
+    const uint64_t window = switch_abs_from_ms(10000);
+    const uint64_t pause = switch_abs_from_ms(2000);
     if (s.start == 0 || now - s.last >= pause)
         s = {now, now, 0, 0, 0, 0, 0};
     s.last = now;
@@ -259,9 +254,8 @@ bool noteBlockLocked(Bus &b, size_t len, int result)
     s.failed += result != TEGRA_SPI_OK ? 1 : 0;
     if (now - s.start < window)
         return false;
-    absolutetime_to_nanoseconds(now - s.start, &ns);
     b.pendingEmit = s;
-    b.pendingEmitMs = ns / NSEC_PER_MSEC;
+    b.pendingEmitMs = switch_abs_to_ms(now - s.start);
     b.statsReady = true;
     s = {now, now, 0, 0, 0, 0, 0};
     return true;
@@ -276,35 +270,29 @@ void logBusStats(unsigned bus, const BusStats &s, uint64_t ms)
 }
 #endif
 
-void enqueueRequestLocked(Bus &b, tegra_spi_request *req)
+inline IOInterruptState lockBus(Bus &b)
 {
-    req->next = nullptr;
-    if (b.tail)
-        b.tail->next = req;
-    else
-        b.head = req;
-    b.tail = req;
+    return IOSimpleLockLockDisableInterrupt(b.qLock);
 }
 
-void popNextLocked(Bus &b)
+inline void unlockBus(Bus &b, IOInterruptState s)
 {
-    tegra_spi_request *const next = b.head;
-    b.head = next->next;
-    if (!b.head)
-        b.tail = nullptr;
-    next->next = nullptr;
-    b.active = next;
-    b.phase = kPhaseStarting;
+    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
 }
 
-void enqueueDoneLocked(Bus &b, tegra_spi_request *req)
+inline void enterDelayedCall(thread_call_t tc, uint64_t deadline)
 {
-    req->next = nullptr;
-    if (b.doneTail)
-        b.doneTail->next = req;
-    else
-        b.doneHead = req;
-    b.doneTail = req;
+    (void)thread_call_enter_delayed(tc, deadline);
+}
+
+inline void cancelCall(thread_call_t tc)
+{
+    (void)thread_call_cancel(tc);
+}
+
+inline void assertWaitEvent(void *event)
+{
+    (void)assert_wait(reinterpret_cast<event_t>(event), THREAD_UNINT);
 }
 
 void launchActiveBlock(Bus &b)
@@ -319,13 +307,8 @@ void launchActiveBlock(Bus &b)
     clock_interval_to_deadline(static_cast<uint32_t>(timeoutUs), kMicrosecondScale, &deadline);
 
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
-    const uint32_t myGen = ++b.xferGen;
-    b.wireGen = myGen;
-    b.wireDeadline = deadline;
-    b.timeoutGrace = false;
-    b.graceDeadline = 0;
+    switch_bus_arm_wire_locked(b, deadline);
     b.activePacked = packed;
-    b.phase = kPhaseWire;
     __atomic_store_n(&b.state, kActive, __ATOMIC_RELEASE);
     switch_mmio_write32(b.regs, COMMAND1, cmd);
     const auto *const tx = static_cast<const uint8_t *>(req->tx);
@@ -368,9 +351,9 @@ void finishWireLocked(Bus &b, IOInterruptState s)
     const int res = take(b, static_cast<uint8_t *>(doneReq->rx), doneReq->len, b.activePacked);
     if (res != TEGRA_SPI_OK) {
         b.pendingResult = res;
-        b.phase = kPhaseFinishing;
+        b.phase = kSwitchBusFinishing;
         b.pumpOwnsFinish = true;
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+        unlockBus(b, s);
         (void)thread_call_enter(b.pumpCall);
         return;
     }
@@ -379,19 +362,11 @@ void finishWireLocked(Bus &b, IOInterruptState s)
     if (noteBlockLocked(b, doneReq->len, res))
         wakePump = true;
 #endif
-    bool wakeComplete = false;
-    doneReq->status = TEGRA_SPI_OK;
-    if (doneReq->internal_flags & kReqSync) {
-        doneReq->internal_done = 1;
-        thread_wakeup(reinterpret_cast<event_t>(&doneReq->internal_done));
-    } else {
-        enqueueDoneLocked(b, doneReq);
-        wakeComplete = true;
-    }
+    const bool wakeComplete = switch_bus_complete_locked(b, doneReq, TEGRA_SPI_OK);
 
     bool startInline = false;
     if (!b.suspended && b.head != nullptr) {
-        popNextLocked(b);
+        switch_bus_pop_next_locked(b);
         if (fifoIsClean(b)) {
             b.pumpOwnsStart = false;
             startInline = true;
@@ -400,14 +375,9 @@ void finishWireLocked(Bus &b, IOInterruptState s)
             wakePump = true;
         }
     } else {
-        b.active = nullptr;
-        b.phase = kPhaseIdle;
-        if (b.idleWaiters) {
-            b.idleWaiters = false;
-            thread_wakeup(reinterpret_cast<event_t>(&b.phase));
-        }
+        switch_bus_set_idle_locked(b);
     }
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+    unlockBus(b, s);
 
     if (wakeComplete)
         (void)thread_call_enter(b.completeCall);
@@ -422,15 +392,15 @@ void finishWireLocked(Bus &b, IOInterruptState s)
 void spiInterrupt(OSObject *, void *refCon, IOService *, int)
 {
     auto &b = *static_cast<Bus *>(refCon);
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
+    const IOInterruptState s = lockBus(b);
     const uint32_t trans = switch_mmio_read32(b.regs, TRANS_STATUS);
     const uint32_t fifo = switch_mmio_read32(b.regs, FIFO_STATUS);
     switch_mmio_write32(b.regs, TRANS_STATUS, trans);  // write 1 to clear: RDY off, the line low
     if (fifo & FIFO_ERRORS)
         switch_mmio_write32(b.regs, FIFO_STATUS, FIFO_ERR | (fifo & FIFO_ERRORS));
     (void)switch_mmio_read32(b.regs, TRANS_STATUS);
-    if (!(trans & TRANS_RDY) || b.phase != kPhaseWire || __atomic_load_n(&b.state, __ATOMIC_RELAXED) != kActive) {
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+    if (!(trans & TRANS_RDY) || b.phase != kSwitchBusWire || __atomic_load_n(&b.state, __ATOMIC_RELAXED) != kActive) {
+        unlockBus(b, s);
         return;
     }
     __atomic_store_n(&b.fifo, fifo, __ATOMIC_RELAXED);
@@ -456,35 +426,22 @@ void finishFailedActive(unsigned bus, Bus &b, bool kickPump)
     tegra_spi_request *const req = b.active;
     recover(b, kBus[bus - 1]);
 
-    bool wakeComplete = false;
     bool wakePump = false;
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
+    const IOInterruptState s = lockBus(b);
 #if SWITCH_STATS_IO
     if (noteBlockLocked(b, req->len, res))
         wakePump = true;
 #endif
-    req->status = res;
-    if (req->internal_flags & kReqSync) {
-        req->internal_done = 1;
-        thread_wakeup(reinterpret_cast<event_t>(&req->internal_done));
-    } else {
-        enqueueDoneLocked(b, req);
-        wakeComplete = true;
-    }
+    const bool wakeComplete = switch_bus_complete_locked(b, req, res);
     if (!b.suspended && b.head != nullptr) {
-        popNextLocked(b);
+        switch_bus_pop_next_locked(b);
         b.pumpOwnsStart = true;
         if (kickPump)
             wakePump = true;
     } else {
-        b.active = nullptr;
-        b.phase = kPhaseIdle;
-        if (b.idleWaiters) {
-            b.idleWaiters = false;
-            thread_wakeup(reinterpret_cast<event_t>(&b.phase));
-        }
+        switch_bus_set_idle_locked(b);
     }
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+    unlockBus(b, s);
 
     if (wakeComplete)
         (void)thread_call_enter(b.completeCall);
@@ -503,7 +460,7 @@ void pumpBus(Bus &b)
         BusStats emit = {};
         uint64_t emitMs = 0;
 #endif
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
+        const IOInterruptState s = lockBus(b);
 #if SWITCH_STATS_IO
         if (b.statsReady) {
             emit = b.pendingEmit;
@@ -512,17 +469,17 @@ void pumpBus(Bus &b)
             doLogStats = true;
         }
 #endif
-        if (b.phase == kPhaseFinishing && b.pumpOwnsFinish) {
+        if (b.phase == kSwitchBusFinishing && b.pumpOwnsFinish) {
             b.pumpOwnsFinish = false;
             doFinishFail = true;
-        } else if (b.phase == kPhaseStarting && b.pumpOwnsStart) {
+        } else if (b.phase == kSwitchBusStarting && b.pumpOwnsStart) {
             b.pumpOwnsStart = false;
             doStart = true;
-        } else if (b.phase == kPhaseIdle && !b.suspended && b.head != nullptr) {
-            popNextLocked(b);
+        } else if (b.phase == kSwitchBusIdle && !b.suspended && b.head != nullptr) {
+            switch_bus_pop_next_locked(b);
             doStart = true;
         }
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+        unlockBus(b, s);
 
 #if SWITCH_STATS_IO
         if (doLogStats)
@@ -534,11 +491,11 @@ void pumpBus(Bus &b)
         }
         if (doStart) {
             if (!startActiveBlock(b)) {
-                const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(b.qLock);
+                const IOInterruptState s2 = lockBus(b);
                 b.pendingResult = TEGRA_SPI_ETIMEDOUT;
-                b.phase = kPhaseFinishing;
+                b.phase = kSwitchBusFinishing;
                 b.pumpOwnsFinish = true;
-                IOSimpleLockUnlockEnableInterrupt(b.qLock, s2);
+                unlockBus(b, s2);
                 continue;
             }
             return;
@@ -555,57 +512,44 @@ void pumpCallEntry(void *param0, void *)
 void handleTimeout(Bus &b)
 {
     const unsigned bus = b.busNumber;
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
-    if (b.phase != kPhaseWire) {
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+    const IOInterruptState s = lockBus(b);
+    if (b.phase != kSwitchBusWire) {
+        unlockBus(b, s);
         return;
     }
     const uint64_t due = b.timeoutGrace ? b.graceDeadline : b.wireDeadline;
     if (mach_absolute_time() < due) {
-        (void)thread_call_enter_delayed(b.timeoutCall, due);
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+        enterDelayedCall(b.timeoutCall, due);
+        unlockBus(b, s);
         return;
     }
     const bool grace = b.timeoutGrace;
     const uint32_t myGen = b.wireGen;
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-
     const uint32_t trans = switch_mmio_read32(b.regs, TRANS_STATUS);
     const uint32_t mask = switch_mmio_read32(b.regs, INTR_MASK);
+    const uint32_t fifo =
+        ((trans & TRANS_RDY) && !(mask & INTR_ALL) && grace) ? switch_mmio_read32(b.regs, FIFO_STATUS) : 0u;
+    unlockBus(b, s);
+
     if ((trans & TRANS_RDY) && !(mask & INTR_ALL)) {
-        if (!grace) {
-            uint64_t graceEnd = 0;
-            clock_interval_to_deadline(kGraceMs, kMillisecondScale, &graceEnd);
-            const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(b.qLock);
-            if (b.phase == kPhaseWire && b.wireGen == myGen) {
-                b.timeoutGrace = true;
-                b.graceDeadline = graceEnd;
-                (void)thread_call_enter_delayed(b.timeoutCall, graceEnd);
-            }
-            IOSimpleLockUnlockEnableInterrupt(b.qLock, s2);
-            return;
-        }
-        const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(b.qLock);
-        const bool stillWire = (b.phase == kPhaseWire && b.wireGen == myGen);
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s2);
-        if (!stillWire)
+        if (!switch_bus_timeout_grace_or_lost(b, myGen, grace, kGraceMs, lockBus, unlockBus, enterDelayedCall))
             return;
         char gic[192];
         switch_interrupt_describe(intid(bus), gic, sizeof(gic));
         panic("TegraSPI: SPI%u interrupt lost (INTID %u): TRANS_STATUS %#x FIFO_STATUS %#x INTR_MASK %#x, %s", bus,
-              intid(bus), trans, switch_mmio_read32(b.regs, FIFO_STATUS), mask, gic);
+              intid(bus), trans, fifo, mask, gic);
     }
 
-    const IOInterruptState s3 = IOSimpleLockLockDisableInterrupt(b.qLock);
-    if (b.phase != kPhaseWire || b.wireGen != myGen) {
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s3);
+    const IOInterruptState s3 = lockBus(b);
+    if (b.phase != kSwitchBusWire || b.wireGen != myGen) {
+        unlockBus(b, s3);
         return;
     }
     __atomic_store_n(&b.state, kIdle, __ATOMIC_RELAXED);
-    b.phase = kPhaseFinishing;
+    b.phase = kSwitchBusFinishing;
     b.pumpOwnsFinish = false;
     b.pendingResult = TEGRA_SPI_ETIMEDOUT;
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s3);
+    unlockBus(b, s3);
 
     b.irqNub->disableInterrupt(0);
     switch_mmio_write32(b.regs, COMMAND1, b.idle);  // chip select high
@@ -620,25 +564,7 @@ void timeoutCallEntry(void *param0, void *)
 
 void completeCallEntry(void *param0, void *)
 {
-    Bus &b = *static_cast<Bus *>(param0);
-    for (;;) {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
-        tegra_spi_request *const req = b.doneHead;
-        if (!req) {
-            IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-            return;
-        }
-        b.doneHead = req->next;
-        if (!b.doneHead)
-            b.doneTail = nullptr;
-        req->next = nullptr;
-        const tegra_spi_callback cb = req->complete;
-        void *const ctx = req->ctx;
-        const int status = req->status;
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-        if (cb)
-            cb(ctx, status);
-    }
+    switch_bus_drain_done(*static_cast<Bus *>(param0), lockBus, unlockBus);
 }
 
 int submitRequest(unsigned bus, tegra_spi_request *req, bool syncThread)
@@ -653,14 +579,14 @@ int submitRequest(unsigned bus, tegra_spi_request *req, bool syncThread)
     bool startInline = false;
     bool startFast = false;
     bool wakePump = false;
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
+    const IOInterruptState s = lockBus(b);
     if (!__atomic_load_n(&b.ready, __ATOMIC_RELAXED) || b.suspended) {
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+        unlockBus(b, s);
         return TEGRA_SPI_ENOTREADY;
     }
-    enqueueRequestLocked(b, req);
-    if (b.phase == kPhaseIdle) {
-        popNextLocked(b);
+    switch_bus_fifo_push(b.head, b.tail, req);
+    if (b.phase == kSwitchBusIdle) {
+        switch_bus_pop_next_locked(b);
         if (syncThread) {
             b.pumpOwnsStart = false;
             startInline = true;
@@ -672,17 +598,17 @@ int submitRequest(unsigned bus, tegra_spi_request *req, bool syncThread)
             wakePump = true;
         }
     }
-    IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
+    unlockBus(b, s);
 
     if (startFast) {
         launchActiveBlock(b);
     } else if (startInline) {
         if (!startActiveBlock(b)) {
-            const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(b.qLock);
+            const IOInterruptState s2 = lockBus(b);
             b.pendingResult = TEGRA_SPI_ETIMEDOUT;
-            b.phase = kPhaseFinishing;
+            b.phase = kSwitchBusFinishing;
             b.pumpOwnsFinish = true;
-            IOSimpleLockUnlockEnableInterrupt(b.qLock, s2);
+            unlockBus(b, s2);
             (void)thread_call_enter(b.pumpCall);
         }
     } else if (wakePump) {
@@ -693,52 +619,17 @@ int submitRequest(unsigned bus, tegra_spi_request *req, bool syncThread)
 
 int waitSyncRequest(Bus &b, tegra_spi_request &req)
 {
-    for (;;) {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
-        if (req.internal_done) {
-            const int status = req.status;
-            IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-            return status;
-        }
-        (void)assert_wait(reinterpret_cast<event_t>(&req.internal_done), THREAD_UNINT);
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-        (void)thread_block(THREAD_CONTINUE_NULL);
-    }
+    return switch_bus_wait_sync(b, req, lockBus, unlockBus, assertWaitEvent);
 }
 
 void waitBusIdle(Bus &b)
 {
-    for (;;) {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
-        if (b.phase == kPhaseIdle) {
-            (void)thread_call_cancel(b.timeoutCall);
-            IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-            return;
-        }
-        b.idleWaiters = true;
-        (void)assert_wait(reinterpret_cast<event_t>(&b.phase), THREAD_UNINT);
-        IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
-        (void)thread_block(THREAD_CONTINUE_NULL);
-    }
+    switch_bus_wait_idle(b, lockBus, unlockBus, cancelCall, assertWaitEvent);
 }
 
 IOLock *setupLock()
 {
-    IOLock *lock = __atomic_load_n(&gSetupLock, __ATOMIC_ACQUIRE);
-    if (!lock) {
-        IOLock *const fresh = IOLockAlloc();
-        if (!fresh)
-            return nullptr;
-        // NOLINTNEXTLINE(misc-const-correctness): updated by compare_exchange on failure
-        IOLock *expected = nullptr;
-        if (__atomic_compare_exchange_n(&gSetupLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            lock = fresh;
-        } else {
-            IOLockFree(fresh);
-            lock = expected;
-        }
-    }
-    return lock;
+    return switch_lazy_lock(gSetupLock);
 }
 
 bool mapRegisters()
@@ -871,6 +762,12 @@ extern "C" void tegra_spi_suspend(unsigned bus)
         __atomic_store_n(&b.ready, false, __ATOMIC_RELEASE);
         IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
         waitBusIdle(b);
+        if (b.timeoutCall)
+            (void)thread_call_cancel_wait(b.timeoutCall);
+        if (b.pumpCall)
+            (void)thread_call_cancel_wait(b.pumpCall);
+        if (b.completeCall)
+            (void)thread_call_cancel_wait(b.completeCall);
         b.irqNub->disableInterrupt(0);
         switch_mmio_write32(b.regs, INTR_MASK, switch_mmio_read32(b.regs, INTR_MASK) | INTR_ALL);
         (void)switch_mmio_read32(b.regs, TRANS_STATUS);
@@ -900,10 +797,13 @@ extern "C" void tegra_spi_resume(unsigned bus)
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(b.qLock);
         b.suspended = false;
         __atomic_store_n(&b.ready, true, __ATOMIC_RELEASE);
-        const bool wakePump = (b.head != nullptr && b.phase == kPhaseIdle);
+        const bool wakePump = (b.head != nullptr && b.phase == kSwitchBusIdle);
+        const bool wakeComplete = (b.doneHead != nullptr);
         IOSimpleLockUnlockEnableInterrupt(b.qLock, s);
         if (wakePump)
             (void)thread_call_enter(b.pumpCall);
+        if (wakeComplete)
+            (void)thread_call_enter(b.completeCall);
     }
     IOLockUnlock(b.powerLock);
 }

@@ -7,6 +7,7 @@
 #include <IOKit/IOLocks.h>
 
 struct switch_dma_buffer;
+struct SwitchHost1xDisplayStream;
 
 bool switch_host1x_channels_alloc(volatile uint8_t *host, volatile uint8_t *sync, IOLock *lock);
 void switch_host1x_channels_free();
@@ -23,6 +24,8 @@ void switch_host1x_channels_program(uint32_t clockKHz);
 // waits would not run.
 uint32_t switch_host1x_channels_filter_stuck();
 // Suspend: every channel stopped; submits fail until program.
+SwitchHost1xDisplayStream *switch_host1x_channels_stop_locked();
+void switch_host1x_channels_finish_stop(SwitchHost1xDisplayStream *cancelled);
 void switch_host1x_channels_stop();
 
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)

@@ -19,6 +19,7 @@ host_shims(
         "kern/thread_call.h",
     ],
     stubs = "native_switch_watchdog_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_test(

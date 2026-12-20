@@ -124,15 +124,20 @@ TEST(GM20BMemSource, BoAllocAndBoImportBuildOutsideTheConnectionLock)
 	EXPECT_FALSE(publish.has("beginMutation"));
 }
 
-TEST(GM20BMemSource, AVmBindClosesTheGateOnlyToCut)
+TEST(GM20BMemSource, VmBindPublishesSnapshotsWithoutClosingSubmitGate)
 {
 	const std::string channel = unit("TegraGM20BUserClientChannel.cpp");
 	const CodeText bind = Block(channel, "IOReturn AGXDeviceUserClient::vmBind(");
-	EXPECT_TRUE(bind.has("if (cuts && !submitGate_.beginMutation(lock_))"));
-	EXPECT_TRUE(bind.has("if (cuts) submitGate_.endMutation(lock_);"));
+	EXPECT_FALSE(bind.has("beginMutation"));
 	EXPECT_TRUE(bind.before("BindingTable::prepare(nbinds_ + 2 * count)",
 				"bindOp(in->ops[i], changed)"));
 	EXPECT_TRUE(bind.before("bindOp(in->ops[i], changed)", "publishBindings(snapshot);"));
+	const CodeText ensure = Block(channel, "void AGXDeviceUserClient::ensurePitchRowsLocked(");
+	EXPECT_TRUE(ensure.has("tgm_tiled_untile_for_pitch(coh, 2)"));
+	EXPECT_FALSE(ensure.has("tgm_coherency_layout("));
+	EXPECT_FALSE(ensure.has("bo->layoutAsked ||"));
+	const CodeText op = Block(channel, "IOReturn AGXDeviceUserClient::bindOp(");
+	EXPECT_TRUE(op.has("switch_refusal(\"vm-bind\", \"tiled-as-pitch\""));
 	EXPECT_TRUE(Block(channel, "const uint32_t *AGXDeviceUserClient::pushView(")
 			    .has("hit = bindTable_.find(va, bytes);"));
 }
@@ -141,7 +146,7 @@ TEST(GM20BMemSource, SubmitJobReadsOnlyPublishedTables)
 {
 	const CodeText uses = Block(unit("TegraGM20BUserClientJobSubmit.cpp"),
 				    "IOReturn AGXDeviceUserClient::runJobUses(");
-	EXPECT_TRUE(uses.has("bindTable_.find(use.handle, bytes ? bytes : 1)"));
+	EXPECT_TRUE(uses.has("BindingTable::findIn(bindSnap, use.handle, bytes ? bytes : 1)"));
 	EXPECT_TRUE(uses.has("findBo(use.handle)"));
 	EXPECT_FALSE(uses.has("binds_"));
 	EXPECT_FALSE(uses.has("bos_"));
@@ -151,9 +156,11 @@ TEST(GM20BMemSource, RetirementFreesWhatLeftTheTablesAfterEverySubmitLock)
 {
 	const std::string retirement = unit("SwitchGpuClientRetirement.h");
 	const CodeText batch = Block(retirement, "void AGXDeviceUserClient::retireBatch()");
-	EXPECT_TRUE(batch.before(
-		"Left left = {release, boIndex_.takeRetired(), bindTable_.takeRetired()};",
-		"IOLockUnlock(lock_); if (!left.bos && !left.indexes && !left.bindings)"));
+	EXPECT_TRUE(batch.before("Left left = {release, boIndex_.takeRetired(), "
+				 "bindTable_.takeRetired()",
+				 "IOLockWakeup(lock_, &retired_, false); IOLockUnlock(lock_);"));
+	EXPECT_TRUE(batch.before("IOLockWakeup(lock_, &retired_, false); IOLockUnlock(lock_);",
+				 "if (!left.bos && !left.indexes && !left.bindings)"));
 	EXPECT_TRUE(batch.has("const bool mutation = submitGate_.mutating();"));
 	EXPECT_TRUE(
 		batch.has("if (!mutation && passSubmitters(false)) { dropLeft(left); return; }"));
@@ -169,9 +176,8 @@ TEST(GM20BMemSource, RetirementFreesWhatLeftTheTablesAfterEverySubmitLock)
 			     .has("lock_"));
 	const CodeText free = Block(retirement, "IOReturn AGXDeviceUserClient::freeBo(Bo **p)");
 	const CodeText gated = Block(retirement, "IOReturn AGXDeviceUserClient::boFree(");
-	EXPECT_TRUE(gated.before("switch_gpu_backing_set((*p)->backing) != nullptr",
-				 "submitGate_.beginMutation(lock_)"));
-	EXPECT_TRUE(gated.before("submitGate_.beginMutation(lock_)", "freeBo(p)"));
+	EXPECT_FALSE(gated.has("beginMutation"));
+	EXPECT_TRUE(gated.has("freeBo(p)"));
 	EXPECT_TRUE(free.before("boIndex_.erase(bo->handle);", "queueZombie(bo);"));
 	EXPECT_TRUE(free.before("publishBindings(snapshot);", "queueZombie(bo);"));
 	EXPECT_TRUE(free.before("BindingTable::prepare(nbinds_)", "*p = bo->next;"));
@@ -206,4 +212,40 @@ TEST(GM20BMemSource, TheFirstImportOfASurfaceCleanedAtCreationCleansNothing)
 		"tgm_cpu_clean_pages(bo->pas, bo->npages); else "
 		"tgm_cpu_clean_inval_pages(bo->pas, bo->npages); }"));
 	EXPECT_EQ(CodeText(unit("TegraGM20BRecord.cpp")).count("__ATOMIC_SEQ_CST"), 2u);
+}
+
+TEST(GM20BMemSource, TiledPagesNeverBypassFaultHookViaPrefaultOrWire)
+{
+	const CodeText remap =
+		Block(unit("TegraGM20BSurfaceClient.cpp"), "extern \"C\" int tgm_cpu_view_remap(");
+	EXPECT_TRUE(remap.has("kIOMapAnywhere | kIOMapPrefault"));
+
+	const CodeText import = Block(unit("TegraGM20BUserClientImport.cpp"),
+				      "IOReturn AGXDeviceUserClient::boImport(");
+	EXPECT_TRUE(import.before("bo->coh = tgm_coherency_add(",
+				  "tgm_cpu_disconnect_pages(bo->pas, bo->npages)"));
+
+	const CodeText channel = Block(unit("TegraGM20BUserClientChannel.cpp"),
+				       "IOReturn AGXDeviceUserClient::bindOp(");
+	EXPECT_TRUE(channel.has("!tgm_coh_pitch_mapped(bo->coh)"));
+
+	for (const char *tree : {"xnu-10063.141.1", "xnu-12377.121.6"}) {
+		SCOPED_TRACE(tree);
+		const std::string vmMap =
+			SourceText(std::string("../../../kernel/") + tree + "/osfmk/vm/vm_map.c");
+		EXPECT_NE(vmMap.find("switch_vm_tiled_page_maybe(UPL_PHYS_PAGE(page_list, i))"),
+			  std::string::npos);
+
+		const std::string vmFault =
+			SourceText(std::string("../../../kernel/") + tree + "/osfmk/vm/vm_fault.c");
+		const CodeText enter = Block(vmFault, "vm_fault_enter(");
+		EXPECT_TRUE(enter.before("switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m))",
+					 "vm_fault_pmap_enter_with_object_lock("));
+		EXPECT_FALSE(enter.has("wired && pmap != PMAP_NULL"));
+		const CodeText wireFast = Block(vmFault, "vm_fault_wire_fast(");
+		EXPECT_TRUE(wireFast.before("switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m))",
+					    "vm_fault_enter("));
+		const CodeText faultInt = Block(vmFault, "vm_fault_internal(");
+		EXPECT_FALSE(faultInt.has("!caller_pmap && !wired &&"));
+	}
 }

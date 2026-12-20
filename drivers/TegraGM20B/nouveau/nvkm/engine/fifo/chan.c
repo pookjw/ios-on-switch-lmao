@@ -34,6 +34,8 @@
 
 #include <nvif/if0020.h>
 
+void tgm_sched_runl_unlocked(struct nvkm_device *, struct nvkm_runl *);
+
 const struct nvkm_event_func
 nvkm_chan_event = {
 };
@@ -151,14 +153,16 @@ nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait)
 int
 nvkm_chan_preempt(struct nvkm_chan *chan, bool wait)
 {
+	struct nvkm_runl *runl = chan->cgrp->runl;
 	int ret;
 
 	if (!chan->func->preempt)
 		return 0;
 
-	mutex_lock(&chan->cgrp->runl->mutex);
+	mutex_lock(&runl->mutex);
 	ret = nvkm_chan_preempt_locked(chan, wait);
-	mutex_unlock(&chan->cgrp->runl->mutex);
+	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(runl->fifo->engine.subdev.device, runl);
 	return ret;
 }
 
@@ -192,6 +196,7 @@ nvkm_chan_remove(struct nvkm_chan *chan, bool preempt)
 	nvkm_chan_remove_locked(chan);
 	nvkm_runl_update_locked(runl, true);
 	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(runl->fifo->engine.subdev.device, runl);
 }
 
 void
@@ -203,6 +208,7 @@ nvkm_chan_insert(struct nvkm_chan *chan)
 	mutex_lock(&runl->mutex);
 	if (WARN_ON(!list_empty(&chan->head))) {
 		mutex_unlock(&runl->mutex);
+		tgm_sched_runl_unlocked(runl->fifo->engine.subdev.device, runl);
 		return;
 	}
 
@@ -216,6 +222,7 @@ nvkm_chan_insert(struct nvkm_chan *chan)
 	atomic_set(&runl->changed, 1);
 	nvkm_runl_update_locked(runl, true);
 	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(runl->fifo->engine.subdev.device, runl);
 }
 
 static void

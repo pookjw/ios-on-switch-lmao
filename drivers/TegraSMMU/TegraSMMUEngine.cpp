@@ -101,17 +101,23 @@ void TegraSMMUEngine::detach()
 
 uint64_t TegraSMMUEngine::map(const uint64_t *pages, uint32_t count, bool writable, uint64_t reserveBytes)
 {
+    if (!count || !pages)
+        return 0;
     for (uint32_t i = 0; i < count; i++) {
         if (pages[i] >= kPageLimit || (pages[i] & SWITCH_HW_PAGE_MASK))
             return 0;
     }
+    const uint64_t bytes = static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE;
+    const bool sectionEligible = TegraSMMUDomain::hasAlignedSectionSpan(pages, count);
     IOLockLock(lock);
-    uint64_t iova = count ? space.alloc(static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE, reserveBytes) : 0;
+    uint64_t iova = sectionEligible ? space.alloc(bytes, reserveBytes, TegraSMMUSpace::kSection) : 0;
+    if (!iova)
+        iova = space.alloc(bytes, reserveBytes);
     if (iova) {
         if (domain.map(iova, pages, count, writable)) {
             switch_smmu_publish_fresh(domain, asid, SWITCH_DCACHE_CLEAN);
         } else {
-            (void)space.release(iova, static_cast<uint64_t>(count) * SWITCH_HW_PAGE_SIZE);
+            (void)space.release(iova, bytes);
             iova = 0;
         }
     }

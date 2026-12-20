@@ -31,6 +31,9 @@ bool switch_shutdown_devices(bool restart);
 // SwitchBacklight's power-on, its work loop, once the panel is lit: the external display and the dock's wake that a
 // dark wake left for it (both wait on their own work loops; nothing when there is none).
 void switch_suspend_display_on(void);
+#if DEVELOPMENT || DEBUG
+uint64_t switch_sleep_last_steps(void);
+#endif
 #ifdef __cplusplus
 }
 #endif

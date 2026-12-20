@@ -6,17 +6,18 @@
 // Nothing here is non-volatile: neither bm92txx.c nor hekate's bm92t36.c (which only reads) ever writes the chip's
 // configuration store, and bm92txx's bm92t_shutdown hands the next OS the source switches off for that same reason.
 // What changes from as found: over-current protection on (VENDOR_CONFIG), incoming data role swaps accepted as UFP
-// (CONFIG2), the DR_SWAP alert (ALERT_ENABLE) and the source switches (CONFIG1 SPDSRC). Each goes back to its found
-// value, bit field by bit field, once nothing else will touch the controller this boot.
+// (CONFIG2), the DR_SWAP alert (ALERT_ENABLE) and the source switches (CONFIG1 SPDSRC). On shutdown, source switches
+// stay SPDSRC12_OFF so the controller never re-enables VBUS sourcing while rails power down; the rest goes back as
+// found once nothing else will touch the controller this boot.
 #include "SwitchPDService.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 using namespace switchpd;
 
 namespace {
 uint32_t le32(const uint8_t b[4])
 {
-    return b[0] | static_cast<uint32_t>(b[1]) << 8 | static_cast<uint32_t>(b[2]) << 16 |
-           static_cast<uint32_t>(b[3]) << 24;
+    return switch_le32(b);
 }
 
 int restoreField(uint8_t reg, uint16_t mask, uint16_t found)
@@ -136,9 +137,7 @@ void SwitchPD::leave()
         IOLog("SwitchPD: leaving the BM92T36 as this boot set it: its settings as found were not readable\n");
         return;
     }
-    int err = restoreField(CONFIG1, CONFIG1_SPDSRC_MASK, found.config1);
-    if (!err)
-        err = restoreField(CONFIG2, CONFIG2_PR_SWAP_MASK | CONFIG2_DR_SWAP_MASK | CONFIG2_VSRC_SWAP, found.config2);
+    int err = restoreField(CONFIG2, CONFIG2_PR_SWAP_MASK | CONFIG2_DR_SWAP_MASK | CONFIG2_VSRC_SWAP, found.config2);
     if (!err)
         err = restoreField(DP_ALERT_EN, 0xffffu, found.dpAlertEnable);
     if (!err)
@@ -152,39 +151,13 @@ void SwitchPD::leave()
         enable[1] = static_cast<uint8_t>((enable[1] & ~dr) | drFound);
         err = tegra_i2c_write(kBus, kPD, ALERT_ENABLE, enable, sizeof(enable));
     }
-    IOLog("SwitchPD: BM92T36 settings %s as found (CONFIG1 %#x CONFIG2 %#x DP_ALERT_EN %#x VENDOR_CONFIG %#x "
-          "ALERT_ENABLE %#x)\n",
-          err ? "not all back" : "back", found.config1, found.config2, found.dpAlertEnable, found.vendor,
-          le32(found.alertEnable));
+    IOLog("SwitchPD: BM92T36 settings %s as found (CONFIG2 %#x DP_ALERT_EN %#x VENDOR_CONFIG %#x ALERT_ENABLE %#x)\n",
+          err ? "not all back" : "back", found.config2, found.dpAlertEnable, found.vendor, le32(found.alertEnable));
 }
 
 void SwitchPD::shutdown()
 {
     leave();
-}
-
-IOReturn SwitchPD::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
-{
-    if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
-        auto *self = static_cast<SwitchPD *>(target);
-        if (IOWorkLoop *wl = self->loop) {
-            wl->runAction(
-                [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-                    static_cast<SwitchPD *>(owner)->shutdown();
-                    return kIOReturnSuccess;
-                },
-                self);
-        }
-    }
-    return kIOReturnSuccess;
-}
-
-// After begin(): registerPrioritySleepWakeInterest dereferences the root domain unchecked.
-void SwitchPD::watchForExit()
-{
-    exitNotifier = getPMRootDomain() ? registerPrioritySleepWakeInterest(&SwitchPD::powerMessage, this) : nullptr;
-    if (!exitNotifier)
-        IOLog("SwitchPD: no Shut Down notification: the BM92T36 keeps this boot's settings after it\n");
 }
 
 void SwitchPD::wakeBaseline()

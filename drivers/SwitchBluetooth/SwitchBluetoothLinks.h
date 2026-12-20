@@ -177,9 +177,16 @@ struct switch_bt_request {
     uint32_t cod;  // Class of Device
 };
 
+struct switch_bt_gamepad_accept {
+    uint8_t addr[6];  // HCI byte order
+    uint8_t used;
+};
+
 struct switch_bt_requests {
     struct switch_bt_request entry[SWITCH_BT_REQUESTS];
     uint32_t next;
+    struct switch_bt_gamepad_accept accepted_gamepad[SWITCH_BT_REQUESTS];
+    uint32_t accepted_next;
 };
 
 // A gamepad or joystick: major device class Peripheral (5), minor bits 5:2 joystick (1) or gamepad (2).
@@ -209,6 +216,39 @@ static inline void switch_bt_request_note(struct switch_bt_requests *requests, c
     slot->used = 1;
 }
 
+static inline void switch_bt_note_accepted_gamepad(struct switch_bt_requests *requests, const uint8_t addr[6])
+{
+    struct switch_bt_gamepad_accept *slot = NULL;
+    for (unsigned i = 0; i < SWITCH_BT_REQUESTS && !slot; ++i) {
+        struct switch_bt_gamepad_accept *g = &requests->accepted_gamepad[i];
+        bool same = g->used != 0;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = g->addr[b] == addr[b];
+        if (same)
+            slot = g;
+    }
+    if (!slot)
+        slot = &requests->accepted_gamepad[requests->accepted_next++ % SWITCH_BT_REQUESTS];
+    for (unsigned b = 0; b < 6; ++b)
+        slot->addr[b] = addr[b];
+    slot->used = 1;
+}
+
+static inline bool switch_bt_take_accepted_gamepad(struct switch_bt_requests *requests, const uint8_t addr[6])
+{
+    for (unsigned i = 0; i < SWITCH_BT_REQUESTS; ++i) {
+        struct switch_bt_gamepad_accept *g = &requests->accepted_gamepad[i];
+        bool same = g->used != 0;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = g->addr[b] == addr[b];
+        if (!same)
+            continue;
+        g->used = 0;
+        return true;
+    }
+    return false;
+}
+
 // Accept Connection Request parameters (address, role): for a gamepad's request still held, a Role 1 becomes 0 and
 // the request is consumed. Returns true when it changed the role; *cod gets the class when it did.
 static inline bool switch_bt_accept_as_central(struct switch_bt_requests *requests, uint8_t *params, uint32_t length,
@@ -225,7 +265,10 @@ static inline bool switch_bt_accept_as_central(struct switch_bt_requests *reques
         if (!same)
             continue;
         e->used = 0;
-        if (params[6] != 1 || !switch_bt_cod_is_gamepad(e->cod))
+        if (!switch_bt_cod_is_gamepad(e->cod))
+            return false;
+        switch_bt_note_accepted_gamepad(requests, params);
+        if (params[6] != 1)
             return false;
         params[6] = 0;
         if (cod)

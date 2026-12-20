@@ -35,6 +35,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include "SwitchHID.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 // IOHIDEventService's reserved slot n is vtable slot 190 + n in both builds' IOHIDFamily: 21H461's from its
@@ -80,18 +81,7 @@ uint64_t copies;
 
 IOLock *ensureInstallLock()
 {
-    IOLock *lock = __atomic_load_n(&installLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    IOLock *expected = nullptr;
-    if (!__atomic_compare_exchange_n(&installLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        IOLockFree(fresh);
-        return expected;
-    }
-    return fresh;
+    return switch_lazy_lock(installLock);
 }
 
 template <typename R, typename... A> R call(void *object, unsigned slot, A... args)

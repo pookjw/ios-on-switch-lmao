@@ -434,3 +434,59 @@ TEST_F(NativeScanoutMapping, PlaneSlotForCleanUsesPhysicalPagesAndContiguousSegm
     EXPECT_EQ(mapCalls, 0u);
     display->planeDropSlot(unsigned(slot));
 }
+
+TEST_F(NativeScanoutMapping, PlaneNativeSlotForPinsCoherencyLayoutAndRejectsMismatch)
+{
+    void *const token = reinterpret_cast<void *>(0x4000);
+    auto *const backing = nextNative.view.native;
+    nextSurfaceHoldPtr = token;
+
+    nextSurfaceHoldTiled = 0;
+    EXPECT_EQ(admit(), -95);
+    EXPECT_EQ(lastHoldPa, pages[0]);
+    EXPECT_EQ(holds, 1u);
+    EXPECT_EQ(unholds, 1u);
+    EXPECT_EQ(backingScanoutHolds[backing], 0);
+    EXPECT_EQ(backingRefs[backing], 0);
+    EXPECT_EQ(leases, 0u);
+    EXPECT_EQ(display->probeDomain.maps, 0u);
+
+    nextSurfaceHoldTiled = 1;
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(display->planeSlots[0].layout, token);
+    EXPECT_EQ(display->planeSlots[0].firstPa, pages[0]);
+    EXPECT_EQ(holds, 2u);
+    EXPECT_EQ(unholds, 1u);
+
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(holds, 2u);
+    EXPECT_EQ(unholds, 1u);
+
+    display->planeReleaseLease(0);
+    EXPECT_EQ(display->planeSlots[0].layout, nullptr);
+    EXPECT_EQ(unholds, 2u);
+
+    ++nextNative.allocation.content_generation;
+    nextSurfaceHoldTiled = 0;
+    EXPECT_EQ(admit(), -95);
+    EXPECT_EQ(holds, 3u);
+    EXPECT_EQ(unholds, 3u);
+
+    nextSurfaceHoldTiled = 1;
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(display->planeSlots[0].layout, token);
+    EXPECT_EQ(holds, 4u);
+    EXPECT_EQ(unholds, 3u);
+
+    display->planeDropSlot(0);
+    EXPECT_EQ(unholds, 4u);
+
+    nativeError = -2;
+    nextPitch.pitchOffset = 4096;
+    nextSurfaceHoldTiled = 0;
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(lastHoldPa, pages[1]);
+    EXPECT_EQ(display->planeSlots[0].layout, token);
+    display->planeDropSlot(0);
+    EXPECT_EQ(holds, unholds);
+}

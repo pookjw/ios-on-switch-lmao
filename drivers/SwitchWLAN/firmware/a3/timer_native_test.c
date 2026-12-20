@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "timer.h"
+#include "test_support.h"
 
 extern void switch_a3_native_dispatch(void *queue);
 extern int switch_a3_native_initialize(void *, uintptr_t, uintptr_t, uintptr_t, void *, uint32_t);
@@ -8,14 +9,7 @@ static uint32_t switch_wlc[512], switch_regs[128], switch_queue[14], switch_time
 static struct switch_a3_timer switch_timers[2];
 static uint64_t switch_now;
 static unsigned switch_allocations, switch_calls, switch_rearm;
-uint32_t switch_control_test_results[4];
-volatile uint32_t switch_control_test_done;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
+SWITCH_A3_CONTROL_RESULTS(4);
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {

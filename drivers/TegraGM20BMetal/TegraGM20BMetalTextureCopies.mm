@@ -5,6 +5,7 @@
 #import "TegraGM20BMetalDecoded.h"
 #import "TegraGM20BMetalFresh.h"
 #import "TegraGM20BMetalMultisample.h"
+#import "TegraGM20BMetalStandIns.h"
 #import "TegraGM20BMetalXrPlanes.h"
 #include "texture_cpu_range.h"
 #include "ycbcr.h"
@@ -176,7 +177,7 @@ bool cpuReachesNothing(SwitchMetalTexture *t)
 // device lock, which wantsCompressed takes, or on the worker this waits for: the copy reads them as they then stay.
 void settleMovable(SwitchMetalTexture *t)
 {
-    if (!t->_movableBytes || !gRM->raw->wantsCompressed(t->_raw))
+    if (!t->_movableBytes || gRM->raw->keepPlainIfIdle(t->_raw))
         return;
     gm20bExcludingSubmissions([t] {
         gRM->raw->keepPlain(t->_raw);
@@ -227,6 +228,13 @@ void ensureCpuResident(SwitchMetalTexture *t)
 void noteTextureCpuWrite(SwitchMetalTexture *t)
 {
     t->_raw.markCpuDirty();
+    if (SwitchMetalTexture *owner = gm20bStorageOwner(t)) {
+        __atomic_add_fetch(&owner->_ownerWriteGen, uint64_t(1), __ATOMIC_RELEASE);
+        if (owner != t)
+            owner->_raw.noteWrite();
+        if (__builtin_expect(owner->_inBackdropMemo.load(std::memory_order_acquire), 0))
+            gm20bBackdropMemoInvalidateTexture(owner->_identity);
+    }
     if (t->_raw.import)
         t->_raw.import->markCpuDirty();
     if (t->_buffer) {
@@ -272,11 +280,27 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
                                bytesPerImage:image];
         return;
     }
-    if (gm20bDecodedReplace(self, r, level, slice, bytes, row, image))
+    if (gm20bDecodedReplace(self, r, level, slice, bytes, row, image)) {
+        noteTextureCpuWrite(self);
         return;
+    }
     if (_surfaceWrites)
         noteSurfaceWrite(_surfaceWrites);
-    freshBeforeTransfer(self);
+    if (gm20bHasFreshPending()) {
+        SwitchMetalTexture *freshOwner = _levelsOwner ?: self;
+        if (freshFills(freshOwner, freshOwner->_descriptor)) {
+            const bool fullOverwrite =
+                freshOwner == self && _gm20bOk && !level && !slice && !r.origin.x && !r.origin.y && !r.origin.z &&
+                r.size.width == _raw.width && r.size.height == _raw.height &&
+                r.size.depth == std::max(_raw.depth, 1u) && !_raw.chain && _raw.layers <= 1 && _raw.samples <= 1 &&
+                !_raw.ycbcr && !_raw.xrPlanes && _raw.blockW == 1 && _raw.blockH == 1 &&
+                !gm20b::decodedFormat(uint32_t(_descriptor.pixelFormat)) && !packedPlaneMovesNothing(self);
+            if (fullOverwrite)
+                discardFresh(self);
+            else
+                freshBeforeTransfer(self);
+        }
+    }
     if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, true)) {
         noteTextureCpuWrite(self);
         return;
@@ -290,8 +314,11 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
         noteTextureCpuWrite(self);
         return;
     }
-    if (transferTexture(self, r, level, slice, const_cast<void *>(bytes), row, image, true) ||
-        refuseZetaCpu(self, r, level, slice, true))
+    if (transferTexture(self, r, level, slice, const_cast<void *>(bytes), row, image, true)) {
+        noteTextureCpuWrite(self);
+        return;
+    }
+    if (refuseZetaCpu(self, r, level, slice, true))
         return;
     if (_gm20bOk && _raw.blockW * _raw.blockH > 1 && _raw.blockLinear) {
         cpuBlocks(self, r, level, slice, (uint8_t *)bytes, row, image, true);
@@ -384,7 +411,11 @@ void noteTextureCpuWrite(SwitchMetalTexture *t)
     }
     if (packedPlaneMovesNothing(self) || gm20bDecodedGetBytes(self, r, level, slice, bytes, row, image))
         return;
-    freshBeforeTransfer(self);
+    if (gm20bHasFreshPending()) {
+        SwitchMetalTexture *freshOwner = _levelsOwner ?: self;
+        if (freshFills(freshOwner, freshOwner->_descriptor))
+            freshBeforeTransfer(self);
+    }
     if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, false))
         return;
     if (ycbcrLumaRows(self, r, level, slice, (uint8_t *)bytes, row, false))

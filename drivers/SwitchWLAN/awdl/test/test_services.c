@@ -2,32 +2,18 @@
 // wifip2pd's service records in the soft backend's frames. The D2D records are the ones a Mac received from
 // us unchanged (its wifip2pd log), with names and identifiers replaced by others of the same length. Their on-air form
 // is checked against the real iOS 26 MIF in switch_apple_frames.h and decoded with Wireshark's AWDL name dictionary.
-#include "../awdl.h"
 #include "../awdl_apple80211.h"
+#include "awdl_test_common.h"
 #include "switch_apple_frames.h"
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #if defined(SWITCH_IPSW_KIND_24B119)
-extern int test_failures;
-#define SCHECK(x)                                                        \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            test_failures++;                                             \
-        }                                                                \
-    } while (0)
+#define SCHECK AWDL_CHECK
 
 static struct awdl_core *s_core;
 static struct a80211_awdl s_facade;
 
-static int s_tx(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay_until, int no_ack)
-{
-    (void)ctx, (void)frame, (void)len, (void)freq, (void)stay_until, (void)no_ack;
-    return 0;
-}
+#define s_tx awdl_test_noop_tx
 
 static int s_logs;
 

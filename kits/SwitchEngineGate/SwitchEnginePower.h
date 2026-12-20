@@ -16,6 +16,12 @@
 #include <stdint.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
+#include <stdio.h>
+#endif
 #include "../SwitchCAR/SwitchCAR.h"
 #include "../SwitchCAR/SwitchPMC.h"
 #include "../SwitchMMIO/SwitchMMIOKernel.h"
@@ -42,7 +48,8 @@ struct SwitchEngineProd {
 
 namespace switch_engine_power {
 constexpr uint32_t kStepUs = 10;
-constexpr uint32_t kLvl2ClockGateOverride = 0x554, kPmcClampStatus = 0x2c, kPmcRemoveClamping = 0x34;
+constexpr uint32_t kLvl2ClockGateOverride = 0x554, kPmcClampStatus = 0x2c, kPmcPwrgateToggle = 0x30,
+                   kPmcRemoveClamping = 0x34, kPmcPwrgateStatus = 0x38;
 
 // mc.c tegra_mc_flush: the client's requests stop and those in flight drain; its STATUS bit then holds set. STATUS also
 // reads done for a client with no flush requested (TRM 18.11.1.114), so it counts only while the request bit reads set.
@@ -205,4 +212,58 @@ inline void switch_engine_prod(volatile uint8_t *engine, const SwitchEngineProd 
 {
     for (uint32_t i = 0; i < count; i++)
         switch_mmio_write32(engine, prod[i].offset, prod[i].value);
+}
+
+inline void switch_engine_power_fail_line(char *line, size_t size, const char *stage, unsigned partition,
+                                          uint32_t clkEnbReg, uint32_t rstReg, const char *bank,
+                                          bool includeToggle = true)
+{
+    if (includeToggle) {
+        snprintf(line, size,
+                 "%s FAIL partition %u did not come up (PWRGATE_TOGGLE %#x STATUS %#x REMOVE_CLAMPING_CMD %#x "
+                 "CLAMP_STATUS %#x CLK_OUT_ENB_%s %#x RST_DEVICES_%s %#x)",
+                 stage, partition, switch_pmc_read(switch_engine_power::kPmcPwrgateToggle),
+                 switch_pmc_read(switch_engine_power::kPmcPwrgateStatus),
+                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
+                 switch_pmc_read(switch_engine_power::kPmcClampStatus), bank, switch_car_read(clkEnbReg), bank,
+                 switch_car_read(rstReg));
+    } else {
+        snprintf(line, size,
+                 "%s FAIL partition %u did not come up (PWRGATE_STATUS %#x REMOVE_CLAMPING_CMD %#x "
+                 "CLAMP_STATUS %#x CLK_OUT_ENB_%s %#x RST_DEVICES_%s %#x)",
+                 stage, partition, switch_pmc_read(switch_engine_power::kPmcPwrgateStatus),
+                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
+                 switch_pmc_read(switch_engine_power::kPmcClampStatus), bank, switch_car_read(clkEnbReg), bank,
+                 switch_car_read(rstReg));
+    }
+}
+
+inline bool switch_engine_power_up_stage(const SwitchEnginePower &p, bool *wasOn, uint32_t clkSrcReg,
+                                         uint32_t clkSrcVal, volatile uint8_t *engine, const SwitchEngineProd *prod,
+                                         uint32_t prodCount, const char *stage, uint32_t clkEnbReg, uint32_t rstReg,
+                                         const char *bank, char *line, size_t size, bool includeToggle = true)
+{
+    switch_car_write(clkSrcReg, clkSrcVal);
+    IODelay(2);
+    if (!switch_engine_power_up(p, wasOn)) {
+        switch_engine_power_fail_line(line, size, stage, p.partition, clkEnbReg, rstReg, bank, includeToggle);
+        return false;
+    }
+    if (prod && prodCount)
+        switch_engine_prod(engine, prod, prodCount);
+    return true;
+}
+
+template <class BringUpFn>
+inline int switch_engine_probe_start(volatile int *started, BringUpFn bringUp, const char *name)
+{
+    if (__atomic_exchange_n(started, 1, __ATOMIC_SEQ_CST))
+        return 0;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
+        IOLog("%s: could not start the bring-up thread\n", name);
+        return -1;
+    }
+    thread_deallocate(thread);
+    return 0;
 }

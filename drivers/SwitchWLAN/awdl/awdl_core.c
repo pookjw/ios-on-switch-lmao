@@ -561,6 +561,16 @@ void switch_awdl_core_fw_role(struct awdl_core *c, enum awdl_role role, const ui
     }
 }
 
+static void set_self_root(struct awdl_core *c)
+{
+    c->role = AWDL_ROLE_ROOT;
+    memset(&c->adv, 0, sizeof c->adv);
+    memcpy(c->adv.root, c->cfg.addr, 6);
+    memcpy(c->adv.parent, c->cfg.addr, 6);
+    c->adv.root_metric = c->cfg.self_metric;
+    c->adv.self_metric = c->cfg.self_metric;
+}
+
 void awdl_core_start(struct awdl_core *c, uint64_t now)
 {
     if (c->running)
@@ -579,14 +589,10 @@ void awdl_core_start(struct awdl_core *c, uint64_t now)
     c->last_observation = now;
     c->schedule_pending = 0;
     c->waiting_credit = 0;
-    c->role = AWDL_ROLE_ROOT;
     if (c->cfg.offload_af) {
-        memset(&c->adv, 0, sizeof c->adv);
-        memcpy(c->adv.root, c->cfg.addr, 6);
-        memcpy(c->adv.parent, c->cfg.addr, 6);
-        c->adv.root_metric = c->cfg.self_metric;
-        c->adv.self_metric = c->cfg.self_metric;
+        set_self_root(c);
     } else {
+        c->role = AWDL_ROLE_ROOT;
         awdl_run_election(c, now);
     }
     awdl_sched_start(c);
@@ -704,16 +710,10 @@ void awdl_core_set_addr(struct awdl_core *c, const uint8_t addr[6])
     switch_awdl_sched_peer_timing(c, NULL, c->last_observation);
     memcpy(c->cfg.addr, addr, 6);
     if (c->running) {
-        if (c->cfg.offload_af) {
-            c->role = AWDL_ROLE_ROOT;
-            memset(&c->adv, 0, sizeof c->adv);
-            memcpy(c->adv.root, c->cfg.addr, 6);
-            memcpy(c->adv.parent, c->cfg.addr, 6);
-            c->adv.root_metric = c->cfg.self_metric;
-            c->adv.self_metric = c->cfg.self_metric;
-        } else {
+        if (c->cfg.offload_af)
+            set_self_root(c);
+        else
             awdl_run_election(c, c->last_observation);
-        }
     }
 }
 

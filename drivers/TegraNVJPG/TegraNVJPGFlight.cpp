@@ -71,14 +71,23 @@ int cancelled(const TegraNVJPGJob *job, uint32_t fence, uint64_t us)
     if (!gErrors.failed(why, sizeof(why)))
         snprintf(why, sizeof(why), "not reached in %llu ms", us / 1000);
     gErrors.lostCheckStart();
-    const nvjpg_dec_drv_pic_setup_s &s = job->setup;
-    snprintf(
-        what, sizeof(what),
-        "selector %u, %dx%d (MCU %dx%d) at 1/%u, stream chroma %d to chroma %d pixel format %d memory mode %d tile "
-        "mode %d block height %d, %d bitstream bytes, %u planes, target format %u",
-        job->selector, s.frame_width, s.frame_height, s.mcu_width, s.mcu_height, 1u << (s.power2_downscale & 3),
-        s.stream_chroma_mode, s.output_chroma_mode, s.output_pixel_format, s.memory_mode, s.tile_mode,
-        s.block_linear_height, s.bitstream_size, job->planes, job->target);
+    if (job->encode) {
+        const nvjpg_enc_drv_pic_setup_s &s = job->encSetup;
+        snprintf(what, sizeof(what),
+                 "encode selector %u, %ux%u (jpeg %ux%u, MCU %ux%u), input %u chroma %u memory %u tile %u, bitstream "
+                 "+%u/%u, %u planes",
+                 job->selector, s.imageWidth, s.imageHeight, s.jpegWidth, s.jpegHeight, s.widthMcu, s.heightMcu,
+                 s.inputType, s.chromaFormat, s.yuvMemoryMode, s.tilingMode, s.bitstream_start_off,
+                 s.bitstream_buf_size, job->planes);
+    } else {
+        const nvjpg_dec_drv_pic_setup_s &s = job->setup;
+        snprintf(what, sizeof(what),
+                 "selector %u, %dx%d (MCU %dx%d) at 1/%u, stream chroma %d to chroma %d pixel format %d memory mode %d "
+                 "tile mode %d block height %d, %d bitstream bytes, %u planes, target format %u",
+                 job->selector, s.frame_width, s.frame_height, s.mcu_width, s.mcu_height,
+                 1u << (s.power2_downscale & 3), s.stream_chroma_mode, s.output_chroma_mode, s.output_pixel_format,
+                 s.memory_mode, s.tile_mode, s.block_linear_height, s.bitstream_size, job->planes, job->target);
+    }
     tegra_host1x_describe_channel(TEGRA_HOST1X_CHANNEL_NVJPG, host, sizeof(host));
     const uint32_t reached = tegra_host1x_syncpt_read(gSyncpt);
     switch_falcon_stall(gJpg, falcon, sizeof(falcon));
@@ -207,8 +216,19 @@ extern "C" int tegra_nvjpg_start(const TegraNVJPGJob *job, const TegraNVJPGSigna
         gGate.done();
         return -19;
     }
-    memcpy(gSetup.va, &job->setup, sizeof(job->setup));
-    switch_dcache_clean_lines(gSetup.va, sizeof(job->setup));
+    static_assert(sizeof(nvjpg_enc_drv_pic_setup_s) <= sizeof(nvjpg_dec_drv_pic_setup_s),
+                  "encoder setup fits the shared setup slot");
+    static_assert(sizeof(nvjpg_enc_status) == sizeof(nvjpg_dec_status) &&
+                      offsetof(nvjpg_enc_status, bitstream_size) == offsetof(nvjpg_dec_status, bytes_offset) &&
+                      offsetof(nvjpg_enc_status, mcu_x) == offsetof(nvjpg_dec_status, mcu_x) &&
+                      offsetof(nvjpg_enc_status, mcu_y) == offsetof(nvjpg_dec_status, mcu_y) &&
+                      offsetof(nvjpg_enc_status, reserved0) == offsetof(nvjpg_dec_status, reserved0) &&
+                      offsetof(nvjpg_enc_status, error_status) == offsetof(nvjpg_dec_status, error_status),
+                  "encoder and decoder status layouts match");
+    const size_t setupBytes = job->encode ? sizeof(job->encSetup) : sizeof(job->setup);
+    memcpy(gSetup.va, job->encode ? static_cast<const void *>(&job->encSetup) : static_cast<const void *>(&job->setup),
+           setupBytes);
+    switch_dcache_clean_lines(gSetup.va, setupBytes);
     bzero(gStatus.va, sizeof(nvjpg_dec_status));
     switch_dcache_clean_invalidate(gStatus.va, sizeof(nvjpg_dec_status));
     uint32_t *words = nullptr;
@@ -223,17 +243,22 @@ extern "C" int tegra_nvjpg_start(const TegraNVJPGJob *job, const TegraNVJPGSigna
         words[n++] = offset / 4;
         words[n++] = value;
     };
-    method(NVE7D0_SET_APPLICATION_ID, NVE7D0_SET_APPLICATION_ID_ID_NVJPG_DECODER);
+    method(NVE7D0_SET_APPLICATION_ID,
+           job->encode ? NVE7D0_SET_APPLICATION_ID_ID_NVJPG_ENCODER : NVE7D0_SET_APPLICATION_ID_ID_NVJPG_DECODER);
     method(NVE7D0_SET_CONTROL_PARAMS, 1u << 0 | 1u << 1);  // GPTIMER_ON, DUMP_CYCLE_COUNT
     method(NVE7D0_SET_PICTURE_INDEX, gPicture++);
-    method(NVE7D0_SET_IN_DRV_PIC_SETUP, (uint32_t)(gSetup.pa >> 8));
-    method(NVE7D0_SET_BITSTREAM, (uint32_t)(job->bitstream >> 8));
-    method(NVE7D0_SET_OUT_STATUS, (uint32_t)(gStatus.pa >> 8));
-    method(NVE7D0_SET_CUR_PIC, (uint32_t)(job->plane[0] >> 8));
+    method(NVE7D0_SET_IN_DRV_PIC_SETUP, static_cast<uint32_t>(gSetup.pa >> 8));
+    method(NVE7D0_SET_BITSTREAM, static_cast<uint32_t>(job->bitstream >> 8));
+    method(NVE7D0_SET_OUT_STATUS, static_cast<uint32_t>(gStatus.pa >> 8));
+    method(NVE7D0_SET_CUR_PIC, static_cast<uint32_t>(job->plane[0] >> 8));
     if (job->planes > 1)
-        method(NVE7D0_SET_CUR_PIC_CHROMA_U, (uint32_t)(job->plane[1] >> 8));
+        method(NVE7D0_SET_CUR_PIC_CHROMA_U, static_cast<uint32_t>(job->plane[1] >> 8));
+    else if (job->encode && job->encSetup.inputType == 0)
+        method(NVE7D0_SET_CUR_PIC_CHROMA_U, 0u);
     if (job->planes > 2)
-        method(NVE7D0_SET_CUR_PIC_CHROMA_V, (uint32_t)(job->plane[2] >> 8));
+        method(NVE7D0_SET_CUR_PIC_CHROMA_V, static_cast<uint32_t>(job->plane[2] >> 8));
+    else if (job->encode && job->encSetup.inputType == 0)
+        method(NVE7D0_SET_CUR_PIC_CHROMA_V, 0u);
     method(NVE7D0_EXECUTE, 1u << 8);  // AWAKEN
     words[n++] = tegra_host1x_op_incr_syncpt(TEGRA_HOST1X_COND_OP_DONE, gSyncpt);
     const uint32_t fence = gNext + 1;

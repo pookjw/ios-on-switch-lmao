@@ -180,6 +180,11 @@ void switch_host1x_errors_stop()
         source->disable();
 }
 
+void switch_host1x_errors_drain()
+{
+    errorsOccurred(nullptr, nullptr, 0);
+}
+
 void switch_host1x_errors_resume()
 {
     if (IOFilterInterruptEventSource *source = __atomic_load_n(&gErrorsSource, __ATOMIC_ACQUIRE)) {

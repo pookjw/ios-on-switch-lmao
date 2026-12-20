@@ -4,6 +4,7 @@
 // radio wake.
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 #include "SwitchSuspendService.h"
 #include "SwitchWake.h"
@@ -60,11 +61,15 @@ bool SwitchSuspend::rtcClockOn(bool log)
 bool SwitchSuspend::rtcWrite(uint32_t o, uint32_t v)
 {
     constexpr uint32_t kRtcPollStepUS = 150;
+    const bool canSleep = switch_can_sleep_context();
     const uint64_t start = mach_absolute_time();
     while (rd(RTC_BUSY) & 1u) {
         if (switch_ns_since(start) >= static_cast<uint64_t>(kRtcBusyUS) * 1000u)
             return false;
-        delay_for_interval(kRtcPollStepUS, NSEC_PER_USEC);
+        if (canSleep)
+            delay_for_interval(kRtcPollStepUS, NSEC_PER_USEC);
+        else
+            IODelay(10);
     }
     wr(o, v);
     return true;
@@ -127,12 +132,12 @@ void SwitchSuspend::disarmBackstop()
 }
 #endif
 
-void SwitchSuspend::armWakeHold()
+void SwitchSuspend::armWakeHold(uint32_t ms)
 {
     if (!wakeHoldLock)
         return;
     uint64_t deadline = 0;
-    clock_interval_to_deadline(SWITCH_BT_RECONNECT_MS, kMillisecondScale, &deadline);
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     IOLockLock(wakeHoldLock);
     const bool kick = wakeHoldState.request(deadline);
     IOLockUnlock(wakeHoldLock);
@@ -199,12 +204,36 @@ void SwitchSuspend::releaseWakeHold()
         return;
     IOLockLock(wakeHoldLock);
     const bool scheduleEnd = wakeHoldState.requestRelease();
-    IOLockUnlock(wakeHoldLock);
     if (wakeHoldBegin)
         (void)thread_call_cancel(wakeHoldBegin);
     if (wakeHoldEnd) {
         (void)thread_call_cancel(wakeHoldEnd);
         if (scheduleEnd)
             thread_call_enter(wakeHoldEnd);
+    }
+    IOLockUnlock(wakeHoldLock);
+}
+
+void SwitchSuspend::drainWakeHold()
+{
+    if (wakeHoldLock) {
+        IOLockLock(wakeHoldLock);
+        (void)wakeHoldState.requestRelease();
+        IOLockUnlock(wakeHoldLock);
+    }
+    if (wakeHoldBegin)
+        (void)thread_call_cancel_wait(wakeHoldBegin);
+    if (wakeHoldEnd)
+        (void)thread_call_cancel_wait(wakeHoldEnd);
+    if (wakeHoldLock) {
+        IOLockLock(wakeHoldLock);
+        const IOPMDriverAssertionID id = wakeHoldState.drainForStop();
+        IOLockUnlock(wakeHoldLock);
+        if (wakeHoldEnd)
+            (void)thread_call_cancel_wait(wakeHoldEnd);
+        if (id) {
+            if (IOPMrootDomain *root = getPMRootDomain())
+                root->releasePMAssertion(id);
+        }
     }
 }

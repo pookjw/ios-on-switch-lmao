@@ -24,6 +24,7 @@
 #include <sys/sysctl.h>
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../SwitchPower/SwitchPower.h"
+#include "../SwitchSuspend/SwitchWake.h"
 #include "../TegraAPBDMA/TegraAPBDMA.h"
 #include "../TegraGPIO/TegraGPIO.h"
 #include "SwitchJoyCon.h"
@@ -43,6 +44,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
@@ -131,6 +133,7 @@ enum : uint32_t {
 
 enum : uint32_t {
     PIN_PULL_DOWN = 1u << 2,
+    PIN_PULL_UP = 2u << 2,
     PIN_TRISTATE = 1u << 4,
     PIN_INPUT = 1u << 6,
     PIN_DRIVE_4X = 3u << 13,
@@ -268,7 +271,7 @@ constexpr uint32_t kSettleMS = 64, kHandshakeMS = 100, kCommandMS = 250, kRetryM
 constexpr uint32_t kSubcommandMS = 1000;
 constexpr uint32_t kDeliveryCheckMS = 50;
 constexpr uint32_t kQuietLeewayMS = 10;
-constexpr uint32_t kScreenOffPollMS = 250, kScreenOffLeewayMS = 100;
+constexpr uint32_t kScreenOffPollMS = 50, kScreenOffLeewayMS = 10;
 constexpr uint32_t kSilentMS = 1500, kQuietMS = 500;
 constexpr uint8_t kCalibrateMode = SWITCH_JOYCON_STICK_READS;
 constexpr uint32_t kRumbleKeepAliveMS = 50;
@@ -286,8 +289,7 @@ alignas(8) uint64_t gLastTouchMs;
 
 bool bluetoothDisabled()
 {
-    unsigned off = 0;
-    return (PE_parse_boot_argn("switch-no-bt", &off, sizeof(off)) != 0) && (off != 0u);
+    return switch_boot_flag("switch-no-bt");
 }
 
 unsigned flag(uint32_t value, uint32_t mask)
@@ -381,9 +383,12 @@ class SwitchJoyConRail : public IOService {
         kUartCfgDoneAfterBaud
     };
 
-    struct Side {
-        static constexpr size_t kRetireCapacity = 8;
+    struct RetireNode {
+        IOService *device;
+        RetireNode *next;
+    };
 
+    struct Side {
         SwitchJoyConRail *owner;
         const SideConfig *cfg;
         volatile uint8_t *uart;
@@ -480,8 +485,8 @@ class SwitchJoyConRail : public IOService {
         uint32_t hidCreateGen;
         IOService *hidReady;
         uint32_t hidReadyGen;
-        IOService *hidRetire[kRetireCapacity];
-        size_t hidRetireCount;
+        RetireNode *hidRetireHead;
+        RetireNode *hidRetireTail;
         bool hidQuiescing;
         bool pairingPublishPending;
         uint8_t pairingMac[6];
@@ -673,9 +678,11 @@ class SwitchJoyConRail : public IOService {
     void calibrationReply(Side &s, const uint8_t *report, size_t length);
     void run(Side &s);
     void hidWorker(Side &s);
+    void quiesceHidWork(Side &s);
     void drainHidWork(Side &s, bool destroyPairing);
     void publishPairingRecord(Side &s, const uint8_t mac[6], const uint8_t key[16], const uint8_t hostAddr[6],
                               const char *source);
+    static void pushRetireNodeLocked(Side &s, RetireNode *node);
     static void retireHidDevice(Side &s, IOService *device);
     static void adoptReadyHid(Side &s);
     static void requestCreateHid(Side &s);
@@ -734,6 +741,7 @@ public:
     void resume();
     void displayPower(bool on);
     void bluetoothAddress(const uint8_t address[6]);
+    void noteTouch(uint64_t nowMs);
 #if SWITCH_JOYCON_STATS
     void statsLine(char *buffer, size_t size) const;
 #endif
@@ -969,13 +977,9 @@ bool SwitchJoyConRail::takeDma(Side &s)
         for (uint32_t done = 0; done < take.count;) {
             const uint32_t start = (take.from + done) % words;
             const uint32_t run = take.count - done < words - start ? take.count - done : words - start;
-            const size_t startByte = static_cast<size_t>(start) * 4;
-            const size_t alignedStart = startByte & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
-            const size_t endByte = startByte + static_cast<size_t>(run) * 4;
-            const size_t alignedEnd =
-                (endByte + SWITCH_DCACHE_LINE - 1) & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
             // dmaRing is DMA-RX-only; outward line alignment guarantees pure dc ivac with no dirty writeback.
-            switch_dcache_invalidate_lines(s.dmaRing.va + alignedStart, alignedEnd - alignedStart);
+            switch_dcache_invalidate_aligned_lines(s.dmaRing.va, static_cast<size_t>(start) * 4,
+                                                   static_cast<size_t>(run) * 4);
             done += run;
         }
         switch_dcache_sync();
@@ -2003,17 +2007,17 @@ void SwitchJoyConRail::hidWorker(Side &s)
 {
     IOLockLock(s.hidLock);
     for (;;) {
-        if (s.hidRetireCount > 0) {
-            IOService *retire[Side::kRetireCapacity];
-            const size_t count = s.hidRetireCount;
-            for (size_t i = 0; i < count; ++i) {
-                retire[i] = s.hidRetire[i];
-                s.hidRetire[i] = nullptr;
-            }
-            s.hidRetireCount = 0;
+        if (s.hidRetireHead) {
+            RetireNode *list = s.hidRetireHead;
+            s.hidRetireHead = nullptr;
+            s.hidRetireTail = nullptr;
             IOLockUnlock(s.hidLock);
-            for (size_t i = 0; i < count; ++i)
-                switch_joycon_hid_destroy(retire[i]);
+            while (list) {
+                RetireNode *next = list->next;
+                switch_joycon_hid_destroy(list->device);
+                IODelete(list, RetireNode, 1);
+                list = next;
+            }
             IOLockLock(s.hidLock);
             continue;
         }
@@ -2074,6 +2078,42 @@ void SwitchJoyConRail::hidWorker(Side &s)
     IOLockUnlock(s.hidLock);
 }
 
+void SwitchJoyConRail::pushRetireNodeLocked(Side &s, RetireNode *node)
+{
+    node->next = nullptr;
+    if (s.hidRetireTail)
+        s.hidRetireTail->next = node;
+    else
+        s.hidRetireHead = node;
+    s.hidRetireTail = node;
+}
+
+// Non-blocking HID quiesce for suspend(): detaches callbacks and stops new creates without waiting on hidCall or
+// calling IOHIDDevice::terminate() synchronously on IOPMrootDomain's thread.
+void SwitchJoyConRail::quiesceHidWork(Side &s)
+{
+    if (!s.hidLock)
+        return;
+    IOService *staleReady = nullptr;
+    bool kick = false;
+    IOLockLock(s.hidLock);
+    s.hidQuiescing = true;
+    s.hidCreatePending = false;
+    if (s.hidReady) {
+        staleReady = s.hidReady;
+        s.hidReady = nullptr;
+        __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
+    }
+    kick = s.hidRetireHead != nullptr;
+    IOLockUnlock(s.hidLock);
+    if (staleReady) {
+        retireHidDevice(s, staleReady);
+        kick = true;
+    }
+    if (kick && s.hidCall)
+        thread_call_enter(s.hidCall);
+}
+
 void SwitchJoyConRail::drainHidWork(Side &s, bool destroyPairing)
 {
     if (!s.hidLock)
@@ -2086,17 +2126,13 @@ void SwitchJoyConRail::drainHidWork(Side &s, bool destroyPairing)
     IOLockUnlock(s.hidLock);
     if (s.hidCall)
         (void)thread_call_cancel_wait(s.hidCall);
-    IOService *retire[Side::kRetireCapacity];
-    size_t retireCount = 0;
+    RetireNode *retireList = nullptr;
     IOService *ready = nullptr;
     SwitchJoyConPairing *record = nullptr;
     IOLockLock(s.hidLock);
-    retireCount = s.hidRetireCount;
-    for (size_t i = 0; i < retireCount; ++i) {
-        retire[i] = s.hidRetire[i];
-        s.hidRetire[i] = nullptr;
-    }
-    s.hidRetireCount = 0;
+    retireList = s.hidRetireHead;
+    s.hidRetireHead = nullptr;
+    s.hidRetireTail = nullptr;
     ready = s.hidReady;
     s.hidReady = nullptr;
     __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
@@ -2105,8 +2141,12 @@ void SwitchJoyConRail::drainHidWork(Side &s, bool destroyPairing)
         s.record = nullptr;
     }
     IOLockUnlock(s.hidLock);
-    for (size_t i = 0; i < retireCount; ++i)
-        switch_joycon_hid_destroy(retire[i]);
+    while (retireList) {
+        RetireNode *next = retireList->next;
+        switch_joycon_hid_destroy(retireList->device);
+        IODelete(retireList, RetireNode, 1);
+        retireList = next;
+    }
     if (ready)
         switch_joycon_hid_destroy(ready);
     if (record) {
@@ -2120,13 +2160,18 @@ void SwitchJoyConRail::retireHidDevice(Side &s, IOService *device)
     if (!device)
         return;
     switch_joycon_hid_detach(device);
+    RetireNode *node = IONew(RetireNode, 1);
+    if (!node) {
+        IOLog("SwitchJoyCon: no memory to queue HID device retirement\n");
+        return;
+    }
+    node->device = device;
     bool kick = false;
     IOLockLock(s.hidLock);
-    if (s.hidRetireCount < Side::kRetireCapacity)
-        s.hidRetire[s.hidRetireCount++] = device;
+    pushRetireNodeLocked(s, node);
     kick = !s.hidQuiescing;
     IOLockUnlock(s.hidLock);
-    if (kick)
+    if (kick && s.hidCall)
         thread_call_enter(s.hidCall);
 }
 
@@ -2190,16 +2235,14 @@ void SwitchJoyConRail::requestCreateHid(Side &s)
     switch_joycon_forward_reset(&s.forward);
     s.replayPending = true;
     updateBusyHold(s);
+    IOService *stale = nullptr;
     bool kick = false;
     IOLockLock(s.hidLock);
     if (!s.hidQuiescing) {
         if (s.hidReady) {
-            IOService *stale = s.hidReady;
+            stale = s.hidReady;
             s.hidReady = nullptr;
             __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
-            switch_joycon_hid_detach(stale);
-            if (s.hidRetireCount < Side::kRetireCapacity)
-                s.hidRetire[s.hidRetireCount++] = stale;
         }
         memcpy(s.hidCreateMac, s.mac, sizeof(s.hidCreateMac));
         s.hidCreateGen = gen;
@@ -2207,7 +2250,9 @@ void SwitchJoyConRail::requestCreateHid(Side &s)
         kick = true;
     }
     IOLockUnlock(s.hidLock);
-    if (kick)
+    if (stale)
+        retireHidDevice(s, stale);
+    if (kick && s.hidCall)
         thread_call_enter(s.hidCall);
 }
 
@@ -2220,23 +2265,19 @@ void SwitchJoyConRail::dropGamepad(Side &s)
     // Advancing generation invalidates any racing in-flight output/sessionEnded callback from the old device.
     __atomic_store_n(&s.hidGeneration, s.hidGeneration + 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&s.republishPending, 0u, __ATOMIC_RELEASE);
-    bool kick = false;
+    IOService *stale = nullptr;
     IOLockLock(s.hidLock);
     s.hidCreatePending = false;
     if (s.hidReady) {
-        IOService *stale = s.hidReady;
+        stale = s.hidReady;
         s.hidReady = nullptr;
         __atomic_store_n(&s.hidReadyFlag, 0u, __ATOMIC_RELEASE);
-        switch_joycon_hid_detach(stale);
-        if (s.hidRetireCount < Side::kRetireCapacity)
-            s.hidRetire[s.hidRetireCount++] = stale;
     }
-    if (old && s.hidRetireCount < Side::kRetireCapacity)
-        s.hidRetire[s.hidRetireCount++] = old;
-    kick = s.hidRetireCount > 0 && !s.hidQuiescing;
     IOLockUnlock(s.hidLock);
-    if (kick)
-        thread_call_enter(s.hidCall);
+    if (stale)
+        retireHidDevice(s, stale);
+    if (old)
+        retireHidDevice(s, old);
     switch_joycon_cmd_ring_drop(&s.cmdRing);
     switch_joycon_rumble_slot_drop(&s.rumbleSlot);
     s.imuOff |= s.forward.imu;
@@ -2448,6 +2489,7 @@ void SwitchJoyConRail::handleWake(Side &s)
     if (loadPhase(s) != kRunning || probing(s) || s.deliveryAction != kDeliveryNone)
         return;
     const uint64_t now = switch_now_ms();
+    (void)gamepadsLive(s, now);
     if (switch_joycon_rumble_slot_poll(&s.rumbleSlot, s.hidGeneration))
         updateBusyHold(s);
     const bool hasCmd = !switch_joycon_cmd_ring_empty(&s.cmdRing);
@@ -2479,7 +2521,7 @@ uint32_t SwitchJoyConRail::pollCadence(const Side &s, uint32_t *leewayOut)
 }
 
 // Phase-locked per-side poll timer via wakeAtTime: active 10 ms (0 leeway), quiet 30 ms (10 ms leeway),
-// screen-off Right rail 250 ms (100 ms leeway) so C7 deep idle is not blocked.
+// screen-off Right rail 50 ms (10 ms leeway) so short Home taps are not missed between polls.
 void SwitchJoyConRail::armPoll(Side &s, bool resetPhase)
 {
     if (loadPhase(s) != kRunning) {
@@ -3037,7 +3079,7 @@ void SwitchJoyConRail::initHardware(Side &s)
     pinWrite(cfg->muxTx, PIN_INPUT);
     pinWrite(cfg->muxRx, PIN_INPUT | PIN_TRISTATE);
     pinWrite(cfg->muxRts, cfg->rtsPull | PIN_INPUT);
-    pinWrite(cfg->muxCts, PIN_INPUT | PIN_TRISTATE);
+    pinWrite(cfg->muxCts, PIN_PULL_UP | PIN_INPUT | PIN_TRISTATE);
     pinWrite(cfg->muxDetect, (pinRead(cfg->muxDetect) & PIN_KEEP_FUNCTION) | PIN_INPUT | PIN_TRISTATE);
     pinWrite(cfg->muxCharge, cfg->chargeMux);
     (void)pinRead(cfg->muxCharge);
@@ -3162,46 +3204,89 @@ void SwitchJoyConRail::suspend()
     for (Side &s : sides) {
         if (!s.loop)
             continue;
+        bool needSleepCmd = false;
         bool sentSleep = false;
         s.loop->runAction(
-            [](OSObject *, void *sideArg, void *sentArg, void *, void *) -> IOReturn {
+            [](OSObject *, void *sideArg, void *needArg, void *sentArg, void *) -> IOReturn {
                 auto *side = static_cast<Side *>(sideArg);
-                if (side->suspended || loadPhase(*side) != kRunning)
+                const Phase phase = loadPhase(*side);
+                if (side->suspended || (phase != kRunning && phase != kPairing && phase != kCalibrating))
                     return kIOReturnSuccess;
-                const uint8_t sleep = 0;
-                sendSubcommand(*side, kSubHciState, &sleep, 1);
-                *static_cast<bool *>(sentArg) = true;
+                side->poll->cancelTimeout();
+                side->timer->cancelTimeout();
+                if (txIdle(*side)) {
+                    const uint8_t sleep = 0;
+                    sendSubcommand(*side, kSubHciState, &sleep, 1);
+                    *static_cast<bool *>(sentArg) = true;
+                } else {
+                    *static_cast<bool *>(needArg) = true;
+                }
                 return kIOReturnSuccess;
             },
-            this, &s, &sentSleep);
+            this, &s, &needSleepCmd, &sentSleep);
+        if (needSleepCmd) {
+            for (unsigned waited = 0; waited < 20 && !txIdle(s); ++waited)
+                delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
+            s.loop->runAction(
+                [](OSObject *, void *sideArg, void *sentArg, void *, void *) -> IOReturn {
+                    auto *side = static_cast<Side *>(sideArg);
+                    const Phase phase = loadPhase(*side);
+                    if (side->suspended || (phase != kRunning && phase != kPairing && phase != kCalibrating) ||
+                        !txIdle(*side))
+                        return kIOReturnSuccess;
+                    const uint8_t sleep = 0;
+                    sendSubcommand(*side, kSubHciState, &sleep, 1);
+                    *static_cast<bool *>(sentArg) = true;
+                    return kIOReturnSuccess;
+                },
+                this, &s, &sentSleep);
+        }
         if (sentSleep) {
             for (unsigned waited = 0; waited < 10 && (!txIdle(s) || !uartTemt(s)); ++waited)
                 delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
         }
         bool needDmaStop = false;
+        bool rightSeated = false;
         s.loop->runAction(
-            [](OSObject *owner, void *arg, void *dmaArg, void *, void *) -> IOReturn {
-                auto *self = static_cast<SwitchJoyConRail *>(owner);
+            [](OSObject *, void *arg, void *dmaArg, void *seatedArg, void *) -> IOReturn {
                 auto *side = static_cast<Side *>(arg);
                 if (side->suspended)
                     return kIOReturnSuccess;
-                const bool rightSeated =
-                    !side->cfg->left && (loadPhase(*side) == kRunning || tegra_gpio_read(side->cfg->detectPin) == 0);
+                const Phase phase = loadPhase(*side);
+                *static_cast<bool *>(seatedArg) =
+                    !side->cfg->left &&
+                    (phase == kRunning || phase == kPairing || phase == kCalibrating ||
+                     tegra_gpio_read(side->cfg->detectPin) == 0);
                 *static_cast<bool *>(dmaArg) = SwitchJoyConRail::quiesce(*side);
-                if (!side->cfg->left) {
-                    // Arm PMC wake 6 (UART2_CTS / PG3, active low) only when a Right Joy-Con was seated and PG3 idles high.
-                    const bool wakeReady = rightSeated && tegra_gpio_sample(side->cfg->txPin + 3, nullptr) == 1;
-                    __atomic_store_n(&self->railWakeReady, wakeReady, __ATOMIC_RELEASE);
-                }
                 side->suspended = true;
                 return kIOReturnSuccess;
             },
-            this, &s, &needDmaStop);
+            this, &s, &needDmaStop, &rightSeated);
         if (needDmaStop && s.dma) {
             delay_for_interval_with_leeway(kDmaSettleUs, 4, NSEC_PER_USEC);
             tegra_apbdma_stop(s.dma);
         }
-        drainHidWork(s, false);
+        if (!s.cfg->left) {
+            // Arm PMC wake 6 (UART2_CTS / PG3, active low) only when a Right Joy-Con was seated and PG3 idles high.
+            // Wait up to 30 ms for kSubHciState=0 to take effect and release PG3 high.
+            const int pg3Before = tegra_gpio_sample(s.cfg->txPin + 3, nullptr);
+            int pg3After = pg3Before;
+            unsigned waitedMs = 0;
+            if (rightSeated && sentSleep && pg3After == 0) {
+                for (; waitedMs < 30 && pg3After == 0; ++waitedMs) {
+                    delay_for_interval_with_leeway(1, 1, NSEC_PER_MSEC);
+                    pg3After = tegra_gpio_sample(s.cfg->txPin + 3, nullptr);
+                }
+            }
+            const bool wakeReady = rightSeated && pg3After == 1;
+            __atomic_store_n(&railWakeReady, wakeReady, __ATOMIC_RELEASE);
+#if DEVELOPMENT || DEBUG
+            switch_power_journal("SwitchJoyCon: sleep: R seated=%u sent=%u pg3=%d->%d (%u ms) rail_wake=%u",
+                                 rightSeated ? 1u : 0u, sentSleep ? 1u : 0u, pg3Before, pg3After, waitedMs,
+                                 wakeReady ? 1u : 0u);
+#endif
+        }
+        quiesceHidWork(s);
     }
 }
 
@@ -3213,9 +3298,13 @@ void SwitchJoyConRail::resume()
         if (!s.loop)
             continue;
         if (s.hidLock) {
+            bool kick = false;
             IOLockLock(s.hidLock);
             s.hidQuiescing = false;
+            kick = s.hidRetireHead != nullptr || s.pairingPublishPending;
             IOLockUnlock(s.hidLock);
+            if (kick && s.hidCall)
+                thread_call_enter(s.hidCall);
         }
         s.loop->runAction(
             [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
@@ -3235,10 +3324,12 @@ void SwitchJoyConRail::displayPower(bool on)
     for (Side &s : sides) {
         if (!s.loop)
             continue;
+        unsigned sleepFlags = 0;  // bit 0: needPause, bit 1: needSleepCmd, bit 2: sentSleep
         s.loop->runAction(
-            [](OSObject *owner, void *sideArg, void *onArg, void *, void *) -> IOReturn {
+            [](OSObject *owner, void *sideArg, void *onArg, void *flagsArg, void *) -> IOReturn {
                 auto *self = static_cast<SwitchJoyConRail *>(owner);
                 auto *side = static_cast<Side *>(sideArg);
+                auto *flags = static_cast<unsigned *>(flagsArg);
                 const bool powerOn = onArg != nullptr;
                 if (side->displayOff == !powerOn)
                     return kIOReturnSuccess;
@@ -3252,12 +3343,60 @@ void SwitchJoyConRail::displayPower(bool on)
                 }
                 if (powerOn) {
                     self->enterDetect(*side);
+                    return kIOReturnSuccess;
+                }
+                // Put the Left Joy-Con into HCI sleep before silencing UART-C; dropping UART without
+                // kSubHciState=0 causes the Joy-Con to time out ~2.5 s later and reconnect over Bluetooth.
+                const Phase phase = loadPhase(*side);
+                if (phase == kRunning || phase == kPairing || phase == kCalibrating) {
+                    side->poll->cancelTimeout();
+                    side->timer->cancelTimeout();
+                    if (txIdle(*side)) {
+                        const uint8_t sleep = 0;
+                        sendSubcommand(*side, kSubHciState, &sleep, 1);
+                        *flags = 0x5u;
+                    } else {
+                        *flags = 0x3u;
+                    }
                 } else {
                     SwitchJoyConRail::pause(*side);
                 }
                 return kIOReturnSuccess;
             },
-            this, &s, on ? this : nullptr);
+            this, &s, on ? this : nullptr, &sleepFlags);
+        if (!(sleepFlags & 0x1u))
+            continue;
+        bool sentSleep = (sleepFlags & 0x4u) != 0u;
+        if (sleepFlags & 0x2u) {
+            for (unsigned waited = 0; waited < 20 && !txIdle(s); ++waited)
+                delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
+            s.loop->runAction(
+                [](OSObject *, void *sideArg, void *sentArg, void *, void *) -> IOReturn {
+                    auto *side = static_cast<Side *>(sideArg);
+                    const Phase phase = loadPhase(*side);
+                    if (side->suspended || !side->displayOff ||
+                        (phase != kRunning && phase != kPairing && phase != kCalibrating) || !txIdle(*side))
+                        return kIOReturnSuccess;
+                    const uint8_t sleep = 0;
+                    sendSubcommand(*side, kSubHciState, &sleep, 1);
+                    *static_cast<bool *>(sentArg) = true;
+                    return kIOReturnSuccess;
+                },
+                this, &s, &sentSleep);
+        }
+        if (sentSleep) {
+            for (unsigned waited = 0; waited < 10 && (!txIdle(s) || !uartTemt(s)); ++waited)
+                delay_for_interval_with_leeway(100, 50, NSEC_PER_USEC);
+        }
+        s.loop->runAction(
+            [](OSObject *, void *sideArg, void *, void *, void *) -> IOReturn {
+                auto *side = static_cast<Side *>(sideArg);
+                if (side->suspended || !side->displayOff)
+                    return kIOReturnSuccess;
+                SwitchJoyConRail::pause(*side);
+                return kIOReturnSuccess;
+            },
+            this, &s);
     }
 }
 
@@ -3552,9 +3691,28 @@ static void registerStats()
 }
 #endif
 
+void SwitchJoyConRail::noteTouch(uint64_t nowMs)
+{
+#if XNU_12377_121_6
+    if (!__atomic_load_n(&gamepads, __ATOMIC_ACQUIRE))
+        return;
+    const uint64_t used = __atomic_load_n(&lastUse, __ATOMIC_RELAXED);
+    if (!switch_joycon_use_touch_preempt(used, nowMs, anyBusyHold(), nowMs))
+        return;
+    for (Side &s : sides) {
+        if (s.wake)
+            s.wake->interruptOccurred(nullptr, nullptr, 0);
+    }
+#else
+    (void)nowMs;
+#endif
+}
+
 extern "C" void switch_joycon_note_touch_ms(uint64_t now_ms)
 {
-    __atomic_store_n(&gLastTouchMs, now_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&gLastTouchMs, now_ms, __ATOMIC_RELEASE);
+    if (SwitchJoyConRail *rail = __atomic_load_n(&gRail, __ATOMIC_ACQUIRE))
+        rail->noteTouch(now_ms);
 }
 
 extern "C" int switch_joycon_start(void)

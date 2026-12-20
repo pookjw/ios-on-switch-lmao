@@ -62,6 +62,8 @@ public:
     PollStatus detachHeadBegin();
     PollStatus detachHeadStep();
     void powerDown();
+    void powerDownHardware();
+    void disableLdo8();
     PollStatus powerDownHardwareBegin();
     PollStatus powerDownHardwareStep();
     bool audioFormat(uint32_t rate, uint32_t channels, uint32_t bits);

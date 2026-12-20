@@ -3,36 +3,11 @@
 // awdl_init_full_action_frame writes for a given state (written out by hand from its src/tx.c and src/frame.h, not
 // produced by running it), a master whose sync parameters come from OWL's src/sync.c formulas, and the cases of its
 // tests/test_awdl_election.cpp. OWL is GPL-3.0; nothing of it is compiled here.
-#include "../awdl.h"
+#include "awdl_test_common.h"
 #include "switch_apple_frames.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-extern int test_failures;
-#define OCHECK(x)                                                        \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            test_failures++;                                             \
-        }                                                                \
-    } while (0)
-
-static size_t unhex(const char *s, uint8_t *out, size_t size)
-{
-    size_t k = 0;
-    while (s[0] && s[1] && k < size) {
-        if (s[0] == ' ') {
-            s++;
-            continue;
-        }
-        unsigned v = 0;
-        sscanf(s, "%2x", &v);
-        out[k++] = (uint8_t)v;
-        s += 2;
-    }
-    return k;
-}
+#define OCHECK AWDL_CHECK
+#define unhex  awdl_test_unhex
 
 static int o_sent;
 static uint8_t o_frame[1600];

@@ -44,6 +44,9 @@
 #include "SwitchSocTherm.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 #ifndef SWITCH_IPSW_BUILD
 #error "SwitchSensors.h takes the thermal model of the IPSW kind's iPad: build with driver_flags.bzl's IPSW_KIND_FLAGS"
@@ -108,34 +111,14 @@ const char *const kSourceNames[SWITCH_SRC_COUNT] = {
 
 IOSimpleLock *socThermLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gSocThermLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOSimpleLock *fresh = IOSimpleLockAlloc();
-    IOSimpleLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gSocThermLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOSimpleLockFree(fresh);
-    return none;
+    return switch_lazy_simple_lock(gSocThermLock);
 }
 
 // The lock switch_sensors_wait_ready sleeps under: created by whichever comes first, the start or the watchdog's wait
 // (watchdogd can open the IOWatchdog before the board thread gets here; not started is then just not ready yet).
 IOLock *sensorsLock()
 {
-    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(gLock);
 }
 
 // SOC_THERM bring-up. SC7 resets the block and its clocks, so this runs again at wake. False (one line) if a part is
@@ -333,9 +316,7 @@ void hookPass(thread_call_param_t, thread_call_param_t)
             continue;
         }
         const uint64_t now = mach_absolute_time();
-        uint64_t leftNS = 0;
-        if (deadline > now)
-            absolutetime_to_nanoseconds(deadline - now, &leftNS);
+        const uint64_t leftNS = deadline > now ? switch_abs_to_ns(deadline - now) : 0;
         if (device->waitQuiet(leftNS) != kIOReturnSuccess)
             ++unquiet;
         ++kinds[switch_hid_temperature_hook(device)];
@@ -529,5 +510,11 @@ extern "C" void switch_sensors_resume(void)
         __atomic_store_n(&gSocTherm, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
     }
     switch_soctherm_armed(nullptr);
-    (void)socThermStart();
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (socThermStart())
+            return;
+        if (attempt + 1 < 3)
+            IOSleep(5);
+    }
+    IOLog("SwitchSensors: SOC_THERM did not come back after SC7 (3 attempts)\n");
 }

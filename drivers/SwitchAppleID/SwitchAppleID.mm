@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Apple ID and AMS compatibility hooks for a passcode-free, FairPlay-less port:
-//   - akd/accountsd: downgrade SecAccessControl and akpu keychain writes to cku via
-//     AccountsDaemon ObjC hooks and SecItem interposing (no /var/jb or inline code patching).
-//   - appstored/itunesstored/AppStore/amsaccountsd: return a frozen AMSBagValue for missing
-//     absinthe-requests in ISAMSBagShim and bypass FairPlay device-type queries in AMSUserAgent.
+// Apple ID, AMS, and iTunesCloud compatibility hooks for a passcode-free port without SEP.
+// Hooks activate strictly by loaded Objective-C class presence rather than process name.
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
 #import "SwitchAppleID.h"
+#import "SwitchAnisette.h"
+#import "SwitchGrandSlam.h"
+#import "SwitchITunesCloud.h"
+#import "SwitchImageRebind.h"
+#import "SwitchMescal.h"
+#import "SwitchPushToken.h"
 #import "AbsintheBag.h"
+#import "kits/SwitchObjC/SwitchObjCHook.h"
 
 #import <Security/Security.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -34,30 +39,9 @@ static BOOL switch_bag_array_hooked;
 static BOOL switch_bag_value_hooked;
 static BOOL switch_fairplay_agent_hooked;
 
-#if !SWITCH_APPLEID_TEST
-static unsigned switch_active_roles;
-#endif
-
 static constexpr NSUInteger kSwitchAMSBagValueTypeArray = 0;
 
-static NSError *switch_appleid_error(NSString *reason)
-{
-    return [NSError errorWithDomain:@"com.brunostjohn.switch.appleid"
-                               code:1
-                           userInfo:@{NSLocalizedDescriptionKey : reason}];
-}
-
-unsigned switch_appleid_roles_for_process(const char *progname)
-{
-    if (!progname)
-        return kSwitchAppleIDRoleNone;
-    if (!strcmp(progname, "akd") || !strcmp(progname, "accountsd"))
-        return kSwitchAppleIDRoleKeychain;
-    if (!strcmp(progname, "appstored") || !strcmp(progname, "itunesstored") || !strcmp(progname, "AppStore") ||
-        !strcmp(progname, "amsaccountsd"))
-        return kSwitchAppleIDRoleBagShim | kSwitchAppleIDRoleFairPlay;
-    return kSwitchAppleIDRoleNone;
-}
+static constexpr const char *kSwitchAppleIDDomain = "com.brunostjohn.switch.appleid";
 
 CFDictionaryRef switch_appleid_downgrade_keychain_attributes(CFDictionaryRef attributes)
 {
@@ -81,6 +65,56 @@ CFDictionaryRef switch_appleid_downgrade_keychain_attributes(CFDictionaryRef att
         return copy;
     }
     return NULL;
+}
+
+static bool switch_appleid_software_key_scope(CFDictionaryRef attributes)
+{
+    if (CFDictionaryGetValue(attributes, kSecAttrTokenID) || CFDictionaryGetValue(attributes, kSecAttrAccessControl))
+        return true;
+    static const CFStringRef scopes[] = {kSecPrivateKeyAttrs, kSecPublicKeyAttrs};
+    for (CFStringRef scope : scopes) {
+        CFTypeRef nested = CFDictionaryGetValue(attributes, scope);
+        if (nested && CFGetTypeID(nested) == CFDictionaryGetTypeID() &&
+            switch_appleid_software_key_scope((CFDictionaryRef)nested))
+            return true;
+    }
+    return false;
+}
+
+static void switch_appleid_remove_hardware_key_attributes(CFMutableDictionaryRef attributes)
+{
+    CFDictionaryRemoveValue(attributes, kSecAttrTokenID);
+    if (CFDictionaryGetValue(attributes, kSecAttrAccessControl)) {
+        CFDictionaryRemoveValue(attributes, kSecAttrAccessControl);
+        CFDictionarySetValue(attributes, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+    }
+    CFTypeRef accessible = CFDictionaryGetValue(attributes, kSecAttrAccessible);
+    if (accessible && CFGetTypeID(accessible) == CFStringGetTypeID() &&
+        CFEqual(accessible, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly))
+        CFDictionarySetValue(attributes, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+    static const CFStringRef scopes[] = {kSecPrivateKeyAttrs, kSecPublicKeyAttrs};
+    for (CFStringRef scope : scopes) {
+        CFTypeRef nested = CFDictionaryGetValue(attributes, scope);
+        if (!nested || CFGetTypeID(nested) != CFDictionaryGetTypeID())
+            continue;
+        CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)nested);
+        if (!copy)
+            continue;
+        switch_appleid_remove_hardware_key_attributes(copy);
+        CFDictionarySetValue(attributes, scope, copy);
+        CFRelease(copy);
+    }
+}
+
+CFDictionaryRef switch_appleid_software_key_attributes(CFDictionaryRef attributes)
+{
+    if (!attributes || !switch_appleid_software_key_scope(attributes))
+        return NULL;
+    CFMutableDictionaryRef fixed = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, attributes);
+    if (!fixed)
+        return NULL;
+    switch_appleid_remove_hardware_key_attributes(fixed);
+    return fixed;
 }
 
 static id switch_downgrade_dictionary_if_needed(id dictionary)
@@ -214,68 +248,25 @@ static id switch_fairplay_device_type(id self, SEL selector)
     return nil;
 }
 
-static BOOL switch_is_own_method(Class cls, Method method, SEL selector)
-{
-    Class superclass = class_getSuperclass(cls);
-    return !superclass || method != class_getInstanceMethod(superclass, selector);
-}
-
-static BOOL switch_type_is_bool(const char *type)
-{
-    return type && (!strcmp(type, "B") || !strcmp(type, "c"));
-}
-
-static BOOL switch_type_is_integer(const char *type)
-{
-    return type && (!strcmp(type, "q") || !strcmp(type, "Q") || !strcmp(type, "l") || !strcmp(type, "L"));
-}
-
-static BOOL switch_matches_signature(Method method, const char *expectedRet, const char *const *expectedArgs,
-                                     unsigned argCount)
-{
-    if (method_getNumberOfArguments(method) != argCount)
-        return NO;
-    char *ret = method_copyReturnType(method);
-    BOOL ok = ret && !strcmp(ret, expectedRet);
-    free(ret);
-    for (unsigned i = 0; ok && i < argCount; ++i) {
-        char *arg = method_copyArgumentType(method, i);
-        if (!strcmp(expectedArgs[i], "BOOL"))
-            ok = switch_type_is_bool(arg);
-        else if (!strcmp(expectedArgs[i], "INT"))
-            ok = switch_type_is_integer(arg);
-        else
-            ok = arg && !strcmp(arg, expectedArgs[i]);
-        free(arg);
-    }
-    return ok;
-}
-
 static BOOL switch_replace_method(Class target, const char *selectorName, const char *expectedRet,
                                   const char *const *expectedArgs, unsigned argCount, IMP replacement, IMP *originalOut,
-                                  BOOL *hookedFlag, NSString *label, NSError **error)
+                                  BOOL *hookedFlag, const char *label, NSError **error)
 {
-    if (*hookedFlag)
-        return YES;
-    SEL selector = sel_registerName(selectorName);
-    Method method = class_getInstanceMethod(target, selector);
-    if (!method || !switch_is_own_method(target, method, selector))
-        return YES;
-    if (!switch_matches_signature(method, expectedRet, expectedArgs, argCount)) {
-        if (error)
-            *error = switch_appleid_error([NSString stringWithFormat:@"Unexpected %@ ABI", label]);
-        return NO;
-    }
-    if (originalOut)
-        *originalOut = method_getImplementation(method);
-    class_replaceMethod(target, selector, replacement, method_getTypeEncoding(method));
-    *hookedFlag = YES;
-    return YES;
+    const SwitchObjCMethodSpec spec = {
+        selectorName, expectedRet, expectedArgs,         argCount, replacement,
+        originalOut,  hookedFlag,  kSwitchAppleIDDomain, label,
+    };
+    return switch_objc_replace_method(target, spec, error);
 }
 
 BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeychainManager, NSError **error)
 {
     if (!acdKeychain && !acdKeychainManager)
+        return YES;
+    if ((!acdKeychain || (__atomic_load_n(&switch_acd_add_hooked, __ATOMIC_ACQUIRE) &&
+                          __atomic_load_n(&switch_acd_update_hooked, __ATOMIC_ACQUIRE))) &&
+        (!acdKeychainManager || (__atomic_load_n(&switch_acd_mgr_add_hooked, __ATOMIC_ACQUIRE) &&
+                                 __atomic_load_n(&switch_acd_mgr_set_hooked, __ATOMIC_ACQUIRE))))
         return YES;
     static const char *const kAcdItemArgs[] = {"@", ":", "@", "@", "@", "@", "@", "^@"};
     static const char *const kAcdMgrAddArgs[] = {"@", ":", "@", "@", "@", "@", "@", "BOOL", "BOOL", "^@"};
@@ -288,13 +279,13 @@ BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeycha
             meta, "addItemWithServiceName:username:accessGroup:passwordData:options:error:", "v", kAcdItemArgs,
             sizeof(kAcdItemArgs) / sizeof(kAcdItemArgs[0]), reinterpret_cast<IMP>(switch_acd_add_item),
             &switch_original_acd_add, &switch_acd_add_hooked,
-            @"+[ACDKeychain addItemWithServiceName:username:accessGroup:passwordData:options:error:]", error);
+            "+[ACDKeychain addItemWithServiceName:username:accessGroup:passwordData:options:error:]", error);
         if (ok) {
             ok = switch_replace_method(
                 meta, "updateItemForServiceName:username:accessGroup:newValues:options:error:", "v", kAcdItemArgs,
                 sizeof(kAcdItemArgs) / sizeof(kAcdItemArgs[0]), reinterpret_cast<IMP>(switch_acd_update_item),
                 &switch_original_acd_update, &switch_acd_update_hooked,
-                @"+[ACDKeychain updateItemForServiceName:username:accessGroup:newValues:options:error:]", error);
+                "+[ACDKeychain updateItemForServiceName:username:accessGroup:newValues:options:error:]", error);
         }
     }
     if (ok && acdKeychainManager) {
@@ -304,14 +295,14 @@ BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeycha
             "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:",
             "v", kAcdMgrAddArgs, sizeof(kAcdMgrAddArgs) / sizeof(kAcdMgrAddArgs[0]),
             reinterpret_cast<IMP>(switch_acd_mgr_add_item), &switch_original_acd_mgr_add, &switch_acd_mgr_add_hooked,
-            @"+[ACDKeychainManager _keychainLock_addItem:...]", error);
+            "+[ACDKeychainManager _keychainLock_addItem:...]", error);
         if (ok) {
             ok = switch_replace_method(
                 meta,
                 "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:",
                 "v", kAcdMgrSetArgs, sizeof(kAcdMgrSetArgs) / sizeof(kAcdMgrSetArgs[0]),
                 reinterpret_cast<IMP>(switch_acd_mgr_set_item), &switch_original_acd_mgr_set,
-                &switch_acd_mgr_set_hooked, @"+[ACDKeychainManager _setItem:...]", error);
+                &switch_acd_mgr_set_hooked, "+[ACDKeychainManager _setItem:...]", error);
         }
     }
     os_unfair_lock_unlock(&switch_appleid_lock);
@@ -321,6 +312,9 @@ BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeycha
 BOOL switch_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class failingBagValueClass, NSError **error)
 {
     if (!bagShim)
+        return YES;
+    if (__atomic_load_n(&switch_bag_array_hooked, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&switch_bag_value_hooked, __ATOMIC_ACQUIRE))
         return YES;
     static const char *const kArrayForKeyArgs[] = {"@", ":", "@"};
     static const char *const kBagValueForKeyArgs[] = {"@", ":", "@", "INT"};
@@ -332,11 +326,11 @@ BOOL switch_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class 
         SEL frozenSel = sel_registerName("frozenBagValueWithKey:value:valueType:");
         Method frozenMethod = class_getInstanceMethod(meta, frozenSel);
         if (frozenMethod) {
-            if (!switch_matches_signature(frozenMethod, "@", kFrozenBagValueArgs,
-                                          sizeof(kFrozenBagValueArgs) / sizeof(kFrozenBagValueArgs[0]))) {
+            if (!switch_objc_method_matches(frozenMethod, "@", kFrozenBagValueArgs,
+                                            sizeof(kFrozenBagValueArgs) / sizeof(kFrozenBagValueArgs[0]), NULL, NULL)) {
                 if (error)
-                    *error =
-                        switch_appleid_error(@"Unexpected +[AMSBagValue frozenBagValueWithKey:value:valueType:] ABI");
+                    *error = switch_objc_hook_error(
+                        kSwitchAppleIDDomain, @"Unexpected +[AMSBagValue frozenBagValueWithKey:value:valueType:] ABI");
                 ok = NO;
             } else {
                 switch_bag_value_class = bagValueClass;
@@ -350,13 +344,13 @@ BOOL switch_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class 
         ok = switch_replace_method(bagShim, "arrayForKey:", "@", kArrayForKeyArgs,
                                    sizeof(kArrayForKeyArgs) / sizeof(kArrayForKeyArgs[0]),
                                    reinterpret_cast<IMP>(switch_array_for_key), &switch_original_array_for_key,
-                                   &switch_bag_array_hooked, @"-[ISAMSBagShim arrayForKey:]", error);
+                                   &switch_bag_array_hooked, "-[ISAMSBagShim arrayForKey:]", error);
     }
     if (ok) {
         ok = switch_replace_method(bagShim, "_bagValueForKey:valueType:", "@", kBagValueForKeyArgs,
                                    sizeof(kBagValueForKeyArgs) / sizeof(kBagValueForKeyArgs[0]),
                                    reinterpret_cast<IMP>(switch_bag_value_for_key), &switch_original_bag_value,
-                                   &switch_bag_value_hooked, @"-[ISAMSBagShim _bagValueForKey:valueType:]", error);
+                                   &switch_bag_value_hooked, "-[ISAMSBagShim _bagValueForKey:valueType:]", error);
     }
     os_unfair_lock_unlock(&switch_appleid_lock);
     return ok;
@@ -364,14 +358,14 @@ BOOL switch_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class 
 
 BOOL switch_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
 {
-    if (!userAgent)
+    if (!userAgent || __atomic_load_n(&switch_fairplay_agent_hooked, __ATOMIC_ACQUIRE))
         return YES;
     static const char *const kFairPlayArgs[] = {"@", ":"};
     os_unfair_lock_lock(&switch_appleid_lock);
     BOOL ok = switch_replace_method(
         userAgent, "_sharedComponentFairPlayDeviceType", "@", kFairPlayArgs,
         sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(switch_fairplay_device_type), NULL,
-        &switch_fairplay_agent_hooked, @"-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
+        &switch_fairplay_agent_hooked, "-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
     os_unfair_lock_unlock(&switch_appleid_lock);
     return ok;
 }
@@ -399,75 +393,161 @@ void switch_appleid_reset_for_test(void)
     os_unfair_lock_unlock(&switch_appleid_lock);
 }
 #else
+static SecKeyRef (*switch_original_sec_key_create_random)(CFDictionaryRef, CFErrorRef *);
+static OSStatus (*switch_original_sec_item_add)(CFDictionaryRef, CFTypeRef *);
+static OSStatus (*switch_original_sec_item_update)(CFDictionaryRef, CFDictionaryRef);
+
+static SecKeyRef switch_sec_key_create_random(CFDictionaryRef parameters, CFErrorRef *error)
+{
+    auto original = switch_original_sec_key_create_random ?: SecKeyCreateRandomKey;
+    SecKeyRef key = original(parameters, error);
+    if (key)
+        return key;
+    CFDictionaryRef software = switch_appleid_software_key_attributes(parameters);
+    if (!software)
+        return key;
+    key = original(software, error);
+    CFRelease(software);
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        if (key)
+            os_log(OS_LOG_DEFAULT,
+                   "SwitchAppleID: using a software reference keypair because Secure Enclave is unavailable");
+        else
+            os_log_error(OS_LOG_DEFAULT, "SwitchAppleID: software reference keypair creation also failed");
+    }
+    return key;
+}
+
 static OSStatus switch_sec_item_add(CFDictionaryRef attributes, CFTypeRef *result)
 {
-    if (switch_active_roles & kSwitchAppleIDRoleKeychain) {
-        CFDictionaryRef fixed = switch_appleid_downgrade_keychain_attributes(attributes);
-        if (fixed) {
-            OSStatus status = SecItemAdd(fixed, result);
-            CFRelease(fixed);
-            return status;
-        }
+    auto original = switch_original_sec_item_add ?: SecItemAdd;
+    CFDictionaryRef fixed = switch_appleid_downgrade_keychain_attributes(attributes);
+    if (fixed) {
+        OSStatus status = original(fixed, result);
+        CFRelease(fixed);
+        return status;
     }
-    return SecItemAdd(attributes, result);
+    return original(attributes, result);
 }
 
 static OSStatus switch_sec_item_update(CFDictionaryRef query, CFDictionaryRef attributesToUpdate)
 {
-    if (switch_active_roles & kSwitchAppleIDRoleKeychain) {
-        CFDictionaryRef fixed = switch_appleid_downgrade_keychain_attributes(attributesToUpdate);
-        if (fixed) {
-            OSStatus status = SecItemUpdate(query, fixed);
-            CFRelease(fixed);
-            return status;
-        }
+    auto original = switch_original_sec_item_update ?: SecItemUpdate;
+    CFDictionaryRef fixed = switch_appleid_downgrade_keychain_attributes(attributesToUpdate);
+    if (fixed) {
+        OSStatus status = original(query, fixed);
+        CFRelease(fixed);
+        return status;
     }
-    return SecItemUpdate(query, attributesToUpdate);
+    return original(query, attributesToUpdate);
 }
 
-__attribute__((used)) static const struct {
-    const void *replacement;
-    const void *original;
-} switch_sec_interpose[] __attribute__((section("__DATA,__interpose"))) = {
-    {reinterpret_cast<const void *>(switch_sec_item_add), reinterpret_cast<const void *>(SecItemAdd)},
-    {reinterpret_cast<const void *>(switch_sec_item_update), reinterpret_cast<const void *>(SecItemUpdate)},
-};
+// Rebind Security GOT slots in non-cache images only (SwitchImageRebind.h skips MH_DYLIB_IN_CACHE)
+// so dyld shared-cache __DATA_CONST pages are never unnested by __DATA,__interpose.
+static void switch_appleid_rebind_image(const struct mach_header *header, intptr_t slide)
+{
+    if (!header || (header->flags & kSwitchMachHeaderInCacheFlag) != 0u)
+        return;
+    Dl_info selfInfo{};
+    if (dladdr(reinterpret_cast<const void *>(switch_appleid_rebind_image), &selfInfo) && selfInfo.dli_fbase == header)
+        return;
+    if (switch_original_sec_key_create_random) {
+        (void)switch_rebind_image_got(header, slide,
+                                      reinterpret_cast<const void *>(switch_original_sec_key_create_random),
+                                      reinterpret_cast<void *>(switch_sec_key_create_random), nullptr);
+    }
+    if (switch_original_sec_item_add) {
+        (void)switch_rebind_image_got(header, slide, reinterpret_cast<const void *>(switch_original_sec_item_add),
+                                      reinterpret_cast<void *>(switch_sec_item_add), nullptr);
+    }
+    if (switch_original_sec_item_update) {
+        (void)switch_rebind_image_got(header, slide, reinterpret_cast<const void *>(switch_original_sec_item_update),
+                                      reinterpret_cast<void *>(switch_sec_item_update), nullptr);
+    }
+}
+
+static void switch_appleid_init_sec_rebinds(void)
+{
+    void *fn = dlsym(RTLD_DEFAULT, "SecKeyCreateRandomKey");
+    switch_original_sec_key_create_random = reinterpret_cast<SecKeyRef (*)(CFDictionaryRef, CFErrorRef *)>(
+        fn ?: reinterpret_cast<void *>(SecKeyCreateRandomKey));
+    fn = dlsym(RTLD_DEFAULT, "SecItemAdd");
+    switch_original_sec_item_add =
+        reinterpret_cast<OSStatus (*)(CFDictionaryRef, CFTypeRef *)>(fn ?: reinterpret_cast<void *>(SecItemAdd));
+    fn = dlsym(RTLD_DEFAULT, "SecItemUpdate");
+    switch_original_sec_item_update =
+        reinterpret_cast<OSStatus (*)(CFDictionaryRef, CFDictionaryRef)>(fn ?: reinterpret_cast<void *>(SecItemUpdate));
+
+    const uint32_t imageCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imageCount; ++i)
+        switch_appleid_rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+}
+
+static void switch_appleid_log_once(bool *logged, NSError *error)
+{
+    if (!error || *logged)
+        return;
+    *logged = true;
+    os_log_error(OS_LOG_DEFAULT, "SwitchAppleID: %{public}@", error);
+}
 
 static void switch_appleid_apply(void)
 {
     @autoreleasepool {
+        static bool loggedKeychain, loggedBag, loggedAgent, loggedMescal;
+        static bool loggedAnisette, loggedITunesCloud, loggedGrandSlam, loggedPushToken;
+
         NSError *error = nil;
-        if ((switch_active_roles & kSwitchAppleIDRoleKeychain) &&
-            !switch_appleid_activate_keychain_classes(objc_getClass("ACDKeychain"), objc_getClass("ACDKeychainManager"),
+        if (!switch_appleid_activate_keychain_classes(objc_getClass("ACDKeychain"), objc_getClass("ACDKeychainManager"),
                                                       &error)) {
-            os_log_error(OS_LOG_DEFAULT, "SwitchAppleID: %{public}@", error);
+            switch_appleid_log_once(&loggedKeychain, error);
         }
         error = nil;
-        if ((switch_active_roles & kSwitchAppleIDRoleBagShim) &&
-            !switch_appleid_activate_bag_shim(objc_getClass("ISAMSBagShim"), objc_getClass("AMSBagValue"),
+        if (!switch_appleid_activate_bag_shim(objc_getClass("ISAMSBagShim"), objc_getClass("AMSBagValue"),
                                               objc_getClass("AMSFailingBagValue"), &error)) {
-            os_log_error(OS_LOG_DEFAULT, "SwitchAppleID: %{public}@", error);
+            switch_appleid_log_once(&loggedBag, error);
         }
         error = nil;
-        if ((switch_active_roles & kSwitchAppleIDRoleFairPlay) &&
-            !switch_appleid_activate_fairplay_agent(objc_getClass("AMSUserAgent"), &error)) {
-            os_log_error(OS_LOG_DEFAULT, "SwitchAppleID: %{public}@", error);
+        if (!switch_appleid_activate_fairplay_agent(objc_getClass("AMSUserAgent"), &error)) {
+            switch_appleid_log_once(&loggedAgent, error);
         }
+        error = nil;
+        if (!switch_appleid_activate_mescal(&error))
+            switch_appleid_log_once(&loggedMescal, error);
+        error = nil;
+        if (!switch_appleid_activate_anisette(&error))
+            switch_appleid_log_once(&loggedAnisette, error);
+        error = nil;
+        if (!switch_appleid_activate_itunescloud(&error))
+            switch_appleid_log_once(&loggedITunesCloud, error);
+        error = nil;
+        if (!switch_appleid_activate_grandslam(&error))
+            switch_appleid_log_once(&loggedGrandSlam, error);
+        error = nil;
+        if (!switch_appleid_activate_push_token(&error))
+            switch_appleid_log_once(&loggedPushToken, error);
     }
 }
 
+static bool switch_appleid_registering;
+
 static void switch_appleid_image_added(const struct mach_header *header, intptr_t slide)
 {
-    (void)header;
-    (void)slide;
+    if (__atomic_load_n(&switch_appleid_registering, __ATOMIC_ACQUIRE))
+        return;
+    switch_appleid_rebind_image(header, slide);
     switch_appleid_apply();
 }
 
 __attribute__((constructor)) static void switch_appleid_start(void)
 {
-    switch_active_roles = switch_appleid_roles_for_process(getprogname());
-    if (switch_active_roles == kSwitchAppleIDRoleNone)
-        return;
+    switch_appleid_init_sec_rebinds();
+    // Collapse dyld's synchronous per-image callbacks for already-loaded images into one pass.
+    __atomic_store_n(&switch_appleid_registering, true, __ATOMIC_RELEASE);
     _dyld_register_func_for_add_image(switch_appleid_image_added);
+    __atomic_store_n(&switch_appleid_registering, false, __ATOMIC_RELEASE);
+    switch_appleid_apply();
 }
 #endif

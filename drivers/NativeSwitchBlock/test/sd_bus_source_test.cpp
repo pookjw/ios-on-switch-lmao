@@ -128,6 +128,9 @@ TEST(SdBusSource, WaitSignalAndPipelineGuardAndGraceWait)
 
     const std::string pipeWait = body("void NativeSwitchBlock::waitForPipeline(");
     EXPECT_LT(Index(pipeWait, "kInterruptGraceNs"), Index(pipeWait, "interruptLost(awaited);"));
+    EXPECT_THAT(pipeWait, HasSubstr("logShutdownIrqLost("));
+    EXPECT_THAT(body("int NativeSwitchBlock::complete("), HasSubstr("logShutdownIrqLost("));
+    EXPECT_THAT(body("int NativeSwitchBlock::retry("), HasSubstr("__atomic_load_n(&inShutdown"));
 }
 
 TEST(SdBusSource, ControllerWaitsYieldAndRecheckAfterDeadline)

@@ -21,7 +21,11 @@ inline bool sameGeometry(const Overlay &a, const Overlay &b)
     if (!a.on)
         return true;
     const native_planes::Image &x = a.image, &y = b.image;
-    return a.depth == b.depth && x.surfaceKind == y.surfaceKind && x.vOffset == y.vOffset &&
+    const bool sameCdeGeom =
+        x.cde.enabled() == y.cde.enabled() &&
+        (!x.cde.enabled() || (x.cde.control == y.cde.control && x.cde.zbcColor == y.cde.zbcColor &&
+                              x.cde.surfaceOffset == y.cde.surfaceOffset && x.cde.ctbEntry == y.cde.ctbEntry));
+    return a.depth == b.depth && sameCdeGeom && x.surfaceKind == y.surfaceKind && x.vOffset == y.vOffset &&
            x.colorDepth == y.colorDepth && x.position == y.position && x.size == y.size && x.prescaled == y.prescaled &&
            x.dda == y.dda && x.lineStride == y.lineStride && x.hOffset == y.hOffset && x.options == y.options &&
            x.hInitial == y.hInitial && x.vInitial == y.vInitial && x.yuv == y.yuv && x.matrix == y.matrix &&
@@ -33,6 +37,7 @@ struct Composition {
     uint64_t seq = 0, pendingSeq = 0;
     // SwitchLandscapeWindows.h: overlay 0 is on window A and the UI on B.
     bool landscape = false;
+    uint8_t uiDepth = 0;
 
     bool on() const
     {

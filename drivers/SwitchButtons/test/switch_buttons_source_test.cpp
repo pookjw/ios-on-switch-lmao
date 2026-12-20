@@ -40,4 +40,11 @@ TEST(SwitchButtonsSource, LifecycleAndSuspendHooksPresent)
     ASSERT_FALSE(teardown.empty());
     EXPECT_THAT(teardown, HasSubstr("watchdog->cancelTimeout()"));
     EXPECT_THAT(teardown, HasSubstr("watchdog->disable()"));
+    const std::string suspend = Body(src, "void SwitchButtons::suspend(");
+    ASSERT_FALSE(suspend.empty());
+    const size_t disableAt = suspend.find("self->pmic->disable();");
+    const size_t clearAt = suspend.find("pmicRead(OnOffIrq, &edges)");
+    ASSERT_NE(disableAt, std::string::npos);
+    ASSERT_NE(clearAt, std::string::npos);
+    EXPECT_GT(clearAt, disableAt);
 }

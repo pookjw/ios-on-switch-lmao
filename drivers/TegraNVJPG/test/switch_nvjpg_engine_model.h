@@ -49,6 +49,12 @@ struct Engine {
     int boots = 0, partitionPowerOns = 0, teardowns = 0, restarts = 0;
     uint32_t syncpt = 369427729, lastBoundUs = 0;
     uint32_t fenceBoundUs = 0;  // the last job fence's bound
+    uint32_t lastAppId = 0;
+    uint64_t lastBitstreamIova = 0;
+    nvjpg_enc_drv_pic_setup_s lastEncSetup = {};
+    bool autoDeliver = false;
+    void (*onEncode)(uint64_t bitstreamIova, const nvjpg_enc_drv_pic_setup_s &setup,
+                     nvjpg_enc_status *status) = nullptr;
     std::vector<std::vector<uint32_t>> streams;
     std::map<unsigned, bool> clocks, resets;
 
@@ -157,6 +163,13 @@ int switch_host1x_fence_add(switch_host1x_fence *fence, uint32_t boundUs)
     EXPECT_EQ(gEngine.armed, nullptr) << "one job on the engine at a time";
     gEngine.armed = fence;
     fence->state = SWITCH_HOST1X_FENCE_QUEUED;
+    if (gEngine.autoDeliver) {
+        switch_host1x_fence *ready = std::exchange(gEngine.armed, nullptr);
+        gEngine.decodeEndedBy = "fence";
+        ready->state = SWITCH_HOST1X_FENCE_IDLE;
+        ready->signaled(ready,
+                        static_cast<int32_t>(gEngine.syncpt - ready->threshold) >= 0 ? 0 : TEGRA_HOST1X_ETIMEDOUT);
+    }
     return TEGRA_HOST1X_OK;
 }
 
@@ -188,20 +201,51 @@ int tegra_host1x_syncpt_release_failed(uint32_t, uint32_t threshold, uint32_t in
 void tegra_host1x_set_strict(void)
 {}
 
-void tegra_host1x_set_sleep_client(void (*)(), void (*)())
+void tegra_host1x_set_sleep_client(enum tegra_host1x_sleep_engine, void (*)(), void (*)())
 {}
+
+inline uint32_t gNvjpgPartitionOwners = 0;
+
+void tegra_nvjpg_partition_acquire(uint32_t owner)
+{
+    __atomic_fetch_or(&gNvjpgPartitionOwners, owner, __ATOMIC_ACQ_REL);
+}
+
+bool tegra_nvjpg_partition_release(uint32_t owner)
+{
+    return __atomic_and_fetch(&gNvjpgPartitionOwners, ~owner, __ATOMIC_ACQ_REL) == 0;
+}
 
 int tegra_host1x_submit_on(uint32_t channel, const uint32_t *words, uint32_t count)
 {
     EXPECT_EQ(channel, uint32_t(TEGRA_HOST1X_CHANNEL_NVJPG));
     gEngine.streams.emplace_back(words, words + count);
-    const bool decode = count > 3;
+    const bool job = count > 3;
+    uint32_t appId = 0;
+    uint64_t bitstreamIova = 0;
+    if (job) {
+        for (uint32_t i = 0; i + 2 < count; ++i) {
+            if (words[i] == tegra_host1x_op_incr(kThiMethod0 / 4, 2)) {
+                if (words[i + 1] == NVE7D0_SET_APPLICATION_ID / 4)
+                    appId = words[i + 2];
+                else if (words[i + 1] == NVE7D0_SET_BITSTREAM / 4)
+                    bitstreamIova = static_cast<uint64_t>(words[i + 2]) << 8;
+            }
+        }
+        gEngine.lastAppId = appId;
+        gEngine.lastBitstreamIova = bitstreamIova;
+        if (appId == NVE7D0_SET_APPLICATION_ID_ID_NVJPG_ENCODER && gSetup.va)
+            memcpy(&gEngine.lastEncSetup, gSetup.va, sizeof(gEngine.lastEncSetup));
+    }
     for (uint32_t i = 0; i < count; i++) {
         if (words[i] == tegra_host1x_op_incr_syncpt(TEGRA_HOST1X_COND_IMMEDIATE, kSyncpt) && gEngine.reachable())
             gEngine.syncpt++;
         if (words[i] == tegra_host1x_op_incr_syncpt(TEGRA_HOST1X_COND_OP_DONE, kSyncpt) && gEngine.reachable() &&
-            gEngine.falconRunning && !(decode && gEngine.stallDecodes))
+            gEngine.falconRunning && !(job && gEngine.stallDecodes)) {
+            if (job && appId == NVE7D0_SET_APPLICATION_ID_ID_NVJPG_ENCODER && gEngine.onEncode && gStatus.va)
+                gEngine.onEncode(bitstreamIova, gEngine.lastEncSetup, reinterpret_cast<nvjpg_enc_status *>(gStatus.va));
             gEngine.syncpt++;
+        }
     }
     return 0;
 }
@@ -553,6 +597,11 @@ protected:
         gEngine.powerLockInWait = false;
         gEngine.powerLockInClockDisable = true;
         gEngine.armError = gEngine.releaseError = 0;
+        gEngine.lastAppId = 0;
+        gEngine.lastBitstreamIova = 0;
+        gEngine.lastEncSetup = {};
+        gEngine.autoDeliver = false;
+        gEngine.onEncode = nullptr;
         gEngine.released.clear();
         switch_test_log().clear();
     }

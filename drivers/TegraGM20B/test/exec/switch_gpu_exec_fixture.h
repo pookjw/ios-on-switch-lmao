@@ -56,6 +56,8 @@ void switch_exec_chan_kernel(struct switch_exec_chan *chan, int kernel);
 void switch_exec_chan_dirty_tlb(struct switch_exec_chan *chan);
 void switch_exec_chan_unmap_tlb(struct switch_exec_chan *chan);
 void switch_exec_chan_enable_visible(struct switch_exec_chan *chan);
+void switch_exec_chan_bind_wait(struct switch_exec_chan *chan, uint64_t va,
+				const volatile uint32_t *cpu, uint32_t target);
 void switch_exec_set_low_busy(uint32_t chid, int busy);
 int switch_exec_chan_job_waits(struct switch_exec_chan *chan, uint32_t seqno);
 

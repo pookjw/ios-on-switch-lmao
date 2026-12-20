@@ -2,6 +2,7 @@
 // See gm20b_cache.h.
 #include "gm20b_cache.h"
 #include "cache_io.h"
+#include "gm20b_util.h"
 #include "../../kits/SwitchSeedPack/SwitchSeedPack.h"
 
 #include <dirent.h>
@@ -135,22 +136,13 @@ void removeStale(const std::string &parent, const std::string &ours)
 
 }  // namespace
 
-static uint64_t fnvStep(uint64_t h, const void *p, size_t n)
-{
-    const uint8_t *b = static_cast<const uint8_t *>(p);
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
-}
-
 uint64_t CacheKey::name() const
 {
     const uint64_t stackHash = Pack::fnv(&stack, sizeof stack);
-    uint64_t h = 0xcbf29ce484222325ull;
-    h = fnvStep(h, &stackHash, sizeof stackHash);
-    h = fnvStep(h, vertexAir, sizeof vertexAir);
-    h = fnvStep(h, fragmentAir, sizeof fragmentAir);
-    return fnvStep(h, key.data(), key.size());
+    uint64_t h = fnv1aVal(stackHash);
+    h = fnv1a(vertexAir, sizeof vertexAir, h);
+    h = fnv1a(fragmentAir, sizeof fragmentAir, h);
+    return fnv1a(key.data(), key.size(), h);
 }
 
 void writeEntryHead(Writer &w, const CacheKey &k, uint32_t kind)

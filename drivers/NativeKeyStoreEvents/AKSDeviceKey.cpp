@@ -32,6 +32,7 @@
 #include "AKSPlatformIdentity.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchMMIO/SwitchMMIO.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" void proc_selfname(char *buf, int size);
 // libkern/crypto/crypto_internal.h's crypto_functions_t, set when the corecrypto kext registers (APFS depends on it, so before
@@ -59,17 +60,10 @@ volatile uint64_t gUnsupportedSeen[4];
 
 IOLock *deviceKeyLock()
 {
-    IOLock *const lock = __atomic_load_n(&gDeviceKeyLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *const fresh = IOLockAlloc();
-    if (!fresh)
+    IOLock *lock = switch_lazy_lock(gDeviceKeyLock);
+    if (__builtin_expect(!lock, 0))
         panic("AppleKeyStore: cannot allocate device key lock");
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gDeviceKeyLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return lock;
 }
 
 bool deviceKeyReady()

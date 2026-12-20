@@ -13,6 +13,7 @@
 #include <os/log.h>
 #include "../../drivers/SwitchPower/SwitchPower.h"
 #include "../../drivers/SwitchPower/SwitchSensors.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 OSReturn switch_kernel_classes(void (*initialize)());
@@ -48,18 +49,8 @@ static inline void pmgrCheckpoint()
 
 static IOLock *propertiesLock()
 {
-    static IOLock *lock;
-    IOLock *existing = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
-    if (existing)
-        return existing;
-    IOLock *created = IOLockAlloc();
-    if (!created)
-        return nullptr;
-    if (!__atomic_compare_exchange_n(&lock, &existing, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        IOLockFree(created);
-        return existing;
-    }
-    return created;
+    static IOLock *lock = nullptr;
+    return switch_lazy_lock(lock);
 }
 
 __attribute__((noreturn)) static void unavailable(unsigned slot)

@@ -6,6 +6,7 @@
 // own thread at once.
 #include "drivers/SwitchPower/SwitchPerfGovernor.h"
 #include "drivers/SwitchPower/SwitchPower.h"
+#include "drivers/SwitchPower/SwitchWaitWindows.h"
 #include "drivers/SwitchPower/test/switch_perf_governor_kernel_stubs.h"
 
 #include "bazel/testing/fresh_process.h"
@@ -33,8 +34,9 @@ std::atomic<uint64_t> gNow{1'000'000'000};
 std::atomic<sched_perfcontrol_callbacks *> gCallbacks;
 std::atomic<uint64_t> gDeadline;
 std::atomic<unsigned> gSignals;
-std::atomic<uint64_t> gEmcCpuTime;  // what the last tick handed the EMC
-std::atomic<unsigned> gGpuHint;     // the last hint the GPU's idle clock took
+std::atomic<uint64_t> gEmcCpuTime;      // what the last tick handed the EMC
+std::atomic<unsigned> gGpuHint;         // the last hint the GPU's idle clock took
+std::atomic<uint32_t> gWaitWindows{0};  // what the owner last handed to XNU's SFI overlay
 unsigned gTouchSent;
 
 constexpr uint64_t kMs = 1'000'000;  // the stand-in timebase counts nanoseconds
@@ -286,6 +288,12 @@ int switch_battery_avg_ma(bool *)
 {
     return INT32_MIN;
 }
+
+void switch_sfi_set_windows(uint32_t windows)
+{
+    mayNotBlock("switch_sfi_set_windows");
+    gWaitWindows.store(windows, std::memory_order_relaxed);
+}
 }
 
 TEST_F(SwitchPerfCallouts, AContextSwitchIsPlainStores)
@@ -476,6 +484,7 @@ TEST_F(SwitchPerfCallouts, TheTenSecondLineCountsTheOwnersWakes)
     EXPECT_NE(text.find("boosts touch 1 frame 0 launch 0 (0 foreground)"), std::string::npos) << text;
     EXPECT_NE(text.find("; owner wakes: tick "), std::string::npos) << text;
     EXPECT_NE(text.find(", touch 1, frame 0, launch 0"), std::string::npos) << text;
+    EXPECT_NE(text.find("; sfi "), std::string::npos) << text;
 }
 
 // One utility thread spinning on one CPU while the others idle: the clock goes to the top as before (the decision is
@@ -537,6 +546,64 @@ TEST_F(SwitchPerfCallouts, AUiThreadsSpinIsNotCountedAsUtilityWork)
     const std::string text = line;
     EXPECT_NE(text.find("utility and background 0%"), std::string::npos) << text;
     EXPECT_NE(text.find(", from utility and background work alone 0"), std::string::npos) << text;
+}
+
+// The boot's wait window: nothing is held before SpringBoard starts, everything from its exec to System Boot Complete.
+TEST(SwitchPerfBootWindow, TheShellsExecOpensTheWaitWindowAndBootDoneClosesIt)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        char why[256] = "";
+        REQUIRE(switchperf::start(kKhz, kMv, kCount, kTop, &signalOwner, nullptr, why, sizeof(why)));
+        switch_perf_cltm_ceiling(0x10000);
+        switchperf::limits(0, 0);
+        const auto busy = [](unsigned windows) {
+            for (unsigned w = 0; w < windows; ++w) {
+                for (uint32_t cpu = 0; cpu < 4; ++cpu)
+                    contextSwitch(cpu, false, gNow);
+                gNow += 8 * kMs;
+                tick(gNow);
+                own();
+            }
+        };
+        busy(50);
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "the boot before SpringBoard";
+        switch_perf_hint(SWITCH_PERF_HINT_SHELL);
+        busy(2);
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT});
+        busy(500);
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT});
+        switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
+        busy(70);
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT}) << "held through busy post-boot settle";
+        busy(1880);  // past the 15 s settle cap and 0.5 s minimum hold
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "closed after post-boot settle cap";
+        switchperf::stop();
+    });
+
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        char why[256] = "";
+        REQUIRE(switchperf::start(kKhz, kMv, kCount, kTop, &signalOwner, nullptr, why, sizeof(why)));
+        switch_perf_cltm_ceiling(0x10000);
+        switchperf::limits(0, 0);
+        const auto run = [](bool idle, unsigned windows) {
+            for (unsigned w = 0; w < windows; ++w) {
+                for (uint32_t cpu = 0; cpu < 4; ++cpu)
+                    contextSwitch(cpu, idle, gNow);
+                gNow += 8 * kMs;
+                tick(gNow);
+                own();
+            }
+        };
+        switch_perf_hint(SWITCH_PERF_HINT_SHELL);
+        run(false, 100);
+        EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_BOOT});
+        switch_perf_hint(SWITCH_PERF_HINT_BOOT_DONE);
+        run(true, 80);  // 0.64 s quiet after System Boot Complete
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "released early when cores go quiet";
+        run(false, 20);
+        EXPECT_EQ(gWaitWindows.load(), 0u) << "does not reopen once settled";
+        switchperf::stop();
+    });
 }
 
 // No System Boot Complete: the first tick past the fallback wakes the owner, which closes the boot window, though the
@@ -667,4 +734,88 @@ TEST_F(SwitchPerfCallouts, LowLatencyAudioOverridesLowPowerHoldShortening)
     // With low-latency audio, full 600 ms touch hold (+ 280 ms down-hold) remains active at 608 ms.
     load(5, 76);
     EXPECT_EQ(kKhz[own()], 1224000u);
+}
+
+TEST_F(SwitchPerfCallouts, ATouchHoldsOnlyUnderContentionAndStopClearsIt)
+{
+    gWaitWindows = 0;
+
+    // High background load with no window open holds nothing.
+    load(100, 10);
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+
+    // Light load with a touch holds nothing.
+    switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    load(20, 5);
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+
+    // A touch plus contention holds within two 8 ms ticks (and only from the owner's take(), never a callout).
+    switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+    load(100, 2);
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_TOUCH});
+
+    // Holds while the touch window lasts, then releases after the boost expires.
+    load(25, 30);
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_TOUCH});
+    load(100, 55);
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+
+    // Game Mode under contention holds without touches, and stop() clears it at once.
+    thread_group_data tg = {77, nullptr, 0, 0x800u};
+    gCallbacks.load()->thread_group_init(&tg);
+    load(80, 2);
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_TOUCH});
+    switchperf::stop();
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+}
+
+// A foreground role opens the launch window; an exec alone (an app extension's, a prewarmed app's) does not.
+TEST_F(SwitchPerfCallouts, AForegroundRoleOpensTheLaunchWindowAndAnExecDoesNot)
+{
+    gWaitWindows = 0;
+    switch_perf_hint(SWITCH_PERF_HINT_LAUNCH);
+    load(100, 4);
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+
+    switch_perf_role(true);
+    load(100, 2);
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_LAUNCH});
+    load(100, 360);  // 2.9 s of a launch on busy cores
+    EXPECT_EQ(gWaitWindows.load(), unsigned{SWITCH_WAIT_LAUNCH});
+    load(100, 80);  // past the 3 s bound and the minimum hold
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+
+    // After System Boot Complete, SpringBoard starting again (a respring) cannot reopen the boot window.
+    switch_perf_hint(SWITCH_PERF_HINT_SHELL);
+    load(100, 10);
+    EXPECT_EQ(gWaitWindows.load(), 0u);
+}
+
+TEST_F(SwitchPerfCallouts, TheTenSecondLineReportsSfiActiveWindowsAndTransitions)
+{
+    char line[960] = "";
+    unsigned lines = 0;
+    for (unsigned step = 0; lines < 2 && step < 3000; ++step) {
+        const uint64_t start = gNow.load();
+        const bool burst = (lines == 1 && step >= 1260 && step < 1280);
+        if (lines == 1 && step == 1260)
+            switch_perf_hint(SWITCH_PERF_HINT_TOUCH);
+        for (uint32_t cpu = 0; cpu < 4; ++cpu)
+            contextSwitch(cpu, !burst, start);
+        gNow = start + 8 * kMs;
+        line[0] = 0;
+        tick(gNow);
+        switchperf::applied(switchperf::take(line, sizeof(line)));
+        if (line[0])
+            ++lines;
+    }
+    const std::string text = line;
+    const size_t at = text.find("; sfi ");
+    ASSERT_NE(at, std::string::npos) << text;
+    unsigned active = 0, windows = 0, transitions = 0;
+    ASSERT_EQ(sscanf(text.c_str() + at, "; sfi %u/%u windows (%u transitions)", &active, &windows, &transitions), 3)
+        << text;
+    EXPECT_GT(active, 0u);
+    EXPECT_LT(active, windows);
+    EXPECT_EQ(transitions, 2u);
 }

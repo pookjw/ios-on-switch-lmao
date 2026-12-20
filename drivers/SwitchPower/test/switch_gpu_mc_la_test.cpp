@@ -248,6 +248,7 @@ TEST(SwitchGpuMcLa, SwitchEmcWiresGpuMcSetupAndTransitions)
     const std::string clk = readText(SWITCH_EMC_CLOCK_H);
     EXPECT_NE(clk.find("programGpuMc(khz[cur]);"), std::string::npos);
     EXPECT_NE(clk.find("self->programGpuMc(self->khz[self->cur]);"), std::string::npos);
+    EXPECT_NE(clk.find("switch_mc::initClientMcPtsa(self->mcRegs);"), std::string::npos);
 
     const std::string fixed = readText(SWITCH_EMC_FIXED_H);
     EXPECT_NE(fixed.find("programGpuMc(now);"), std::string::npos);

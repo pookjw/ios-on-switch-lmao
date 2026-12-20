@@ -8,44 +8,11 @@
 #include <cstring>
 #include <mutex>
 #include <new>
-#include <thread>
 #include <vector>
 
-using IOReturn = int32_t;
-using IOOptionBits = uint32_t;
-using IOByteCount = uint64_t;
-using IODirection = uint32_t;
-using addr64_t = uint64_t;
-using vm_size_t = size_t;
-using vm_map_address_t = uintptr_t;
-using mach_vm_address_t = uint64_t;
-using ppnum_t = uint32_t;
-using boolean_t = int;
-using task_t = void *;
-
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnNotReady = -536870184;
-constexpr IOReturn kIOReturnAborted = -536870165;
-constexpr IOReturn kIOReturnBadArgument = -536870206;
-constexpr IOReturn kIOReturnNoMemory = -536870211;
-constexpr IOReturn kIOReturnUnsupported = -536870201;
-constexpr IOReturn kIOReturnIOError = -536870187;
-
-#define IONewZero(type, count) static_cast<type *>(std::calloc((count), sizeof(type)))
-#define IODelete(ptr, type, count) \
-    do {                           \
-        (void)sizeof(type);        \
-        (void)(count);             \
-        std::free(ptr);            \
-    } while (0)
-
-using thread_call_param_t = void *;
-using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
-using thread_call_priority_t = int;
-using thread_call_options_t = uint32_t;
-
-constexpr thread_call_priority_t THREAD_CALL_PRIORITY_KERNEL = 1;
-constexpr thread_call_options_t THREAD_CALL_OPTIONS_ONCE = 1u;
+#include "kits/SwitchTestStubs/SwitchTestMutexLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestThreadCall.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
 
 namespace native_aes_stub {
 inline std::mutex gThreadCallPauseMu;
@@ -62,109 +29,28 @@ inline void setThreadCallPaused(bool paused)
     if (!paused)
         gThreadCallPauseCv.notify_all();
 }
-}  // namespace native_aes_stub
 
-struct thread_call {
-    thread_call_func_t func = nullptr;
-    thread_call_param_t param0 = nullptr;
-    thread_call_options_t options = 0;
-    std::mutex mu;
-    std::condition_variable cv;
-    bool pending = false;
-    bool running = false;
-    bool shutdown = false;
-    std::thread worker;
-};
-
-using thread_call_t = thread_call *;
-
-inline thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param0,
-                                                       thread_call_priority_t, thread_call_options_t options)
-{
-    auto *call = new thread_call;
-    call->func = func;
-    call->param0 = param0;
-    call->options = options;
-    call->worker = std::thread([call] {
-        std::unique_lock<std::mutex> lock(call->mu);
-        for (;;) {
-            call->cv.wait(lock, [call] {
-                return call->pending || call->shutdown;
-            });
-            if (call->shutdown && !call->pending)
-                return;
-            {
-                std::unique_lock<std::mutex> pauseLock(native_aes_stub::gThreadCallPauseMu);
-                if (native_aes_stub::gThreadCallPaused && !call->shutdown) {
-                    lock.unlock();
-                    native_aes_stub::gThreadCallPauseCv.wait(pauseLock, [call] {
-                        return !native_aes_stub::gThreadCallPaused ||
-                               __atomic_load_n(&call->shutdown, __ATOMIC_ACQUIRE);
-                    });
-                    pauseLock.unlock();
-                    lock.lock();
-                    continue;
-                }
-            }
-            if (!call->pending)
-                continue;
-            call->pending = false;
-            call->running = true;
+inline const bool gInitHooks = [] {
+    switch_test_thread_call::gBeforeRun = [](thread_call_t call, std::unique_lock<std::mutex> &lock) {
+        std::unique_lock<std::mutex> pauseLock(gThreadCallPauseMu);
+        if (gThreadCallPaused && !call->shutdown.load(std::memory_order_acquire)) {
             lock.unlock();
-            call->func(call->param0, nullptr);
+            gThreadCallPauseCv.wait(pauseLock, [call] {
+                return !gThreadCallPaused || call->shutdown.load(std::memory_order_acquire);
+            });
+            pauseLock.unlock();
             lock.lock();
-            call->running = false;
-            call->cv.notify_all();
         }
-    });
-    return call;
-}
-
-inline boolean_t thread_call_enter(thread_call_t call)
-{
-    bool wasPending = false;
-    {
-        const std::lock_guard<std::mutex> guard(call->mu);
-        wasPending = call->pending;
-        call->pending = true;
-    }
-    call->cv.notify_all();
-    return wasPending ? 1 : 0;
-}
-
-inline boolean_t thread_call_cancel_wait(thread_call_t call)
-{
-    std::unique_lock<std::mutex> lock(call->mu);
-    const bool cancelled = call->pending;
-    call->pending = false;
-    call->cv.wait(lock, [call] {
-        return !call->running;
-    });
-    return cancelled ? 1 : 0;
-}
-
-inline boolean_t thread_call_free(thread_call_t call)
-{
-    {
-        const std::lock_guard<std::mutex> guard(call->mu);
-        __atomic_store_n(&call->shutdown, true, __ATOMIC_RELEASE);
-    }
-    call->cv.notify_all();
-    {
-        const std::lock_guard<std::mutex> pauseGuard(native_aes_stub::gThreadCallPauseMu);
-    }
-    native_aes_stub::gThreadCallPauseCv.notify_all();
-    if (call->worker.joinable())
-        call->worker.join();
-    delete call;
-    return 1;
-}
-
-constexpr IODirection kIODirectionNone = 0;
-constexpr IODirection kIODirectionIn = 1;
-constexpr IODirection kIODirectionOut = 2;
-constexpr IODirection kIODirectionOutIn = 3;
-constexpr IOOptionBits kIOMemoryMapperNone = 0x8000;
+    };
+    switch_test_thread_call::gOnFreeNotify = [] {
+        {
+            const std::lock_guard<std::mutex> pauseGuard(gThreadCallPauseMu);
+        }
+        gThreadCallPauseCv.notify_all();
+    };
+    return true;
+}();
+}  // namespace native_aes_stub
 
 constexpr uint64_t PAGE_SHIFT = 12;
 constexpr uint64_t PAGE_SIZE = 1ull << PAGE_SHIFT;
@@ -173,32 +59,6 @@ constexpr uint64_t PAGE_MASK = PAGE_SIZE - 1;
 inline uint64_t atop_64(uint64_t pa)
 {
     return pa >> PAGE_SHIFT;
-}
-
-struct IOLock {
-    std::mutex mutex;
-    bool freed = false;
-};
-
-inline IOLock *IOLockAlloc()
-{
-    return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-    lock->freed = true;
-    delete lock;
-}
-
-inline void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.lock();
-}
-
-inline void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.unlock();
 }
 
 inline void cc_clear(size_t len, void *dst)
@@ -420,9 +280,6 @@ public:
                                 IOAESOperation, IOAESKeyData *, unsigned long long, unsigned long long, IOAESCompletion,
                                 void *) = 0;
 };
-
-#define OSDeclareDefaultStructors(cls)
-#define OSDefineMetaClassAndStructors(cls, super)
 
 struct aes_encrypt_ctx {
     uint8_t key[32];

@@ -101,6 +101,8 @@ void reset()
     nvram_stub::gThreadCallAllocCalls = 0;
     nvram_stub::gCancelWaitCalls = 0;
     nvram_stub::gPowerRemoveCalls = 0;
+    nvram_stub::gDelayedEnterCalls = 0;
+    nvram_stub::gCanSleepContext = true;
     nvram_stub::gThreadCallOptions.clear();
     gChosenPresent = true;
     gChosenBankSize = kBankSize;
@@ -479,6 +481,70 @@ TEST(SwitchNVRAMSource, AuditInvariantsHold)
 
     const CodeText power = Block(src, "IOReturn SwitchNVRAM::powerMessage(");
     EXPECT_TRUE(power.has("scheduleSleepFlush("));
+}
+
+TEST(SwitchNVRAMDriverTest, SyncAndFlushWhileSuspendedNeverRearmWriteCallUntilResume)
+{
+    nv_test::reset();
+    SwitchNVRAM nvram;
+    IOService provider;
+    ASSERT_TRUE(nvram.start(&provider));
+    EXPECT_EQ(nvram.dataMounted(), 0u);
+    ASSERT_NE(nv_test::gPowerHandler, nullptr);
+
+    commitBank(nvram, 0x31, 2);
+    IOPowerStateChangeNotification note{};
+    note.powerRef = reinterpret_cast<void *>(0x5678ULL);
+    ASSERT_EQ(
+        nv_test::gPowerHandler(nv_test::gPowerTarget, nullptr, kIOMessageSystemWillSleep, nullptr, &note, sizeof(note)),
+        kIOReturnSuccess);
+    {
+        std::unique_lock<std::mutex> lock(nv_test::gAckMu);
+        nv_test::gAckCv.wait(lock, [] {
+            return !nv_test::gAckedRefs.empty();
+        });
+    }
+
+    const unsigned delayedBefore = nvram_stub::gDelayedEnterCalls;
+    commitBank(nvram, 0x32, 3);
+    EXPECT_EQ(nvram_stub::gDelayedEnterCalls, delayedBefore);
+    EXPECT_EQ(nvram.flush(false), 0);
+    EXPECT_EQ(latestPersistedPayloadByte(), 0x32u);
+
+    commitBank(nvram, 0x33, 4);
+    EXPECT_EQ(nvram_stub::gDelayedEnterCalls, delayedBefore);
+
+    EXPECT_EQ(nv_test::gPowerHandler(nv_test::gPowerTarget, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0),
+              kIOReturnSuccess);
+    EXPECT_EQ(nvram_stub::gDelayedEnterCalls, delayedBefore + 1u);
+
+    nvram.stop(&provider);
+    nvram.free();
+}
+
+TEST(SwitchNVRAMDriverTest, WillPowerOffFlushesWhenSleepableAndSkipsWhenNot)
+{
+    nv_test::reset();
+    SwitchNVRAM nvram;
+    IOService provider;
+    ASSERT_TRUE(nvram.start(&provider));
+    EXPECT_EQ(nvram.dataMounted(), 0u);
+    ASSERT_NE(nv_test::gPowerHandler, nullptr);
+
+    commitBank(nvram, 0x61, 2);
+    nvram_stub::gCanSleepContext = false;
+    EXPECT_EQ(nv_test::gPowerHandler(nv_test::gPowerTarget, nullptr, kIOMessageSystemWillPowerOff, nullptr, nullptr, 0),
+              kIOReturnSuccess);
+    EXPECT_EQ(nv_test::gFullFsyncCalls, 0u);
+
+    nvram_stub::gCanSleepContext = true;
+    EXPECT_EQ(nv_test::gPowerHandler(nv_test::gPowerTarget, nullptr, kIOMessageSystemWillPowerOff, nullptr, nullptr, 0),
+              kIOReturnSuccess);
+    EXPECT_EQ(nv_test::gFullFsyncCalls, 1u);
+    EXPECT_EQ(latestPersistedPayloadByte(), 0x61u);
+
+    nvram.stop(&provider);
+    nvram.free();
 }
 
 }  // namespace

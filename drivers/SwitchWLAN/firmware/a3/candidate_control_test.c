@@ -5,6 +5,7 @@
 #include "timer.h"
 #include "tx.h"
 #include "excursion.h"
+#include "test_support.h"
 
 static uint32_t switch_wlc[384], switch_band[8], switch_pi;
 static uint64_t switch_now, switch_input[32];
@@ -25,47 +26,12 @@ static uint32_t switch_ack_reconciles;
 static switch_a3_excursion_callback switch_excursion_callback;
 static void *switch_excursion_context;
 static struct switch_a3_excursion_request switch_excursion_request;
-__attribute__((used)) volatile uint32_t switch_control_test_results[39];
-volatile uint32_t switch_control_test_done;
+SWITCH_A3_CONTROL_RESULTS(39);
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
+#define switch_copy switch_test_copy
 
-static void switch_copy(void *to, const void *from, uint32_t length)
-{
-    for (uint32_t index = 0; index < length; ++index)
-        ((uint8_t *)to)[index] = ((const uint8_t *)from)[index];
-}
-
-__attribute__((used)) void *memcpy(void *to, const void *from, size_t length)
-{
-    switch_copy(to, from, length);
-    return to;
-}
-
-__attribute__((used)) void *memset(void *to, int value, size_t length)
-{
-    for (size_t index = 0; index < length; ++index)
-        ((uint8_t *)to)[index] = (uint8_t)value;
-    return to;
-}
-
-static uint64_t switch_test_heap[128];
-static size_t switch_test_heap_used;
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    const size_t words = (length + 7u) / 8u;
-    if (switch_test_heap_used + words > sizeof switch_test_heap / sizeof switch_test_heap[0])
-        return 0;
-    void *result = &switch_test_heap[switch_test_heap_used];
-    switch_test_heap_used += words;
-    memset(result, 0, length);
-    return result;
-}
+SWITCH_A3_DEFINE_MEM_FUNCS()
+SWITCH_A3_DEFINE_TEST_HEAP(1024)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {

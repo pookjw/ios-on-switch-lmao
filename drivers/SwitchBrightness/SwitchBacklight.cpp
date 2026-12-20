@@ -42,6 +42,10 @@
 #include "../SwitchSuspend/SwitchWake.h"
 #include "../TegraGM20B/TegraGM20BSleep.h"
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchRetainedService.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 // The original AppleARMBacklight::gMetaClass (original-bindings.S), declared with a concrete type so that its address is
 // a constant initializer. Nothing here constructs or calls it.
@@ -141,24 +145,18 @@ OSDictionary *calibration()
 
 [[maybe_unused]] uint64_t msBetween(uint64_t from, uint64_t to)
 {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(to - from, &ns);
-    return ns / 1000000;
+    return switch_abs_to_ms(to - from);
 }
 
 [[maybe_unused]] uint64_t msSince(uint64_t start)
 {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-    return ns / 1000000;
+    return switch_ms_since(start);
 }
 }  // namespace
 
 extern "C" bool switch_display_power_enabled(void)
 {
-    unsigned off = 0;
-    PE_parse_boot_argn("switch-no-sleep", &off, sizeof(off));
-    return off == 0;
+    return !switch_boot_flag("switch-no-sleep");
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
@@ -226,6 +224,7 @@ class SwitchBacklight : public IOService {
     static void brightnessDone(void *ctx, int result);
 
     void kick();
+    void cancelTimers();
     void drainPowerWorker();
     void consumeCompletions();
     void consumeRequests(bool on);
@@ -282,64 +281,22 @@ OSMetaClassConstructorInit(SwitchBacklight, IOService, ) OSDefineDefaultStructor
 
     IOSimpleLock *ensureBacklightLock()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOSimpleLock *created = IOSimpleLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gBacklightLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return created;
-        IOSimpleLockFree(created);
-        return lock;
+        return switch_lazy_simple_lock(gBacklightLock);
     }
 
     IOLock *ensureBacklightStartLock()
     {
-        IOLock *lock = __atomic_load_n(&gBacklightStartLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
-        IOLock *created = IOLockAlloc();
-        if (!created)
-            return nullptr;
-        if (__atomic_compare_exchange_n(&gBacklightStartLock, &lock, created, false, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_ACQUIRE))
-            return created;
-        IOLockFree(created);
-        return lock;
+        return switch_lazy_lock(gBacklightStartLock);
     }
 
     SwitchBacklight *retainBacklight()
     {
-        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-        if (!lock)
-            return nullptr;
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        SwitchBacklight *backlight = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);
-        if (backlight)
-            backlight->retain();
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-        return backlight;
+        return switch_retained_service_retain<SwitchBacklight, __ATOMIC_ACQUIRE>(gBacklightLock, gBacklight);
     }
 
     void clearBacklight(SwitchBacklight * self)
     {
-        IOSimpleLock *lock = __atomic_load_n(&gBacklightLock, __ATOMIC_ACQUIRE);
-        SwitchBacklight *dropped = nullptr;
-        if (lock) {
-            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-            if (__atomic_load_n(&gBacklight, __ATOMIC_RELAXED) == self) {
-                __atomic_store_n(&gBacklight, static_cast<SwitchBacklight *>(nullptr), __ATOMIC_RELEASE);
-                dropped = self;
-            }
-            IOSimpleLockUnlockEnableInterrupt(lock, state);
-        } else {
-            SwitchBacklight *expected = self;
-            if (__atomic_compare_exchange_n(&gBacklight, &expected, nullptr, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-                dropped = self;
-        }
-        if (dropped)
-            dropped->release();
+        switch_retained_service_clear<SwitchBacklight, __ATOMIC_RELEASE>(gBacklightLock, gBacklight, self);
     }
 }  // namespace
 
@@ -351,6 +308,20 @@ void SwitchBacklight::kick()
     if (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && kickSource)
         kickSource->interruptOccurred(nullptr, nullptr, 0);
     IOLockUnlock(callbackLock);
+}
+
+void SwitchBacklight::cancelTimers()
+{
+    if (work)
+        work->cancelTimeout();
+    if (publishTimer)
+        publishTimer->cancelTimeout();
+#if DEVELOPMENT || DEBUG
+    if (quiet)
+        quiet->cancelTimeout();
+#endif
+    if (guardTimer)
+        guardTimer->cancelTimeout();
 }
 
 void SwitchBacklight::drainPowerWorker()
@@ -407,7 +378,7 @@ void SwitchBacklight::startRamp(uint32_t value, uint64_t fadeNS)
     if (target)
         lit = target;
     rampStart = mach_absolute_time();
-    nanoseconds_to_absolutetime(fadeNS > kLongestFadeNS ? kLongestFadeNS : fadeNS, &rampLength);
+    rampLength = switch_abs_from_ns(fadeNS > kLongestFadeNS ? kLongestFadeNS : fadeNS);
 }
 
 // Runs off SwitchBacklight::loop on powerCall. The DC still scans out here; it is stopped only once the panel is asleep.
@@ -476,7 +447,8 @@ void SwitchBacklight::powerWorker(thread_call_param_t arg, thread_call_param_t)
 {
     auto *self = static_cast<SwitchBacklight *>(arg);
     if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE)) {
+        !__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&self->suspended, __ATOMIC_ACQUIRE)) {
         if (self->powerTargetOn)
             self->powerOn();
         else
@@ -517,6 +489,9 @@ void SwitchBacklight::consumeCompletions()
 
 void SwitchBacklight::finishBrightnessStep(bool sent)
 {
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || __atomic_load_n(&suspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+        return;
     if (current != target) {
         const uint64_t deadline =
             nextRampDeadline(mach_absolute_time(), rampStart, rampLength, lastSend, sendInterval, sent);
@@ -666,7 +641,8 @@ void SwitchBacklight::kickFired(OSObject *owner, IOInterruptEventSource *, int)
 void SwitchBacklight::guardFired(OSObject *owner, IOTimerEventSource *sender)
 {
     auto *self = OSDynamicCast(SwitchBacklight, owner);
-    if (!self)
+    if (!self || __atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&self->suspended, __ATOMIC_ACQUIRE) || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE))
         return;
     const bool on = __atomic_load_n(&self->wantOn, __ATOMIC_ACQUIRE);
     const unsigned source = self->guard.source;
@@ -769,7 +745,18 @@ void SwitchBacklight::expectWake(unsigned source)
 
 void SwitchBacklight::suspend()
 {
-    __atomic_store_n(&suspended, true, __ATOMIC_RELEASE);
+    if (loop) {
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchBacklight *>(owner);
+                __atomic_store_n(&self->suspended, true, __ATOMIC_RELEASE);
+                self->cancelTimers();
+                return kIOReturnSuccess;
+            },
+            this);
+    } else {
+        __atomic_store_n(&suspended, true, __ATOMIC_RELEASE);
+    }
     drainPowerWorker();
     if (!loop)
         return;
@@ -778,16 +765,7 @@ void SwitchBacklight::suspend()
             auto *self = static_cast<SwitchBacklight *>(owner);
             self->consumeCompletions();
             self->powerInFlight = false;
-            if (self->work)
-                self->work->cancelTimeout();
-            if (self->publishTimer)
-                self->publishTimer->cancelTimeout();
-#if DEVELOPMENT || DEBUG
-            if (self->quiet)
-                self->quiet->cancelTimeout();
-#endif
-            if (self->guardTimer)
-                self->guardTimer->cancelTimeout();
+            self->cancelTimers();
             return kIOReturnSuccess;
         },
         this);
@@ -795,15 +773,18 @@ void SwitchBacklight::suspend()
 
 void SwitchBacklight::resume()
 {
-    __atomic_store_n(&suspended, false, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) || __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || !loop)
+    if (!loop) {
+        if (!__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE) && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&suspended, false, __ATOMIC_RELEASE);
         return;
+    }
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchBacklight *>(owner);
             if (__atomic_load_n(&self->shuttingDown, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE))
                 return kIOReturnSuccess;
+            __atomic_store_n(&self->suspended, false, __ATOMIC_RELEASE);
             if (self->guard.armed && self->guardTimer)
                 self->guardTimer->setTimeoutMS(SWITCH_WAKE_GUARD_MS);
             const bool pending = __atomic_load_n(&self->requestSlot, __ATOMIC_ACQUIRE) != 0 ||
@@ -819,11 +800,27 @@ void SwitchBacklight::resume()
 
 bool SwitchBacklight::shutdown()
 {
-    __atomic_store_n(&shuttingDown, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&requestSlot, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&pendingWakeSource, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&wantOn, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDisplayOn, false, __ATOMIC_RELEASE);
+    if (loop) {
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchBacklight *>(owner);
+                __atomic_store_n(&self->shuttingDown, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&self->requestSlot, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&self->pendingWakeSource, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&self->wantOn, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&gDisplayOn, false, __ATOMIC_RELEASE);
+                switch_wake_guard_display_on(&self->guard);
+                self->cancelTimers();
+                return kIOReturnSuccess;
+            },
+            this);
+    } else {
+        __atomic_store_n(&shuttingDown, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&requestSlot, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&pendingWakeSource, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&wantOn, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDisplayOn, false, __ATOMIC_RELEASE);
+    }
     drainPowerWorker();
     bool alreadyDark = false;
     if (loop) {
@@ -832,17 +829,8 @@ bool SwitchBacklight::shutdown()
                 auto *self = static_cast<SwitchBacklight *>(owner);
                 self->consumeCompletions();
                 self->powerInFlight = false;
-                switch_wake_guard_display_on(&self->guard);
-                if (self->work)
-                    self->work->cancelTimeout();
-                if (self->publishTimer)
-                    self->publishTimer->cancelTimeout();
-#if DEVELOPMENT || DEBUG
-                if (self->quiet)
-                    self->quiet->cancelTimeout();
-#endif
-                if (self->guardTimer)
-                    self->guardTimer->cancelTimeout();
+                __atomic_store_n(&gDisplayOn, false, __ATOMIC_RELEASE);
+                self->cancelTimers();
                 *static_cast<bool *>(out) = !self->panelOn;
                 return kIOReturnSuccess;
             },
@@ -868,6 +856,14 @@ void SwitchBacklight::disableAndRemoveSources()
         IOLockUnlock(callbackLock);
     } else {
         __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+    }
+    if (loop) {
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchBacklight *>(owner)->cancelTimers();
+                return kIOReturnSuccess;
+            },
+            this);
     }
     drainPowerWorker();
     if (work) {
@@ -908,10 +904,10 @@ bool SwitchBacklight::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    nanoseconds_to_absolutetime(kSendIntervalNS, &sendInterval);
-    nanoseconds_to_absolutetime(kPublishIntervalNS, &publishInterval);
+    sendInterval = switch_abs_from_ns(kSendIntervalNS);
+    publishInterval = switch_abs_from_ns(kPublishIntervalNS);
     sleepEnabled = switch_display_power_enabled();
-    nanoseconds_to_absolutetime(SWITCH_WAKE_GUARD_MS * 1000000ULL, &guardTimeout);
+    guardTimeout = switch_abs_from_ms(SWITCH_WAKE_GUARD_MS);
     callbackLock = IOLockAlloc();
     powerCall =
         thread_call_allocate_with_options(powerWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);

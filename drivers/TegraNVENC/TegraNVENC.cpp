@@ -158,12 +158,7 @@ void releaseDirectCleanup(void *map, void *bridgePtr)
 
 bool holdGate()
 {
-    gGate.platform().lock();
-    const bool powered = gGate.powered();
-    if (powered)
-        gGate.holdLocked();
-    gGate.platform().unlock();
-    return powered;
+    return gGate.holdIfPowered();
 }
 
 struct KernelFlight {
@@ -273,19 +268,10 @@ constexpr SwitchEngineProd kProd[] = {
 
 bool powerUp(bool *wasOn)
 {
-    switch_car_write(CLK_SOURCE_NVENC, switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz));
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn)) {
-        snprintf(gLine, sizeof(gLine),
-                 "E1 FAIL partition %u did not come up (PWRGATE_STATUS %#x REMOVE_CLAMPING_CMD %#x CLAMP_STATUS %#x "
-                 "CLK_OUT_ENB_Y %#x RST_DEVICES_Y %#x)",
-                 kPartition, switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_Y),
-                 switch_car_read(RST_DEVICES_Y));
-        return false;
-    }
-    switch_engine_prod(gNvenc, kProd, sizeof(kProd) / sizeof(kProd[0]));
-    return true;
+    return switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_NVENC,
+                                        switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz), gNvenc, kProd,
+                                        sizeof(kProd) / sizeof(kProd[0]), "E1", CLK_OUT_ENB_Y, RST_DEVICES_Y, "Y",
+                                        gLine, sizeof(gLine), false);
 }
 
 // The whole image goes into one contiguous buffer below 4 GiB, cleaned to DRAM: the falcon fetches it by physical
@@ -424,8 +410,9 @@ void flightEnded(switch_host1x_fence *fence, int status)
     if (status) {
         IOLockLock(gEngineLock);
         gFlight.markOverdueLocked(slot);
+        const bool enterWatchdog = !gSuspending && !gSuspended && gWatchdog != nullptr;
         IOLockUnlock(gEngineLock);
-        if (gWatchdog)
+        if (enterWatchdog)
             thread_call_enter(gWatchdog);
         return;
     }
@@ -444,7 +431,7 @@ void watchdog(thread_call_param_t, thread_call_param_t)
         bool wasOverdue = false;
         IOLockLock(gEngineLock);
         const bool falconError = __atomic_load_n(gErrors.takenWord(), __ATOMIC_ACQUIRE) != gErrors.onAt();
-        const bool found = !gSuspended && !gFlight.cancelling() &&
+        const bool found = !gSuspending && !gSuspended && !gFlight.cancelling() &&
                            gFlight.findWatchdogLocked(falconError, &threshold, &epoch, &wasOverdue);
         IOLockUnlock(gEngineLock);
         if (!found)
@@ -661,7 +648,7 @@ void bringUpStages()
     }
     haveGate = true;
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_NVENC, engineSuspend, engineResume);
     if (!tegra_nvenc_engine_start())
         IOLog("TegraNVENC: E2 could not register as a memory engine; native pictures go through VIC\n");
     gPublished = !tegra_nvenc_publish();
@@ -1037,8 +1024,15 @@ int gateOff(void *, bool drain)
             IOLockUnlock(gEngineLock);
             const int ret = boundedWait(drainFence);
             IOLockLock(gEngineLock);
-            if (epoch == gFlight.epoch() && (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON))
-                stalled(drainFence);
+            if (epoch == gFlight.epoch() && (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON)) {
+                (void)stalled(drainFence);
+                if (gFlight.inFlight())
+                    gFlight.abortActiveLocked(switch_host1x_fence_remove);
+            } else if (ret) {
+                gFlight.abortActiveLocked(switch_host1x_fence_remove);
+            }
+        } else if (gFlight.inFlight()) {
+            gFlight.abortActiveLocked(switch_host1x_fence_remove);
         }
         gFlight.drainOverdueAndWaitLocked(-5);
         gDraining = false;
@@ -1060,27 +1054,43 @@ void engineSuspend()
     gFlight.wakeLocked();
     while (gFlight.cancelling() || gReserving)
         gFlight.sleepLocked();
+    IOLockUnlock(gEngineLock);
+    if (gWatchdog)
+        thread_call_cancel_wait(gWatchdog);
+    IOLockLock(gEngineLock);
     if (!__atomic_load_n(&gWedged, __ATOMIC_ACQUIRE) && gIssued) {
         const uint32_t drainFence = gBase + gIssued;
         const uint32_t epoch = gFlight.epoch();
         IOLockUnlock(gEngineLock);
         const int ret = boundedWait(drainFence);
+        bool aborted = false;
         if (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON) {
             const bool held = holdGate();
             IOLockLock(gEngineLock);
             if (held && epoch == gFlight.epoch())
                 (void)stalled(drainFence);
+            else if (!held)
+                aborted = true;
             IOLockUnlock(gEngineLock);
             if (held)
                 gGate.release();
+        } else if (ret) {
+            aborted = true;
         }
         IOLockLock(gEngineLock);
+        if (aborted || (ret && gFlight.inFlight()))
+            gFlight.abortActiveLocked(switch_host1x_fence_remove);
+    } else if (gFlight.inFlight()) {
+        gFlight.abortActiveLocked(switch_host1x_fence_remove);
     }
     gFlight.drainOverdueAndWaitLocked(-5);
     gDraining = false;
     IOLockUnlock(gEngineLock);
+    if (gWatchdog)
+        thread_call_cancel_wait(gWatchdog);
     switch_nvenc_completions_drain();
     gGate.drainAndSuspend();
+    switch_nvenc_completions_drain();
     IOLockLock(gEngineLock);
     tegra_nvenc_memory_detach();
     gAttached = false;
@@ -1116,13 +1126,5 @@ extern "C" int tegra_nvenc_probe(void)
         IOService::publishResource(TEGRA_NVENC_ABSENT_RESOURCE);
         return 0;
     }
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraNVENC: could not start the bring-up thread\n");
-        return -1;
-    }
-    thread_deallocate(thread);
-    return 0;
+    return switch_engine_probe_start(&started, bringUp, "TegraNVENC");
 }

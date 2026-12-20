@@ -9,64 +9,6 @@
 
 namespace {
 
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-
 switch_power_budget_input coolHandheld()
 {
     return {
@@ -172,7 +114,7 @@ TEST(SwitchPowerBudget, DockedNeedsADisplayAndADocksPowerComingIn)
 
 TEST(SwitchPowerBudget, ThermalDecidesDockedOnce)
 {
-    const std::string thermal = stripComments(switch_ios::test::SourceText("../SwitchThermal.cpp"));
+    const std::string thermal = switch_ios::test::StripComments(switch_ios::test::SourceText("../SwitchThermal.cpp"));
     const auto docked = switch_ios::test::Block(thermal, "extern \"C\" bool switch_power_is_docked(void)");
     for (const char *input :
          {"switch_displayport_connected()", "switch_pd_dock_power()", "switch_battery_power_in()"}) {

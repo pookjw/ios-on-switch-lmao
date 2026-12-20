@@ -25,11 +25,14 @@
 #include "TegraGPIO.h"
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr vm_offset_t kGpioPA = 0x6000D000, kPinmuxPA = 0x70003000, kCarPA = 0x60006000;
-// CAR (hekate bdk/soc/clock.h): RST_DEVICES_L 0x004, CLK_ENB_L_SET 0x320, RST_DEV_L_CLR 0x304, GPIO = bit 8.
-constexpr uint32_t kCarRstDevicesL = 0x004, kCarClkEnbLSet = 0x320, kCarRstDevLClr = 0x304, kCarGpio = 1u << 8;
+// CAR (hekate bdk/soc/clock.h): RST_DEVICES_L 0x004, CLK_OUT_ENB_L 0x010, CLK_ENB_L_SET 0x320, RST_DEV_L_CLR 0x304,
+// GPIO = bit 8.
+constexpr uint32_t kCarRstDevicesL = 0x004, kCarClkOutEnbL = 0x010, kCarClkEnbLSet = 0x320, kCarRstDevLClr = 0x304,
+                   kCarGpio = 1u << 8;
 constexpr unsigned kBanks = 8;
 // Bank SPIs: Linux tegra210.dtsi:491-498; OLED DTB gpio@6000d000 interrupts; hekate bdk/soc/gpio.c:43-50.
 constexpr uint32_t kBankSpi[kBanks] = {32, 33, 34, 35, 55, 87, 89, 125};
@@ -252,19 +255,7 @@ OSDefineMetaClassAndStructors(TegraGPIO, IOInterruptController)
     IOLock *startLock()
     {
         static IOLock *lock = nullptr;
-        IOLock *current = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
-        if (current)
-            return current;
-        IOLock *fresh = IOLockAlloc();
-        if (!fresh)
-            return nullptr;
-        // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
-        IOLock *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&lock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            IOLockFree(fresh);
-            return expected;
-        }
-        return fresh;
+        return switch_lazy_lock(lock);
     }
 
     TegraGPIO *ensureController()
@@ -625,6 +616,8 @@ void TegraGPIO::suspend()
 void TegraGPIO::resume()
 {
     switch_mmio_write32(car, kCarClkEnbLSet, kCarGpio);
+    (void)switch_mmio_read32(car, kCarClkOutEnbL);
+    IODelay(2);
     switch_mmio_write32(car, kCarRstDevLClr, kCarGpio);
     (void)switch_mmio_read32(car, kCarRstDevicesL);
     for (unsigned port = 0; port < kBanks * 4; ++port) {

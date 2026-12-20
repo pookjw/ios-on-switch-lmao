@@ -43,22 +43,6 @@ extern "C" void switch_mmio_model_write32(uintptr_t address, uint32_t value)
     memcpy(reinterpret_cast<void *>(address), &value, sizeof(value));
 }
 
-extern "C" uint16_t switch_mmio_model_read16(uintptr_t)
-{
-    return 0;
-}
-
-extern "C" void switch_mmio_model_write16(uintptr_t, uint16_t)
-{}
-
-extern "C" uint8_t switch_mmio_model_read8(uintptr_t)
-{
-    return 0;
-}
-
-extern "C" void switch_mmio_model_write8(uintptr_t, uint8_t)
-{}
-
 namespace completion_flip_test {
 namespace {
 

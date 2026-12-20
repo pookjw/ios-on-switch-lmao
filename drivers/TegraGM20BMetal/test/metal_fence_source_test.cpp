@@ -29,7 +29,8 @@ TEST(GM20BMetalFenceSource, EveryRawEncoderOpensWithADrainOrAnEngineChange)
     // the compute encoder drains through the waiting INVALIDATE_SHADER_CACHES (compute_opening_test pins its methods)
     const std::string compute = SourceText("../compute.cpp");
     EXPECT_THAT(Body(compute, "ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev)"),
-                HasSubstr("computeEncoderOpening("));
+                HasSubstr("openStream();"));
+    EXPECT_THAT(Body(compute, "void ComputeEncoder::openStream()"), HasSubstr("computeEncoderOpening("));
     EXPECT_THAT(Body(SourceText("../compute_opening.h"), "inline void computeOpening(Push &p)"),
                 HasSubstr("p.m(NVB1C0_INVALIDATE_SHADER_CACHES, "));
     const std::string forms = SourceText("../barrier_forms.h");

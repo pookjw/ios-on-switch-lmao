@@ -669,6 +669,135 @@ shrink_interlock_tests(void)
    ralloc_free(b.shader);
 }
 
+static void
+sm53_half_and_pack_rules(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "sm53-f2f16-norm");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *x = nir_load_ssbo(&b, 1, 32, zero, zero);
+   nir_def *h = nir_f2f16(&b, x);
+   nir_store_ssbo(&b, h, zero, nir_imm_int(&b, 16));
+   nir_def *clamped = nir_f2f16(&b, nir_fmax(&b, nir_f2f32(&b, h), nir_imm_float(&b, 0.5f)));
+   nir_store_ssbo(&b, clamped, zero, nir_imm_int(&b, 4));
+
+   nir_def *word = nir_load_ssbo(&b, 1, 32, zero, nir_imm_int(&b, 8));
+   nir_def *repacked = nir_ior(&b, nir_extract_u16(&b, word, zero),
+                               nir_ishl_imm(&b, nir_extract_u16(&b, word, nir_imm_int(&b, 1)), 16));
+   nir_store_ssbo(&b, repacked, zero, nir_imm_int(&b, 12));
+
+   late_rules(b.shader);
+   require(count_alu(b.shader, nir_op_f2f16, 0) == 0, "undecorated f2f16 survived SM53 normalization");
+   require(count_alu(b.shader, nir_op_f2f16_rtne, 0) == 1, "normalized f2f16 did not feed SM53 half rules");
+   require(count_alu(b.shader, nir_op_f2f32, 0) == 0, "normalized f2f16 left widening behind");
+   require(count_alu(b.shader, nir_op_fmax, 16) == 1, "normalized f2f16 did not fold fmax to f16");
+   require(count_alu(b.shader, nir_op_extract_u16, 0) == 0 && count_alu(b.shader, nir_op_ior, 0) == 0,
+           "u16 unpack/repack identity did not fold");
+   ralloc_free(b.shader);
+}
+
+static void
+texs_f16_minmax_fold_tests(void)
+{
+   const struct nak_compiler nak = {.sm = 53};
+
+   /* Scalar tex with f2f16_rtne(tex.xyz) and f2f16_rtne(fmax(tex.w, 0.0001f)) folds to TEXS.F16 */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "texs-f16-minmax");
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 0);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   struct nak_nir_tex_flags flags = {.scalar = true};
+   memcpy(&tex->backend_flags, &flags, sizeof(flags));
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_def *rgb = nir_f2f16_rtne(&b, nir_channels(&b, &tex->def, 0x7));
+   nir_def *alpha_clamped = nir_fmax(&b, nir_channel(&b, &tex->def, 3), nir_imm_float(&b, 0x1.a38p-14f));
+   nir_def *alpha16 = nir_f2f16_rtne(&b, alpha_clamped);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_ssbo(&b, rgb, zero, zero);
+   nir_store_ssbo(&b, alpha16, zero, nir_imm_int(&b, 8));
+   nir_opt_copy_prop(b.shader);
+
+   require(nak_nir_sm50_fold_f16_fetches(b.shader, &nak, true), "tex with fmax-clamped channel did not fold to f16");
+   nir_validate_shader(b.shader, "after texs_f16 minmax fold");
+   memcpy(&flags, &tex->backend_flags, sizeof(flags));
+   require(flags.f16 && tex->def.bit_size == 16 && tex->dest_type == nir_type_float16,
+           "folded tex missing f16 flags or 16-bit def");
+   require(count_alu(b.shader, nir_op_fmax, 16) == 1 && count_alu(b.shader, nir_op_fmax, 32) == 0,
+           "clamped channel did not narrow fmax to f16");
+   require(count_alu(b.shader, nir_op_f2f16_rtne, 0) == 0, "f2f16_rtne survived TEXS.F16 fold");
+   ralloc_free(b.shader);
+
+   /* Negative: non-half constant (0.3f) or fmax(-0.0f) must NOT fold */
+   const float bad_consts[] = {0.3f, -0.0f};
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_consts); i++) {
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "texs-f16-minmax-reject");
+      tex = nir_tex_instr_create(b.shader, 0);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      nir_def_init(&tex->instr, &tex->def, 1, 32);
+      flags = (struct nak_nir_tex_flags){.scalar = true};
+      memcpy(&tex->backend_flags, &flags, sizeof(flags));
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *clamped = nir_f2f16_rtne(&b, nir_fmax(&b, &tex->def, nir_imm_float(&b, bad_consts[i])));
+      nir_store_ssbo(&b, clamped, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      require(!nak_nir_sm50_fold_f16_fetches(b.shader, &nak, true),
+              "unsafe fmax constant folded into TEXS.F16");
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+dead_shared_stores_tests(void)
+{
+   /* Dead store_shared_nv + pure-shared barrier without other sync hazards are eliminated and shared_size zeroed */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "dead-shared-clean");
+   b.shader->info.shared_size = 512;
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_shared(&b, zero, zero);
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   require(nak_nir_opt_dead_shared_stores(b.shader), "dead shared store not eliminated");
+   nir_validate_shader(b.shader, "after dead shared store removal");
+   require(b.shader->info.shared_size == 0, "shared_size not zeroed");
+   nir_intrinsic_instr *bar = find_intrinsic(b.shader, nir_intrinsic_barrier);
+   require(nir_intrinsic_memory_modes(bar) == 0 && nir_intrinsic_execution_scope(bar) == SCOPE_NONE,
+           "pure-shared barrier not cleared");
+   ralloc_free(b.shader);
+
+   /* With store_ssbo present, dead store_shared is still removed but barrier keeps SCOPE_WORKGROUP */
+   b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "dead-shared-with-ssbo");
+   b.shader->info.shared_size = 256;
+   zero = nir_imm_int(&b, 0);
+   nir_store_shared(&b, zero, zero);
+   nir_store_ssbo(&b, zero, zero, zero);
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   require(nak_nir_opt_dead_shared_stores(b.shader), "dead shared store with ssbo not eliminated");
+   require(b.shader->info.shared_size == 0, "shared_size not zeroed with ssbo");
+   bar = find_intrinsic(b.shader, nir_intrinsic_barrier);
+   require(nir_intrinsic_memory_modes(bar) == 0 && nir_intrinsic_execution_scope(bar) == SCOPE_WORKGROUP,
+           "execution barrier dropped despite non-shared store");
+   ralloc_free(b.shader);
+
+   /* With load_shared or shared_atomic_nv present, pass leaves shared ops and shared_size intact */
+   for (int use_atomic = 0; use_atomic < 2; use_atomic++) {
+      b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "live-shared");
+      b.shader->info.shared_size = 128;
+      zero = nir_imm_int(&b, 0);
+      nir_store_shared(&b, zero, zero);
+      nir_def *v = use_atomic
+         ? nir_shared_atomic_nv(&b, 32, zero, zero, zero, .atomic_op = nir_atomic_op_iadd)
+         : nir_load_shared(&b, 1, 32, zero);
+      nir_store_ssbo(&b, v, zero, zero);
+      require(!nak_nir_opt_dead_shared_stores(b.shader), "live shared memory modified");
+      require(b.shader->info.shared_size == 128, "live shared_size cleared");
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -689,10 +818,13 @@ main(void)
    half_phis();
    widened_half_curve();
    widened_half_min_max();
+   sm53_half_and_pack_rules();
+   texs_f16_minmax_fold_tests();
+   dead_shared_stores_tests();
    partial_loop_unroll_tests();
    shrink_interlock_tests();
    require(strips(1u << 1), "a half target's output kept its rounding");
    require(!strips(1u << 0), "another target's output lost its rounding");
-   printf("%u float tests, 3 half target outputs, 2 phis, a half curve, a half clamp, partial unroll, shrink interlock and 2 strips passed\n", n);
+   printf("%u float tests, 3 half target outputs, 2 phis, a half curve, a half clamp, sm53 half/pack, texs_f16 minmax, dead shared, partial unroll, shrink interlock and 2 strips passed\n", n);
    return 0;
 }

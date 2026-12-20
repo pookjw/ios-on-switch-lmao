@@ -5,20 +5,10 @@
 // its own schedule. Measured: the access point's share of our radio and the longest absence, the master's frames we
 // catch in our AWDL slots, our EAW boundaries against the master's (AWDL accepts 3 ms, Stute et al. §6.2), whether the
 // master sees us, and how often our core wakes and transmits.
-#include "../awdl.h"
 #include "../awdl_apple80211.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "awdl_test_common.h"
 
-extern int test_failures;
-#define SCHECK(x)                                                        \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            test_failures++;                                             \
-        }                                                                \
-    } while (0)
+#define SCHECK AWDL_CHECK
 
 #define HOME_MHZ  5180u
 #define OFFSET_US 2345678
@@ -29,8 +19,7 @@ static uint32_t s_rand = 12345;
 
 static uint32_t rnd(uint32_t n)
 {
-    s_rand = s_rand * 1103515245u + 12345u;
-    return (s_rand >> 8) % n;
+    return awdl_test_rnd(&s_rand, n);
 }
 
 static uint64_t us_local(uint64_t g)

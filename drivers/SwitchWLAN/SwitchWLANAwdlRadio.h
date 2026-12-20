@@ -45,7 +45,6 @@ struct swlan_awdl_caps {
 // while the radio has not got that far (capability list not read, bring-up probe not run yet: ask again later); another
 // negative errno when it never will (no "awdl" in the capability list, no AWDL flow rings).
 int swlan_awdl_query(const struct swlan_awdl_caps **caps_out);
-void swlan_awdl_close(void);
 
 struct swlan_awdl_clock_sample {
     uint64_t tsf_us, host_ns;
@@ -208,7 +207,6 @@ typedef size_t (*swlan_tx_batch_next_fn)(void *ctx, uint8_t *dst, size_t room);
 typedef void (*swlan_tx_ready_fn)(void *ctx);
 typedef bool (*swlan_rx_loan_fn)(void *ctx, uint8_t *base, uint32_t offset, size_t len, size_t buffer_size, uint32_t id,
                                  swlan_rx_release_fn release, void *release_ctx);
-int swlan_awdl_tx_eth(swlan_tx_copy_fn copy, void *ctx, size_t len);
 unsigned swlan_awdl_tx_eth_batch(swlan_tx_batch_next_fn next, void *ctx, unsigned max);
 int swlan_awdl_tx_ready(swlan_tx_ready_fn fn, void *ctx);
 int swlan_awdl_eth_rx_loan(swlan_eth_rx_fn copy_fn, swlan_rx_loan_fn loan_fn, void *ctx);

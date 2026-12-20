@@ -111,6 +111,16 @@ static inline int stats_on(void)
 	return TGM_STATS;
 }
 
+static inline int stamps_on(void)
+{
+	return TGM_JOB_STAMPS;
+}
+
+static inline int chan_stamps_on(const struct tgm_chan *chan)
+{
+	return stamps_on() || (chan->high && !chan->kernel);
+}
+
 static inline void tgm_stats_l2_inval(const struct tgm_chan *chan, int host_written, int tlb)
 {
 #if TGM_STATS
@@ -239,14 +249,10 @@ static inline void chan_prioritize(struct tgm_chan *chan)
 static inline int sync_done(u64 id, u32 seqno)
 {
 	struct switch_gpu_live_info info;
-	const volatile u32 *fc;
 
 	if (!switch_gpu_live_dir_find_id(&tgm_live_dir, id, &info))
 		return 1;
-	if (info.error)
-		return 1;
-	fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va, TGM_FENCE_BYTES);
-	return !fc || (s32)(READ_ONCE(*fc) - seqno) >= 0;
+	return switch_gpu_live_dir_info_done(&info, tgm_fence_pages.va, TGM_FENCE_BYTES, seqno);
 }
 
 /* tgm_live_lock held */

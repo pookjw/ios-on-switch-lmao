@@ -85,6 +85,26 @@ protected:
             [(id)e fillTexture:t level:0 slice:slice region:region color:color pixelFormat:format];
     }
 
+    static void expectSingle2DFill(size_t first, uint64_t expected, uint32_t expectedColor)
+    {
+        uint64_t address = 0;
+        unsigned fills = 0;
+        harness::forEachDecodedMethod(first, kernel_model::model.jobs.size(), [&](const switch_gm20b_method &m) {
+            if (m.subchannel != gm20b::SUBC_2D)
+                return;
+            if (m.method == NV902D_SET_DST_OFFSET_UPPER)
+                address = uint64_t(m.value) << 32;
+            if (m.method == NV902D_SET_DST_OFFSET_LOWER)
+                address |= m.value;
+            if (m.method == NV902D_SET_RENDER_SOLID_PRIM_COLOR) {
+                EXPECT_EQ(address, expected);
+                EXPECT_EQ(m.value, expectedColor);
+                ++fills;
+            }
+        });
+        EXPECT_EQ(fills, 1u);
+    }
+
     static std::vector<uint8_t> packed(MTLPixelFormat format, MTLClearColor c)
     {
         const double rgba[4] = {c.red, c.green, c.blue, c.alpha};
@@ -387,29 +407,7 @@ TEST_F(FacadeFills, AnArrayLevelFillIsTheTwoDEnginesRectangleAtItsLayer)
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
     auto *path = ((NSString * (*)(id, SEL)) objc_msgSend)(cb, sel_registerName("switchMetalPath"));
     EXPECT_TRUE([path isEqualToString:@"gm20b"]);
-    uint64_t address = 0;
-    unsigned fills = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const auto &words = kernel_model::model.jobs[j].words;
-        std::vector<switch_gm20b_method> methods(words.size());
-        const long count = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
-        ASSERT_GE(count, 0);
-        for (long k = 0; k < count; ++k) {
-            const auto &m = methods[k];
-            if (m.subchannel != gm20b::SUBC_2D)
-                continue;
-            if (m.method == NV902D_SET_DST_OFFSET_UPPER)
-                address = uint64_t(m.value) << 32;
-            if (m.method == NV902D_SET_DST_OFFSET_LOWER)
-                address |= m.value;
-            if (m.method == NV902D_SET_RENDER_SOLID_PRIM_COLOR) {
-                EXPECT_EQ(address, expected);
-                EXPECT_EQ(m.value, 0xff0000ffu);
-                ++fills;
-            }
-        }
-    }
-    EXPECT_EQ(fills, 1u);
+    expectSingle2DFill(first, expected, 0xff0000ffu);
 }
 
 TEST_F(FacadeFills, APartViewsFillWritesItsParentsLevel)
@@ -432,29 +430,7 @@ TEST_F(FacadeFills, APartViewsFillWritesItsParentsLevel)
     [cb commit];
     [cb waitUntilCompleted];
     ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
-    uint64_t address = 0;
-    unsigned fills = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const auto &words = kernel_model::model.jobs[j].words;
-        std::vector<switch_gm20b_method> methods(words.size());
-        const long count = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
-        ASSERT_GE(count, 0);
-        for (long k = 0; k < count; ++k) {
-            const auto &m = methods[k];
-            if (m.subchannel != gm20b::SUBC_2D)
-                continue;
-            if (m.method == NV902D_SET_DST_OFFSET_UPPER)
-                address = uint64_t(m.value) << 32;
-            if (m.method == NV902D_SET_DST_OFFSET_LOWER)
-                address |= m.value;
-            if (m.method == NV902D_SET_RENDER_SOLID_PRIM_COLOR) {
-                EXPECT_EQ(address, expected);
-                EXPECT_EQ(m.value, 0xff0000ffu);
-                ++fills;
-            }
-        }
-    }
-    EXPECT_EQ(fills, 1u);
+    expectSingle2DFill(first, expected, 0xff0000ffu);
 }
 
 TEST_F(FacadeFills, ACompressedWholeLevelFillUsesClearSurface)
@@ -473,37 +449,30 @@ TEST_F(FacadeFills, ACompressedWholeLevelFillUsesClearSurface)
     const auto countMethods = [&](size_t first, unsigned &clears, unsigned &copies, uint32_t clearColor[4]) {
         clears = copies = 0;
         memset(clearColor, 0, 16);
-        for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-            const auto &words = kernel_model::model.jobs[j].words;
-            std::vector<switch_gm20b_method> methods(words.size());
-            const long count = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
-            ASSERT_GE(count, 0);
-            uint64_t rtVa = 0, copyOut = 0;
-            uint32_t color[4] = {};
-            for (long k = 0; k < count; ++k) {
-                const auto &m = methods[k];
-                if (m.subchannel == gm20b::SUBC_3D) {
-                    if (m.method == NVB197_SET_COLOR_TARGET_A(0))
-                        rtVa = uint64_t(m.value) << 32 | (rtVa & 0xffffffffu);
-                    else if (m.method == NVB197_SET_COLOR_TARGET_B(0))
-                        rtVa = (rtVa & ~uint64_t(0xffffffffu)) | m.value;
-                    else if (m.method >= NVB197_SET_COLOR_CLEAR_VALUE(0) && m.method <= NVB197_SET_COLOR_CLEAR_VALUE(3))
-                        color[(m.method - NVB197_SET_COLOR_CLEAR_VALUE(0)) / 4] = m.value;
-                    else if (m.method == NVB197_CLEAR_SURFACE && inTarget(rtVa)) {
-                        memcpy(clearColor, color, sizeof color);
-                        ++clears;
-                    }
-                } else if (m.subchannel == gm20b::SUBC_COPY) {
-                    if (m.method == NVB0B5_OFFSET_OUT_UPPER)
-                        copyOut = uint64_t(m.value) << 32 | (copyOut & 0xffffffffu);
-                    else if (m.method == NVB0B5_OFFSET_OUT_LOWER)
-                        copyOut = (copyOut & ~uint64_t(0xffffffffu)) | m.value;
-                    else if (m.method == NVB0B5_LAUNCH_DMA &&
-                             (m.value & 3) != NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NONE && inTarget(copyOut))
-                        ++copies;
+        uint64_t rtVa = 0, copyOut = 0;
+        uint32_t color[4] = {};
+        harness::forEachDecodedMethod(first, kernel_model::model.jobs.size(), [&](const switch_gm20b_method &m) {
+            if (m.subchannel == gm20b::SUBC_3D) {
+                if (m.method == NVB197_SET_COLOR_TARGET_A(0))
+                    rtVa = uint64_t(m.value) << 32 | (rtVa & 0xffffffffu);
+                else if (m.method == NVB197_SET_COLOR_TARGET_B(0))
+                    rtVa = (rtVa & ~uint64_t(0xffffffffu)) | m.value;
+                else if (m.method >= NVB197_SET_COLOR_CLEAR_VALUE(0) && m.method <= NVB197_SET_COLOR_CLEAR_VALUE(3))
+                    color[(m.method - NVB197_SET_COLOR_CLEAR_VALUE(0)) / 4] = m.value;
+                else if (m.method == NVB197_CLEAR_SURFACE && inTarget(rtVa)) {
+                    memcpy(clearColor, color, sizeof color);
+                    ++clears;
                 }
+            } else if (m.subchannel == gm20b::SUBC_COPY) {
+                if (m.method == NVB0B5_OFFSET_OUT_UPPER)
+                    copyOut = uint64_t(m.value) << 32 | (copyOut & 0xffffffffu);
+                else if (m.method == NVB0B5_OFFSET_OUT_LOWER)
+                    copyOut = (copyOut & ~uint64_t(0xffffffffu)) | m.value;
+                else if (m.method == NVB0B5_LAUNCH_DMA && (m.value & 3) != NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NONE &&
+                         inTarget(copyOut))
+                    ++copies;
             }
-        }
+        });
     };
 
     auto prime = [[device newCommandQueue] commandBuffer];

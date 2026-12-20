@@ -488,10 +488,20 @@ TEST_F(DeviceArguments, SwitchingThroughANonHeapStateAndAcrossPassesRebindsHeapS
                         ++heapRootLoads;
                     if (m == heapBindMethod && v == heapBindWord)
                         ++heapSlotBinds;
-                } else if (op == 1 || op == 3) {
+                } else if (op == 1 || op == 3 || op == 5) {
                     const uint32_t n = h >> 16 & 0x1fff;
+                    if (op == 5 && i + 1 + n <= w.size() &&
+                        kernel_model::expandBindMacro(m, w.data() + i + 1, n, [&](uint32_t em, uint32_t ev) {
+                            if (em == NVB197_LOAD_CONSTANT_BUFFER_OFFSET && ev == 0x48)
+                                ++heapRootLoads;
+                            if (em == heapBindMethod && ev == heapBindWord)
+                                ++heapSlotBinds;
+                        })) {
+                        i += n;
+                        continue;
+                    }
                     for (uint32_t k = 0; k < n && i + 1 + k < w.size(); ++k) {
-                        const uint32_t mk = op == 1 ? m + 4 * k : m;
+                        const uint32_t mk = op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m;
                         if (mk == NVB197_LOAD_CONSTANT_BUFFER_OFFSET && w[i + 1 + k] == 0x48)
                             ++heapRootLoads;
                         if (mk == heapBindMethod && w[i + 1 + k] == heapBindWord)

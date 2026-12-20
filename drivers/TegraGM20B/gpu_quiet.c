@@ -89,10 +89,12 @@ void tgm_chan_wake_push(struct tgm_chan *chan)
 
 void tgm_chan_quiet_wake(struct tgm_chan *chan)
 {
-	if (!switch_gpu_quiet_wake_due(&chan->quiet, READ_ONCE(chan->submitted)))
+	if (!switch_gpu_quiet_wake_due(&chan->quiet, READ_ONCE(chan->submitted)) ||
+	    READ_ONCE(tgm_gpu.shutting_down))
 		return;
 	tgm_gate_enter();
-	tgm_chan_wake_push(chan);
+	if (!READ_ONCE(tgm_gpu.shutting_down))
+		tgm_chan_wake_push(chan);
 	gate_leave();
 }
 
@@ -103,6 +105,11 @@ void tgm_idle_settle(void *arg)
 	struct tgm_chan *chan = NULL;
 
 	(void)arg;
+	if (!READ_ONCE(tgm_idle.on) || READ_ONCE(tgm_gpu.railed) ||
+	    READ_ONCE(tgm_gpu.shutting_down)) {
+		__atomic_store_n(&tgm_idle.settling, 0, __ATOMIC_SEQ_CST);
+		return;
+	}
 	mutex_lock(&tgm_live_lock);
 	list_for_each_entry(chan, &tgm_live_chans, live)
 	{

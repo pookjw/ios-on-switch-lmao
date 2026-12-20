@@ -52,6 +52,7 @@ enum dfll_state {
 	kIdle = 0,
 	kEnabled,
 	kTransitioning,
+	kSc7Armed,
 };
 
 static struct {
@@ -140,7 +141,7 @@ static int probe_locked(void)
 	st.dfll = clk_get(NULL, "dfllCPU_out");
 	st.cclk_g = clk_get(NULL, "cclk_g");
 	st.pllx = clk_get(NULL, "pll_x");
-	st.pllp = clk_get(NULL, "pll_p");
+	st.pllp = clk_get(NULL, "pll_p_out4");
 	if (!st.td || IS_ERR(st.dfll) || IS_ERR(st.cclk_g) || IS_ERR(st.pllx) || IS_ERR(st.pllp)) {
 		return fail(st.prepare_why, sizeof(st.prepare_why), -ENODEV,
 			    "the DFLL probe left no clock");
@@ -186,10 +187,13 @@ int tegra_dfll_cpu_prepare(char *why, size_t len)
 	int ret = 0;
 
 	lock();
-	if (st.state == kTransitioning)
-		ret = fail(why, len, -EBUSY, "DFLL transition in progress");
-	else
+	if (st.state == kTransitioning || st.state == kSc7Armed) {
+		ret = fail(why, len, -EBUSY,
+			   st.state == kSc7Armed ? "DFLL is armed for SC7"
+						 : "DFLL transition in progress");
+	} else {
 		ret = prepare_locked(why, len);
+	}
 	unlock();
 	return ret;
 }
@@ -274,12 +278,14 @@ int tegra_dfll_cpu_enable(unsigned long rate_hz, char *why, size_t len)
 	int ret = 0;
 
 	if (rate_hz > TEGRA_DFLL_CPU_MAX_HZ) {
-		return fail(why, len, -EINVAL, "%lu kHz is above Horizon's %lu kHz CPU maximum",
+		return fail(why, len, -EINVAL, "%lu kHz is above NVIDIA's %lu kHz CPU maximum",
 			    rate_hz / 1000, TEGRA_DFLL_CPU_MAX_HZ / 1000);
 	}
 	lock();
-	if (st.state == kTransitioning) {
-		ret = fail(why, len, -EBUSY, "DFLL transition in progress");
+	if (st.state == kTransitioning || st.state == kSc7Armed) {
+		ret = fail(why, len, -EBUSY,
+			   st.state == kSc7Armed ? "DFLL is armed for SC7"
+						 : "DFLL transition in progress");
 		goto out;
 	}
 	if (st.state == kEnabled) {
@@ -351,7 +357,7 @@ int tegra_dfll_cpu_set_rate(unsigned long rate_hz)
 	if (rate_hz > TEGRA_DFLL_CPU_MAX_HZ)
 		return -EINVAL;
 	lock();
-	if (st.state == kTransitioning)
+	if (st.state == kTransitioning || st.state == kSc7Armed)
 		ret = -EBUSY;
 	else if (st.state == kEnabled)
 		ret = clk_set_rate(st.dfll, rate_hz);
@@ -364,7 +370,7 @@ int tegra_dfll_cpu_set_thermal(unsigned floor_index, unsigned cap_index)
 	int ret = 0;
 
 	lock();
-	if (st.state == kTransitioning) {
+	if (st.state == kTransitioning || st.state == kSc7Armed) {
 		ret = -EBUSY;
 	} else if (floor_index >= TEGRA_DFLL_FLOOR_STATES || cap_index >= TEGRA_DFLL_CAP_STATES) {
 		ret = -ERANGE;
@@ -384,8 +390,10 @@ int tegra_dfll_cpu_disable_to_pllx(char *why, size_t len)
 	int ret = 0;
 
 	lock();
-	if (st.state == kTransitioning) {
-		ret = fail(why, len, -EBUSY, "DFLL transition in progress");
+	if (st.state == kTransitioning || st.state == kSc7Armed) {
+		ret = fail(why, len, -EBUSY,
+			   st.state == kSc7Armed ? "DFLL is armed for SC7"
+						 : "DFLL transition in progress");
 	} else if (st.state == kEnabled) {
 		st.state = kTransitioning;
 		ret = to_pllx_locked(why, len);
@@ -530,6 +538,37 @@ out:
 	unlock();
 }
 
+int tegra_dfll_cpu_sc7_arm(char *why, size_t len)
+{
+	int ret = 0;
+
+	lock();
+	if (st.state == kSc7Armed) {
+		if (why && len)
+			snprintf(why, len, "already armed");
+	} else if (st.state != kIdle) {
+		ret = fail(why, len, -EBUSY,
+			   st.state == kEnabled ? "the CPU is still on the DFLL"
+						: "DFLL transition in progress");
+	} else {
+		ret = tdfll_platform_sc7_arm(why, len);
+		if (!ret)
+			st.state = kSc7Armed;
+	}
+	unlock();
+	return ret;
+}
+
+void tegra_dfll_cpu_sc7_disarm(void)
+{
+	lock();
+	if (st.state == kSc7Armed) {
+		tdfll_platform_sc7_disarm();
+		st.state = kIdle;
+	}
+	unlock();
+}
+
 /* L4T's path after context loss (clk-dfll.c tegra_dfll_resume, from the T210 clock syscore resume): the DFLL's own
  * registers, LUT and I2C output interface programmed again, left disabled. SwitchThermal leaves the DFLL for PLLX
  * before SC7 and enables it again afterwards, so on_dfll is false. */
@@ -538,6 +577,10 @@ int tegra_dfll_cpu_resume(char *why, size_t len)
 	int ret = 0;
 
 	lock();
+	if (st.state == kSc7Armed) {
+		tdfll_platform_sc7_disarm();
+		st.state = kIdle;
+	}
 	if (!st.prepared)
 		goto out;
 	if (st.state != kIdle) {

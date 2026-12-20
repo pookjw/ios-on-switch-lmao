@@ -13,8 +13,12 @@ host_library(
 
 host_library(
     name = "sd_reference",
-    srcs = ["//boot:storage/sd_reference.c"],
-    hdrs = ["//boot:storage/sd_reference.h"],
+    srcs = [
+        "//kits/SwitchCRC:SwitchCRC.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
+        "//kits/SwitchSDRef:sd_reference.c",
+    ],
+    hdrs = ["//kits/SwitchSDRef:sd_reference.h"],
     copts = ["-O2"],
 )
 

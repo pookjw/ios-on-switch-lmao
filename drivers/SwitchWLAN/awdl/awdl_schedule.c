@@ -331,6 +331,17 @@ void awdl_core_set_sequence(struct awdl_core *c, const struct awdl_chan seq[AWDL
     awdl_soft_install(c, now);
 }
 
+static void rebuild_if_changed(struct awdl_core *c, const struct awdl_chan previous[AWDL_SEQ_SLOTS], uint64_t now,
+                               const char *reason)
+{
+    build(c);
+    if (c->running && memcmp(previous, c->cfg.seq, sizeof c->cfg.seq)) {
+        awdl_soft_install(c, now);
+        if (reason)
+            awdl_sched_log(c, "%s", reason);
+    }
+}
+
 void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t now)
 {
     mask &= 7u;
@@ -346,9 +357,7 @@ void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t 
         (uint8_t)(c->switch_discovery_until && now < c->switch_discovery_until && any_active_peer(c, now));
     c->switch_data_active = (uint8_t)any_active_data_peer(c, now);
     reset_search(c, now);
-    build(c);
-    if (c->running && memcmp(was, c->cfg.seq, sizeof was))
-        awdl_soft_install(c, now);
+    rebuild_if_changed(c, was, now, NULL);
 }
 
 void switch_awdl_core_set_traffic(struct awdl_core *c, int active, uint64_t now)
@@ -359,11 +368,7 @@ void switch_awdl_core_set_traffic(struct awdl_core *c, int active, uint64_t now)
     struct awdl_chan was[AWDL_SEQ_SLOTS];
     memcpy(was, c->cfg.seq, sizeof was);
     c->switch_traffic_active = want;
-    build(c);
-    if (c->running && memcmp(was, c->cfg.seq, sizeof was)) {
-        awdl_soft_install(c, now ? now : c->last_observation);
-        awdl_sched_log(c, want ? "traffic active" : "traffic idle");
-    }
+    rebuild_if_changed(c, was, now ? now : c->last_observation, want ? "traffic active" : "traffic idle");
 }
 
 // One line per schedule: why, and how many slots leave the access point's channel.
@@ -412,11 +417,7 @@ void switch_awdl_sched_discovery(struct awdl_core *c, uint64_t now)
     struct awdl_chan was[AWDL_SEQ_SLOTS];
     memcpy(was, c->cfg.seq, sizeof was);
     c->switch_discovery_active = 1;
-    build(c);
-    if (memcmp(was, c->cfg.seq, sizeof was)) {
-        awdl_soft_install(c, now);
-        awdl_sched_log(c, "discovery active");
-    }
+    rebuild_if_changed(c, was, now, "discovery active");
 }
 
 void switch_awdl_sched_data_activity(struct awdl_core *c, const struct awdl_peer *p, uint64_t now, int immediate)
@@ -451,11 +452,7 @@ void switch_awdl_sched_data_activity(struct awdl_core *c, const struct awdl_peer
     struct awdl_chan was[AWDL_SEQ_SLOTS];
     memcpy(was, c->cfg.seq, sizeof was);
     c->switch_data_active = want;
-    build(c);
-    if (memcmp(was, c->cfg.seq, sizeof was)) {
-        awdl_soft_install(c, now);
-        awdl_sched_log(c, want ? "data active" : "data idle");
-    }
+    rebuild_if_changed(c, was, now, want ? "data active" : "data idle");
 }
 
 void switch_awdl_sched_peer_timing(struct awdl_core *c, const struct awdl_peer *p, uint64_t now)
@@ -480,14 +477,10 @@ void switch_awdl_sched_peer_timing(struct awdl_core *c, const struct awdl_peer *
     c->switch_data_active = want_data;
     struct awdl_chan previous[AWDL_SEQ_SLOTS];
     memcpy(previous, c->cfg.seq, sizeof previous);
-    build(c);
-    if (memcmp(previous, c->cfg.seq, sizeof previous)) {
-        awdl_soft_install(c, now);
-        if (data_changed)
-            awdl_sched_log(c, want_data ? "data active" : "data idle");
-        else if (discovery_changed)
-            awdl_sched_log(c, want_discovery ? "discovery active" : "discovery idle");
-    }
+    const char *reason = data_changed        ? (want_data ? "data active" : "data idle")
+                         : discovery_changed ? (want_discovery ? "discovery active" : "discovery idle")
+                                             : NULL;
+    rebuild_if_changed(c, previous, now, reason);
 }
 
 void awdl_sched_deadline(struct awdl_core *c, uint64_t now)
@@ -526,14 +519,8 @@ void awdl_sched_deadline(struct awdl_core *c, uint64_t now)
         c->switch_search_pass = (uint8_t)((c->switch_search_pass + passes) % 48u);
         changed = 1;
     }
-    if (changed) {
-        build(c);
-        if (memcmp(previous, c->cfg.seq, sizeof previous)) {
-            awdl_soft_install(c, now);
-            if (reason)
-                awdl_sched_log(c, "%s", reason);
-        }
-    }
+    if (changed)
+        rebuild_if_changed(c, previous, now, reason);
 }
 
 uint64_t awdl_sched_next(const struct awdl_core *c)

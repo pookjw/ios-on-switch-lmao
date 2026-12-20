@@ -793,6 +793,21 @@ vnode_t switch_pretranslated_translation(vnode_t vp, off_t slice_offset, off_t s
     return copy;
 }
 
+int switch_pretranslated_data_vget(uint64_t data_id, vnode_t *vp_out)
+{
+    if (switch_pt.data == NULL || data_id == 0 || vp_out == NULL) {
+        return ENXIO;
+    }
+    *vp_out = NULLVP;
+    int error = VFS_VGET(switch_pt.data, (ino64_t)data_id, vp_out, vfs_context_kernel());
+    if (!error && (vnode_mount(*vp_out) != switch_pt.data || !vnode_isreg(*vp_out) || vnode_isnamedstream(*vp_out))) {
+        vnode_put(*vp_out);
+        *vp_out = NULLVP;
+        return EINVAL;
+    }
+    return error;
+}
+
 int switch_pretranslated_mmap_check(struct fileglob *fg, int flags, int prot, int maxprot)
 {
     if (FILEGLOB_DTYPE(fg) == DTYPE_VNODE && (flags & MAP_SHARED) &&

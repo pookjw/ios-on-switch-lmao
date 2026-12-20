@@ -276,7 +276,7 @@ static inline int switch_wake_guard_check(struct switch_wake_guard *g, uint64_t 
 // --- The power journal's ring --------------------------------------------------------------------------------------
 // The last SWITCH_POWER_LINES lines (each cut at SWITCH_POWER_LINE - 1 bytes), oldest first when rendered.
 #define SWITCH_POWER_LINES 64u
-#define SWITCH_POWER_LINE  192u
+#define SWITCH_POWER_LINE  256u
 
 struct switch_power_ring {
     char line[SWITCH_POWER_LINES][SWITCH_POWER_LINE];

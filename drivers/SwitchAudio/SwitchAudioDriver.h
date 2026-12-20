@@ -2,8 +2,10 @@
 // The SwitchAudio service: state and shared members across SwitchAudio*.cpp.
 // Lock hierarchy: requestLock -> codecLoop -> SwitchAudio::loop; requestLock -> codecLoop -> apeGate.lock_.
 // SwitchAudio::loop never acquires apeGate.lock_ or codecLoop; apeGate callbacks never acquire any workloop gate.
+// Never sleep in apeGate.use() while holding requestLock; full wake calls apeGate.resume() before requestLock.
 // memoryLock and clientLock are leaf locks.
 #pragma once
+#include "SwitchAudioPower.h"
 #include "SwitchAudioRegisters.h"
 #include "SwitchCodecSeq.h"
 #include "SwitchHDA.h"
@@ -36,9 +38,17 @@ class SwitchAudio : public IOService {
     IOInterruptEventSource *displayEvent = nullptr;
     thread_call_t displayCall = nullptr;
     bool displayAsleep = false;
+    bool displayShuttingDown = false;
     bool displayPresencePending = false;  // DP uses codec clocks while the Audio gate is open.
     bool displayRequestBusy = false;
     bool tornDown = false;
+
+    enum DisplaySleepAction : uintptr_t {
+        kDisplayWake = 0,
+        kDisplaySleep = 1,
+        kDisplayShutdown = 2,
+    };
+
     bool displayInit();
     void displayFree();
     static void displayFired(OSObject *, IOInterruptEventSource *, int);
@@ -173,6 +183,7 @@ class SwitchAudio : public IOService {
     uint32_t speakerAttenuationMdB = 0;
     bool outputMuted = false;
     bool hardwareLost = false;
+    uint8_t powerState = static_cast<uint8_t>(SwitchAudioPowerState::kAwake);
     bool asleep = false;
     bool codecAsleep = false;
     bool codecOff = false;
@@ -320,6 +331,7 @@ class SwitchAudio : public IOService {
     void codecMute();
     void codecPause();
     void codecRouteSync();
+    void syncHeadphoneAnalog();
     void captureCodec(bool on);
     void codecPowerDown(bool cancelHeadset, bool releaseWhenOff);
     void codecBiasReady();
@@ -380,13 +392,19 @@ class SwitchAudio : public IOService {
     static IOReturn shutdownGated(OSObject *owner, void *releaseOut, void *, void *, void *);
     static IOReturn codecShutdownGated(OSObject *owner, void *, void *, void *, void *);
     static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
-    void systemShutdown();
+    bool realizeWakeLocked();
     void teardown();
 
 public:
+    static SwitchAudio *activeInstance();
     static bool waitMmioActive(const volatile uint8_t *base, uint32_t offset, uint32_t mask, uint32_t value,
                                uint32_t timeoutUs);
-    void systemSleep(bool entering);
+    void systemSuspend();
+    void systemResume(bool darkWake);
+    void systemShutdown();
+    void displaySuspend();
+    void displayResume();
+    void displayShutdown();
     void displaySink();
     void displayStartProbe();
     IOReturn displayRequest(bool start);

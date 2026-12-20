@@ -50,6 +50,8 @@
 // controller's first report presses Home.
 #pragma once
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,6 +60,7 @@ extern "C" {
 // power-journal line list every reason); never panics at start.
 int switch_suspend_start(void);
 void switch_suspend_release_wake_hold(void);
+bool switch_suspend_sc7_aborted(void);
 
 #ifdef __cplusplus
 }

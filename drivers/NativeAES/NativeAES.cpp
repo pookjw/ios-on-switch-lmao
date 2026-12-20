@@ -13,6 +13,7 @@
 #include <mach/vm_param.h>
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../TegraSE/TegraSE.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 bool native_aks_device_digest(const char *label, uint8_t out[32]);
@@ -77,17 +78,7 @@ IOLock *gDeviceKeyLock = nullptr;
 
 IOLock *deviceKeyLock()
 {
-    IOLock *lock = __atomic_load_n(&gDeviceKeyLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gDeviceKeyLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return switch_lazy_lock(gDeviceKeyLock);
 }
 
 void wipeDeviceKeyCache(bool freeLock)
@@ -259,36 +250,43 @@ size_t cacheableRamPrefix(uint64_t pa, size_t len)
 
 // No padding, and no change to the registered corecrypto modes.
 int cbcChunk(const unsigned char *input, unsigned char *output, size_t bytes, unsigned char iv[16], PreparedKey &prep,
-             IOAESOperation operation)
+             IOAESOperation operation, bool allowSe)
 {
     if (!bytes || (bytes & 15))
         return -1;
+    const size_t seMin = allowSe ? tegra_se_aes_min_bytes(TEGRA_SE_CBC) : ~static_cast<size_t>(0);
     for (size_t done = 0; done < bytes;) {
         const size_t remain = bytes - done;
         const size_t chunk = remain < kMaxCbcChunkBytes ? remain : kMaxCbcChunkBytes;
         const unsigned char *in = input + done;
         unsigned char *out = output + done;
-        // The Security Engine first (drivers/TegraSE: it updates iv the same way); the CPU if it declines.
-        if (!tegra_se_aes(TEGRA_SE_CBC, operation != IOAESDecrypt, prep.raw, prep.keyBytes, iv, in, out, chunk)) {
+        if (chunk >= seMin &&
+            !tegra_se_aes(TEGRA_SE_CBC, operation != IOAESDecrypt, prep.raw, prep.keyBytes, iv, in, out, chunk)) {
             done += chunk;
             continue;
         }
         if (!prep.ensureCpuSchedule(operation))
             return -1;
-        unsigned char nextIV[16];
         int result = 0;
         const unsigned blocks = static_cast<unsigned>(chunk / 16);
         if (operation == IOAESDecrypt) {
-            memcpy(nextIV, in + chunk - 16, 16);
-            result = aes_decrypt_cbc(in, iv, blocks, out, prep.dec);
+            if (in == out) {
+                unsigned char nextIV[16];
+                memcpy(nextIV, in + chunk - 16, 16);
+                result = aes_decrypt_cbc(in, iv, blocks, out, prep.dec);
+                if (!result)
+                    memcpy(iv, nextIV, 16);
+                explicitZero(nextIV, sizeof(nextIV));
+            } else {
+                result = aes_decrypt_cbc(in, iv, blocks, out, prep.dec);
+                if (!result)
+                    memcpy(iv, in + chunk - 16, 16);
+            }
         } else {
             result = aes_encrypt_cbc(in, iv, blocks, out, prep.enc);
             if (!result)
-                memcpy(nextIV, out + chunk - 16, 16);
+                memcpy(iv, out + chunk - 16, 16);
         }
-        if (!result)
-            memcpy(iv, nextIV, 16);
-        explicitZero(nextIV, sizeof(nextIV));
         if (result)
             return result;
         done += chunk;
@@ -299,6 +297,78 @@ int cbcChunk(const unsigned char *input, unsigned char *output, size_t bytes, un
 size_t minSize(unsigned long long a, size_t b)
 {
     return a < b ? static_cast<size_t>(a) : b;
+}
+
+constexpr unsigned kMaxSeSgRuns = 192;
+
+struct SeSgScratch {
+    tegra_se_sg_run inRuns[kMaxSeSgRuns];
+    tegra_se_sg_run outRuns[kMaxSeSgRuns];
+};
+
+bool collectDescriptorSgRuns(IOMemoryDescriptor *desc, unsigned long long offset, size_t bytes, bool output,
+                             tegra_se_sg_run *runs, unsigned *countOut)
+{
+    unsigned count = 0;
+    for (size_t done = 0; done < bytes;) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = desc->getPhysicalSegment(offset + done, &segLen, kIOMemoryMapperNone);
+        if (!pa || !segLen)
+            return false;
+        const size_t want = minSize(segLen, bytes - done);
+        const size_t span = cacheableRamPrefix(pa, want);
+        if (span < want || pa + span > 0x100000000ULL)
+            return false;
+        size_t pos = 0;
+        while (pos < span) {
+            vm_size_t vaLen = span - pos;
+            const vm_map_address_t va = phystokv_range(pa + pos, &vaLen);
+            if (!va || !vaLen)
+                return false;
+            const size_t step = vaLen < (span - pos) ? vaLen : (span - pos);
+            if (output && (((va | step) & 63u) != 0u))
+                return false;
+            if (count && runs[count - 1].pa + runs[count - 1].len == pa + pos &&
+                reinterpret_cast<uintptr_t>(runs[count - 1].va) + runs[count - 1].len == va &&
+                static_cast<size_t>(runs[count - 1].len) + step < 0xfffff0u) {
+                runs[count - 1].len += static_cast<uint32_t>(step);
+            } else {
+                if (count == kMaxSeSgRuns || step >= 0xfffff0u)
+                    return false;
+                runs[count].va = reinterpret_cast<const void *>(va);
+                runs[count].pa = pa + pos;
+                runs[count].len = static_cast<uint32_t>(step);
+                ++count;
+            }
+            pos += step;
+        }
+        done += span;
+    }
+    *countOut = count;
+    return count > 0;
+}
+
+bool tryDescriptorSeOffload(IOMemoryDescriptor *input, IOMemoryDescriptor *output, unsigned long long inputOffset,
+                            unsigned long long outputOffset, unsigned long long bytes, unsigned char chaining[16],
+                            PreparedKey &prep, IOAESOperation operation)
+{
+    if (input == output || bytes > kMaxCbcChunkBytes)
+        return false;
+    const size_t seMin = tegra_se_aes_min_bytes(TEGRA_SE_CBC);
+    if (bytes < seMin)
+        return false;
+    auto *sg = IONewZero(SeSgScratch, 1);
+    if (!sg)
+        return false;
+    unsigned inCount = 0;
+    unsigned outCount = 0;
+    const size_t total = static_cast<size_t>(bytes);
+    const bool ok = collectDescriptorSgRuns(input, inputOffset, total, false, sg->inRuns, &inCount) &&
+                    collectDescriptorSgRuns(output, outputOffset, total, true, sg->outRuns, &outCount) &&
+                    tegra_se_aes_sg(TEGRA_SE_CBC, operation != IOAESDecrypt, prep.raw, prep.keyBytes, chaining,
+                                    sg->inRuns, inCount, sg->outRuns, outCount, total) == 0;
+    IODelete(sg, SeSgScratch, 1);
+    return ok;
 }
 
 // Returns 1 on direct zero-copy progress (*doneOut > 0), 0 to fall back to readBytes/writeBytes, or -1 on crypto error.
@@ -319,7 +389,7 @@ int tryDirectPhysicalChunk(addr64_t inPa, addr64_t outPa, size_t inSpan, size_t 
     if (inPa != outPa && inPa + chunk > outPa && outPa + chunk > inPa)
         return 0;
     if (cbcChunk(reinterpret_cast<const unsigned char *>(inVa), reinterpret_cast<unsigned char *>(outVa), chunk,
-                 chaining, prep, operation))
+                 chaining, prep, operation, false))
         return -1;
     *doneOut = chunk;
     return 1;
@@ -333,7 +403,7 @@ struct DescriptorContext {
     PreparedKey *prep;
     IOAESOperation operation;
     unsigned char chaining[16];
-    unsigned char block[256];
+    unsigned char block[1024];
     size_t maxBlockUsed;
 };
 
@@ -372,7 +442,7 @@ bool stepDescriptorChunk(DescriptorContext &ctx, unsigned long long done, unsign
     if (step > ctx.maxBlockUsed)
         ctx.maxBlockUsed = step;
     if (ctx.input->readBytes(ctx.inputOffset + done, ctx.block, step) != step ||
-        cbcChunk(ctx.block, ctx.block, step, ctx.chaining, *ctx.prep, ctx.operation) != 0 ||
+        cbcChunk(ctx.block, ctx.block, step, ctx.chaining, *ctx.prep, ctx.operation, false) != 0 ||
         ctx.output->writeBytes(ctx.outputOffset + done, ctx.block, step) != step) {
         return false;
     }
@@ -695,16 +765,18 @@ IOReturn NativeAES::performDescriptorSync(IOMemoryDescriptor *input, IOMemoryDes
     ctx.prep = &prep;
     ctx.operation = operation;
     memcpy(ctx.chaining, iv->bytes, 16);
-    // Walk physical segments through the direct physical aperture instead of createMappingInTask(kernel_task):
-    // avoids per-call kernel_pmap broadcast TLB shootdowns and guarantees identical physical addresses produce the
-    // identical virtual address (never two aliased VAs for in-place CBC decrypt).
-    for (unsigned long long done = 0; done < bytes;) {
-        size_t advanced = 0;
-        if (!stepDescriptorChunk(ctx, done, bytes - done, &advanced)) {
-            result = kIOReturnIOError;
-            break;
+    if (!tryDescriptorSeOffload(input, output, inputOffset, outputOffset, bytes, ctx.chaining, prep, operation)) {
+        // Walk physical segments through the direct physical aperture instead of createMappingInTask(kernel_task):
+        // avoids per-call kernel_pmap broadcast TLB shootdowns and guarantees identical physical addresses produce the
+        // identical virtual address (never two aliased VAs for in-place CBC decrypt).
+        for (unsigned long long done = 0; done < bytes;) {
+            size_t advanced = 0;
+            if (!stepDescriptorChunk(ctx, done, bytes - done, &advanced)) {
+                result = kIOReturnIOError;
+                break;
+            }
+            done += advanced;
         }
-        done += advanced;
     }
     if (ctx.maxBlockUsed)
         explicitZero(ctx.block, ctx.maxBlockUsed);
@@ -739,7 +811,7 @@ IOReturn NativeAES::performKernelSync(void *input, void *output, unsigned long l
     }
     unsigned char chaining[16];
     memcpy(chaining, iv->bytes, 16);
-    if (cbcChunk(src, dst, static_cast<size_t>(bytes), chaining, prep, operation)) {
+    if (cbcChunk(src, dst, static_cast<size_t>(bytes), chaining, prep, operation, true)) {
         result = kIOReturnIOError;
     } else {
         memcpy(iv->bytes, chaining, 16);

@@ -12,6 +12,8 @@
 
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "SwitchDisplayPortService.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchRetainedService.h"
 
 OSDefineMetaClassAndStructors(SwitchDisplayPort, IOService);
 
@@ -41,67 +43,26 @@ struct alignas(8) Attachment {
 static_assert(sizeof(Attachment) == sizeof(uint64_t));
 uint32_t gSerial = 0;
 Attachment gPublished = {};
-bool gShuttingDown = false, gSuspended = false;
+bool gShuttingDown = false, gSuspended = false, gApplyStarting = false;
 
 IOSimpleLock *ensureServiceLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gServiceLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOSimpleLock *created = IOSimpleLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gServiceLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOSimpleLockFree(created);
-    return lock;
+    return switch_lazy_simple_lock(gServiceLock);
 }
 
 IOLock *ensureStartLock()
 {
-    IOLock *lock = __atomic_load_n(&gStartLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *created = IOLockAlloc();
-    if (!created)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gStartLock, &lock, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return created;
-    IOLockFree(created);
-    return lock;
+    return switch_lazy_lock(gStartLock);
 }
 
 SwitchDisplayPort *retainService()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gServiceLock, __ATOMIC_ACQUIRE);
-    if (!lock)
-        return nullptr;
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-    SwitchDisplayPort *service = __atomic_load_n(&gService, __ATOMIC_SEQ_CST);
-    if (service)
-        service->retain();
-    IOSimpleLockUnlockEnableInterrupt(lock, state);
-    return service;
+    return switch_retained_service_retain<SwitchDisplayPort, __ATOMIC_SEQ_CST>(gServiceLock, gService);
 }
 
 void clearService(SwitchDisplayPort *self)
 {
-    IOSimpleLock *lock = __atomic_load_n(&gServiceLock, __ATOMIC_ACQUIRE);
-    SwitchDisplayPort *dropped = nullptr;
-    if (lock) {
-        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        if (__atomic_load_n(&gService, __ATOMIC_RELAXED) == self) {
-            __atomic_store_n(&gService, static_cast<SwitchDisplayPort *>(nullptr), __ATOMIC_SEQ_CST);
-            dropped = self;
-        }
-        IOSimpleLockUnlockEnableInterrupt(lock, state);
-    } else {
-        SwitchDisplayPort *expected = self;
-        if (__atomic_compare_exchange_n(&gService, &expected, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-            dropped = self;
-    }
-    if (dropped)
-        dropped->release();
+    switch_retained_service_clear<SwitchDisplayPort, __ATOMIC_SEQ_CST>(gServiceLock, gService, self);
 }
 
 // Sequentially consistent with gService: suspend sets gSuspended then looks for the service, a first attach publishes
@@ -118,12 +79,20 @@ unsigned publishedLanes()
     return state.lanes;
 }
 
+// Dekker SEQ_CST with cancelApply(): switch_displayport_start() invokes IOPM (PMinit/registerPowerDriver), so
+// suspend/shutdown running on IOPM must not thread_call_cancel_wait(gApply) while gApplyStarting is set, and
+// applyAltMode() rechecks stopped() after setting gApplyStarting before entering switch_displayport_start().
 void applyAltMode(thread_call_param_t, thread_call_param_t)
 {
     if (stopped())
         return;
-    if (__atomic_load_n(&gService, __ATOMIC_SEQ_CST) == nullptr && switch_displayport_start())
-        return;
+    if (__atomic_load_n(&gService, __ATOMIC_SEQ_CST) == nullptr) {
+        __atomic_store_n(&gApplyStarting, true, __ATOMIC_SEQ_CST);
+        const bool started = !stopped() && switch_displayport_start() == 0;
+        __atomic_store_n(&gApplyStarting, false, __ATOMIC_SEQ_CST);
+        if (!started || stopped())
+            return;
+    }
     SwitchDisplayPort *service = retainService();
     if (!service)
         return;
@@ -141,6 +110,15 @@ void applyAltMode(thread_call_param_t, thread_call_param_t)
             service);
     }
     service->release();
+}
+
+void cancelApply()
+{
+    thread_call_t apply = __atomic_load_n(&gApply, __ATOMIC_ACQUIRE);
+    if (!apply)
+        return;
+    if (!thread_call_cancel(apply) && !__atomic_load_n(&gApplyStarting, __ATOMIC_SEQ_CST))
+        (void)thread_call_cancel_wait(apply);
 }
 
 thread_call_t ensureApplyCall()
@@ -210,7 +188,8 @@ extern "C" void switch_displayport_alt_mode(unsigned lanes, bool flipped, bool d
     __atomic_exchange(&gPublished, &state, &before, __ATOMIC_ACQ_REL);
     if ((before.lanes != 0) != (lanes != 0))
         switch_thermal_dock_changed();
-    thread_call_enter(apply);
+    if (!stopped())
+        thread_call_enter(apply);
 }
 
 void SwitchDisplayPort::disableAndRemoveSources()
@@ -296,6 +275,7 @@ void SwitchDisplayPort::stop(IOService *provider)
                 self->wantedMode = -1;
                 self->beginPowerOff();
                 if (self->screen) {
+                    self->screen->quiesceFence();
                     self->screen->detach();
                     self->screen->clearTransport();
                 }
@@ -739,8 +719,6 @@ void SwitchDisplayPort::beginPowerOff()
 
 void SwitchDisplayPort::forcePowerOff()
 {
-    if (stage == Stage::Off && !ldo8InFlight)
-        return;
     if (cecTimer)
         cecTimer->cancelTimeout();
     if (stepTimer)
@@ -753,8 +731,8 @@ void SwitchDisplayPort::forcePowerOff()
     if (sorUp) {
         sor.audioEnable(false);
         sor.audioPresence(nullptr, 0, false);
-        switch_displayport_audio_sink(nullptr, 0, false);
     }
+    switch_displayport_audio_sink(nullptr, 0, false);
     const bool needDcb = dcbUp || teardownWasDcbUp;
     const bool needSor = sorUp || teardownWasSorUp;
     if (dcbUp) {
@@ -771,19 +749,20 @@ void SwitchDisplayPort::forcePowerOff()
         dcb.enableSor(false);
         dcb.powerDown();
     }
-    if (needSor) {
-        (void)sor.powerDownHardwareBegin();
-        sorUp = false;
-    }
+    dcb.shutdownAsync();
+    sor.powerDownHardware();
+    sorUp = false;
     teardownWasDcbUp = teardownWasSorUp = false;
-    if (screen)
+    sor.disableLdo8();
+    ldo8On = false;
+    if (screen) {
         screen->linkDown();
-    if (auxPowered) {
-        if (auxSource)
-            auxSource->disable();
-        aux.powerDown();
-        auxPowered = false;
+        screen->quiesceFence();
     }
+    if (auxPowered && auxSource)
+        auxSource->disable();
+    aux.powerDown();
+    auxPowered = false;
     stage = Stage::Off;
     auxPowerStep = AuxPowerStep::Idle;
     linkStartStep = LinkStartStep::Idle;
@@ -956,6 +935,8 @@ bool SwitchDisplayPort::beginSleep(bool entering)
     sleeping = entering;
     if (entering) {
         pendingAlt = {};
+        probePending = modePending = trainNextPending = irqPending = false;
+        screen->quiesceFence();
         screen->detach();
         wantedMode = -1;
         if (stage != Stage::Off) {
@@ -997,8 +978,9 @@ void setSleeping(bool entering)
                 return kIOReturnSuccess;
             },
             service, &arg);
-        if (arg.needWait) {
-            service->waitForOff(kSleepWaitMs);
+        if (arg.entering) {
+            if (arg.needWait)
+                service->waitForOff(kSleepWaitMs);
             wl->runAction(
                 [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
                     auto *self = static_cast<SwitchDisplayPort *>(owner);
@@ -1017,6 +999,7 @@ extern "C" void switch_displayport_suspend(void)
 {
     if (!__atomic_exchange_n(&gSuspended, true, __ATOMIC_SEQ_CST) && publishedLanes())
         switch_thermal_dock_changed();
+    cancelApply();
     setSleeping(true);
 }
 
@@ -1036,8 +1019,7 @@ extern "C" void switch_displayport_resume(void)
 extern "C" void switch_displayport_shutdown(void)
 {
     __atomic_store_n(&gShuttingDown, true, __ATOMIC_SEQ_CST);
-    if (thread_call_t apply = __atomic_load_n(&gApply, __ATOMIC_ACQUIRE))
-        (void)thread_call_cancel_wait(apply);
+    cancelApply();
     setSleeping(true);
 }
 

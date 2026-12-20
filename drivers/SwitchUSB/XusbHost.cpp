@@ -3,6 +3,7 @@
 #include "XusbHost.h"
 #include "XusbHostRegisters.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 #include "XudcHardware.h"
 #include "XusbPorts.h"
 #include <IOKit/IOLib.h>
@@ -56,8 +57,7 @@ constexpr size_t kFwHeader = 256, kFwCodeTag = 8, kFwCodeSize = 12, kFwCreated =
 
 inline uint32_t le32(const uint8_t *p)
 {
-    return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
-           static_cast<uint32_t>(p[3]) << 24;
+    return switch_le32(p);
 }
 
 // The firmware image stays where the falcon reads it (ILOAD_BASE) for as long as the controller runs.

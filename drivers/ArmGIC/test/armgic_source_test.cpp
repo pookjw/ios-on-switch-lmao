@@ -47,6 +47,13 @@ TEST(ArmGICSource, SerializesSteeringAndPreservesLicOnSuspend)
     const std::string suspend = Body(gic, "void ArmGIC::suspend()");
     EXPECT_THAT(suspend, HasSubstr("licRead(bank, ICTLR_CPU_IER)"));
     EXPECT_THAT(suspend, Not(HasSubstr("savedEnable[kFirstSpi / 32 + bank]")));
+
+    const std::string resume = Body(gic, "void ArmGIC::resume()");
+    EXPECT_THAT(resume, HasSubstr("~(savedEnable[i] & edge[i])"));
+    EXPECT_THAT(resume, Not(HasSubstr("write32(GICD_ICPENDR + i * 4, 0xffffffffu)")));
+    EXPECT_THAT(resume, HasSubstr("write8(GICD_ITARGETSR + intid, cpu0Target);"));
+    EXPECT_THAT(resume, HasSubstr("setSteerPendingLocked(intid);"));
+    EXPECT_THAT(resume, HasSubstr("isPerCoreSpi(intid)"));
 }
 
 TEST(ArmGICSource, SideEffectFreeReadyWaitQueueSharedAcquireDispatchAndFreeNubs)

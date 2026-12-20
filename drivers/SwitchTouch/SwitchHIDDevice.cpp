@@ -44,10 +44,15 @@
 #include <libkern/c++/OSString.h>
 #include "SwitchHID.h"
 #include "SwitchHIDFastPath.h"
+#if DEVELOPMENT || DEBUG
+#include "SwitchHIDInject.h"
+#include "SwitchHIDInjectABI.h"
+#endif
 #include "SwitchHIDMotionAccess.h"
 #include "SwitchHIDTouchEvent.h"
 #include "../SwitchPower/SwitchPower.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" OSReturn switch_kernel_classes(void (*initialize)());
 
@@ -181,6 +186,20 @@ const uint8_t kDeviceMotionDescriptor[] = {
 // clang-format on
 static_assert(kSwitchDeviceMotionPayload < 0x80, "one-byte Report Count");
 
+#if DEVELOPMENT || DEBUG
+// clang-format off
+const uint8_t kKeyboardDescriptor[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,              // Generic Desktop: Keyboard, Collection (App), ID 1
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,                          // Keyboard/Keypad: LeftControl .. RightGUI
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,  // 8 x 1 bit modifiers, Input (Data, Var, Abs)
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x03,                          // 1 reserved byte, Input (Const)
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xff, 0x00,        // 6 x 8-bit keycodes, Logical 0..255
+    0x05, 0x07, 0x19, 0x00, 0x29, 0xff, 0x81, 0x00,              // Keyboard/Keypad 0..255, Input (Data, Array, Abs)
+    0xc0,
+};
+// clang-format on
+#endif
+
 struct Profile {
     const uint8_t *descriptor;
     size_t descriptorSize, reportSize;
@@ -206,8 +225,16 @@ const Profile kProfiles[] = {
      "I2C"},
     {kDeviceMotionDescriptor, sizeof(kDeviceMotionDescriptor), sizeof(SwitchDeviceMotionReport), 0x5109, 0xff0c, 0x05,
      "Switch Device Motion", "SPI"},
+#if DEVELOPMENT || DEBUG
+    {kKeyboardDescriptor, sizeof(kKeyboardDescriptor), sizeof(SwitchKeyboardReport), 0x510a, 0x01, 0x06,
+     "Switch Dev Keyboard", "Virtual"},
+#endif
 };
+#if DEVELOPMENT || DEBUG
+static_assert(sizeof(kProfiles) / sizeof(kProfiles[0]) == kSwitchHIDKeyboard + 1, "one profile per SwitchHIDKind");
+#else
 static_assert(sizeof(kProfiles) / sizeof(kProfiles[0]) == kSwitchHIDDeviceMotion + 1, "one profile per SwitchHIDKind");
+#endif
 static_assert(sizeof(SwitchMotionReport) == 13 && sizeof(SwitchOrientationReport) == 11, "motion report layouts");
 
 namespace edge {
@@ -732,14 +759,34 @@ public:
         setProperty("VendorID", static_cast<unsigned long long>(kVendorID), 32);
         setProperty("ProductID", static_cast<unsigned long long>(profile->productID), 32);
         setProperty("Manufacturer", "Nintendo");
-        setProperty("Built-In", true);
+#if DEVELOPMENT || DEBUG
+        if (profile != &kProfiles[kSwitchHIDKeyboard])
+#endif
+            setProperty("Built-In", true);
         if (profile == &kProfiles[kSwitchHIDTouch])
             setProperty("ReportInterval", static_cast<unsigned long long>(kSwitchTouchReportIntervalUs), 32);
         if (isLight())
             setProperty("ReportInterval", static_cast<unsigned long long>(kSwitchLightReportIntervalUs), 32);
         if (profile == &kProfiles[kSwitchHIDOrientation])
             addAopPlugIn();
-        return IOHIDDevice::start(provider);
+#if DEVELOPMENT || DEBUG
+        if (profile == &kProfiles[kSwitchHIDTouch]) {
+            setProperty(SWITCH_HID_INJECT_PROPERTY, true);
+            setProperty("NativeSandboxGrantProcess", "switch-ctl");
+        }
+#endif
+        if (!IOHIDDevice::start(provider))
+            return false;
+#if DEVELOPMENT || DEBUG
+        if (profile == &kProfiles[kSwitchHIDTouch]) {
+            switch_hid_inject_register_device(kSwitchHIDTouch, this);
+        } else if (profile == &kProfiles[kSwitchHIDButtons]) {
+            switch_hid_inject_register_device(kSwitchHIDButtons, this);
+        } else if (profile == &kProfiles[kSwitchHIDKeyboard]) {
+            switch_hid_inject_register_device(kSwitchHIDKeyboard, this);
+        }
+#endif
+        return true;
     }
 
     // CoreMotion's orientation notifier opens this device, the event service's grandparent, with AppleSPULib's
@@ -764,11 +811,18 @@ public:
         constexpr UInt32 kAopUserClient = 0x61736864;  // 'ashd'
         if (type == kAopUserClient && profile == &kProfiles[kSwitchHIDOrientation])
             return switch_motion_orientation_client(this, task, security, type, handler);
+#if DEVELOPMENT || DEBUG
+        if (type == SWITCH_HID_INJECT_OPEN_TYPE && profile == &kProfiles[kSwitchHIDTouch])
+            return switch_hid_inject_open(this, task, security, type, handler);
+#endif
         return IOHIDDevice::newUserClient(task, security, type, properties, handler);
     }
 
     bool willTerminate(IOService *provider, IOOptionBits options) override
     {
+#if DEVELOPMENT || DEBUG
+        switch_hid_inject_unregister_device(this);
+#endif
         clearEventDriver(nullptr, true);
         temperature::removeDevice(this);
         return IOHIDDevice::willTerminate(provider, options);
@@ -782,6 +836,9 @@ public:
 
     void stop(IOService *provider) override
     {
+#if DEVELOPMENT || DEBUG
+        switch_hid_inject_unregister_device(this);
+#endif
         clearEventDriver(nullptr, true);
         temperature::removeDevice(this);
         IOHIDDevice::stop(provider);
@@ -789,6 +846,9 @@ public:
 
     void free() override
     {
+#if DEVELOPMENT || DEBUG
+        switch_hid_inject_unregister_device(this);
+#endif
         clearEventDriver(nullptr, true);
         temperature::removeDevice(this);
         OSSafeReleaseNULL(cachedEvent);
@@ -825,6 +885,17 @@ public:
     {
         __atomic_store_n(&edgeContacts, contacts, __ATOMIC_RELEASE);
     }
+
+#if DEVELOPMENT || DEBUG
+    bool hasEventDriver()
+    {
+        IOService *driver = acquireEventDriver();
+        if (!driver)
+            return false;
+        driver->release();
+        return true;
+    }
+#endif
 
     // Dispatches a digitizer collection directly to IOHIDEventDriver::dispatchEvent, bypassing handleReportWithTime's
     // 60-element HID report parsing and this device's second work-loop gate. Returns false when called off-gate or if
@@ -1015,6 +1086,14 @@ OSDefineMetaClassAndStructors(SwitchHIDDevice, IOHIDDevice)
         }
     }
 
+    void addTouchProperties(OSDictionary * dict)
+    {
+        const OSNumber *interval = OSNumber::withNumber(kSwitchTouchReportIntervalUs, 32);
+        if (!interval || !dict->setObject("ReportInterval", interval))
+            panic("SwitchHID: no memory for the touch properties");
+        interval->release();
+    }
+
     // IOHIDEventDriver for one of our devices only: IOHIDFamily's MatchPropertyTable compares VendorID, ProductID and the
     // DeviceUsagePairs against the device.
     OSDictionary *personality(const Profile &p)
@@ -1046,6 +1125,8 @@ OSDefineMetaClassAndStructors(SwitchHIDDevice, IOHIDDevice)
             dict->setObject("DeviceUsagePairs", pairs);
             if (&p == &kProfiles[kSwitchHIDLight])
                 addLightProperties(dict);
+            if (&p == &kProfiles[kSwitchHIDTouch])
+                addTouchProperties(dict);
         }
         OSSafeReleaseNULL(pair);
         OSSafeReleaseNULL(pairs);
@@ -1300,27 +1381,20 @@ __asm__(".text\n"
 // The lock that serializes prepare() and temperature::prepare() for every creator.
 static IOLock *createLock()
 {
-    static IOLock *lock;
-    IOLock *cur = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
-    if (!cur) {
-        IOLock *fresh = IOLockAlloc();
-        if (!fresh)
-            return nullptr;
-        IOLock *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&lock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            IOLockFree(fresh);
-            return expected;
-        }
-        return fresh;
-    }
-    return cur;
+    static IOLock *lock = nullptr;
+    return switch_lazy_lock(lock);
 }
 
 IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop, SwitchHIDFeatureHandler featureHandler,
                              void *featureContext, SwitchHIDCopyEventHandler copyHandler, void *copyContext)
 {
     IOLock *lock = createLock();
-    if (!lock || kind == kSwitchHIDTemperature || kind > kSwitchHIDDeviceMotion)
+#if DEVELOPMENT || DEBUG
+    constexpr unsigned kMaxKind = kSwitchHIDKeyboard;
+#else
+    constexpr unsigned kMaxKind = kSwitchHIDDeviceMotion;
+#endif
+    if (!lock || kind == kSwitchHIDTemperature || kind > kMaxKind)
         panic("SwitchHID: bad device kind %u or no memory", kind);
     IOLockLock(lock);
     prepare();
@@ -1472,5 +1546,13 @@ void switch_hid_set_edge_contacts(IOService *device, uint32_t contacts)
     if (auto *hid = OSDynamicCast(SwitchHIDDevice, device))
         hid->setEdgeContacts(contacts);
 }
+
+#if DEVELOPMENT || DEBUG
+bool switch_hid_has_event_driver(IOService *device)
+{
+    auto *hid = OSDynamicCast(SwitchHIDDevice, device);
+    return (hid != nullptr) && hid->hasEventDriver();
+}
+#endif
 
 // NOLINTEND(misc-const-correctness)

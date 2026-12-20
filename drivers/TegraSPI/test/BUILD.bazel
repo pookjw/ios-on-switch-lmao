@@ -18,5 +18,6 @@ host_test(
     data = [
         "//drivers/TegraSPI:TegraSPI.cpp",
         "//drivers/TegraSPI:TegraSPI.h",
+        "//kits/SwitchLock:SwitchBusQueue.h",
     ],
 )

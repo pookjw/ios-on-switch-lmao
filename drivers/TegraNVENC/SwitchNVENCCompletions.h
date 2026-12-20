@@ -3,13 +3,11 @@
 #include <IOKit/IOUserClient.h>
 #include "SwitchNVENCFlight.h"
 #include "TegraNVENC.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineCompletions.h"
 
 struct SwitchNVENCCompletions;
 
-struct SwitchNVENCCompletionPort {
-    IOReturn (*send)(OSAsyncReference64 reference, IOReturn result, io_user_reference_t *arguments, UInt32 count);
-    void (*refer)(OSAsyncReference64 reference, mach_port_t port, task_t task);
-};
+using SwitchNVENCCompletionPort = SwitchEngineCompletionPort;
 
 struct SwitchNVENCOutputSpec {
     uint32_t statusHandle, statusOffset;

@@ -11,7 +11,6 @@
 static constexpr unsigned kPlaneTotals = 6;
 static inline uint32_t planeTotals[kPlaneTotals] = {};
 static inline struct sysctl_oid planeTotalOids[kPlaneTotals] = {};
-static inline bool planeTotalsRegistered = false;
 
 void planeTotalsWindow(uint32_t (&window)[kPlaneTotals]) const
 {
@@ -43,29 +42,18 @@ static int planeTotalSysctl(struct sysctl_oid *, void *, int which, struct sysct
 
 static void planeTotalsRegister()
 {
-    if (planeTotalsRegistered)
-        return;
     static const char *const names[kPlaneTotals] = {"switch_planes_flips",  "switch_planes_latched",
                                                     "switch_planes_maps",   "switch_planes_dropped",
                                                     "switch_planes_native", "switch_planes_remaps"};
-    for (unsigned i = 0; i < kPlaneTotals; ++i) {
-        switch_sysctl_oid(&planeTotalOids[i], &sysctl__kern_children, names[i],
-                          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, planeTotalSysctl, "I",
-                          "window B since boot: sets written, sets latched, slot mappings, detached layers not shown, "
-                          "placements of a decoder's own picture, mappings of an allocation dropped for room");
-        planeTotalOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&planeTotalOids[i]);
-    }
-    planeTotalsRegistered = true;
+    switch_sysctl_register_batch(
+        planeTotalOids, names, static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), planeTotalSysctl, "I",
+        "window B since boot: sets written, sets latched, slot mappings, detached layers not shown, "
+        "placements of a decoder's own picture, mappings of an allocation dropped for room");
 }
 
 static void planeTotalsUnregister()
 {
-    if (!planeTotalsRegistered)
-        return;
-    for (unsigned i = 0; i < kPlaneTotals; ++i)
-        sysctl_unregister_oid(&planeTotalOids[i]);
-    planeTotalsRegistered = false;
+    switch_sysctl_unregister_batch(planeTotalOids);
 }
 #else
 void planeTotalsClose() const

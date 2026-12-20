@@ -28,8 +28,8 @@ struct StorageMixedUITest: HWTest {
             try? FileManager.default.removeItem(at: readURL)
             try? FileManager.default.removeItem(at: writeURL)
         }
-        try Self.prepareFile(readURL, size: Self.readFileSize, seed: 31)
-        try Self.prepareFile(writeURL, size: Self.writeFileSize, seed: 47)
+        try Disk.prepareFile(readURL, size: Self.readFileSize, seed: 31)
+        try Disk.prepareFile(writeURL, size: Self.writeFileSize, seed: 47)
 
         let scene = await context.onStage(fullScreen: true) { MixedUIScene($0) }
         await MainActor.run { scene.start() }
@@ -57,18 +57,6 @@ struct StorageMixedUITest: HWTest {
         }
         await context.clearStage()
         return Self.judge(baseUI: baseUI, ioUI: ioUI, basePresent: basePresent, ioPresent: ioPresent, io: ioStats)
-    }
-
-    static func prepareFile(_ url: URL, size: Int, seed: Int) throws {
-        let block = Disk.block(1 << 20, seed: seed)
-        let fd = try Disk.open(url, write: true)
-        defer { close(fd) }
-        for offset in stride(from: 0, to: size, by: 1 << 20) {
-            let chunk = min(1 << 20, size - offset)
-            let written = block.withUnsafeBytes { pwrite(fd, $0.baseAddress, chunk, off_t(offset)) }
-            guard written == chunk else { throw TestFailure("short prepare write at \(offset)") }
-        }
-        fsync(fd)
     }
 
     static func runBackgroundIO(readURL: URL, writeURL: URL, duration: Double) async throws -> MixedIOStats {
@@ -297,18 +285,16 @@ private final class MixedIOCollector: @unchecked Sendable {
 }
 
 @MainActor
-private final class MixedUIScene: NSObject {
+private final class MixedUIScene {
     private let stage: UIView
     private let bar: UIView
     private let label: UILabel
-    private let probe: FrameProbe
-    private var link: CADisplayLink?
+    private var driver: ProbedLinkDriver!
     private var ticks: [Double] = []
-    private var frame = 0
 
     init(_ stage: UIView) {
         self.stage = stage
-        let screen = Self.screenBounds(for: stage)
+        let screen = stage.screenBounds
         stage.backgroundColor = UIColor(white: 0.1, alpha: 1)
         bar = UIView(frame: CGRect(x: 40, y: screen.height * 0.4, width: 120, height: 80))
         bar.layer.cornerRadius = 16
@@ -318,47 +304,25 @@ private final class MixedUIScene: NSObject {
         label.font = .monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
         label.textColor = .white
         stage.addSubview(label)
-        probe = FrameProbe(frame: CGRect(x: screen.width - 58, y: 10, width: 48, height: 48))
-        stage.layer.addSublayer(probe.layer)
-        super.init()
+        driver = ProbedLinkDriver(stage: stage) { [weak self] _, frame in
+            guard let self else { return }
+            self.ticks.append(CACurrentMediaTime())
+            let phase = CGFloat(frame % 120) / 120
+            let travel = max(80, self.stage.screenBounds.width - 200)
+            self.bar.transform = CGAffineTransform(translationX: phase * travel, y: sin(phase * .pi * 2) * 40)
+            self.bar.backgroundColor = UIColor(hue: phase, saturation: 0.75, brightness: 0.9, alpha: 1)
+            self.label.text = "Storage mixed UI frame \(frame)"
+        }
     }
 
-    static func screenBounds(for view: UIView) -> CGRect {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        return view.window?.windowScene?.screen.bounds ?? scene?.screen.bounds ?? view.bounds
-    }
-
-    func start() {
-        probe.start()
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        link.add(to: .main, forMode: .common)
-        self.link = link
-    }
-
-    func stop() async {
-        link?.invalidate()
-        link = nil
-        await probe.stop()
-    }
+    func start() { driver.start() }
+    func stop() async { await driver.stop() }
 
     func linkIntervals(from start: Double, to end: Double) -> [Double] {
-        let times = ticks.filter { $0 >= start && $0 <= end }
-        return zip(times.dropFirst(), times).map { ($0 - $1) * 1000 }
+        Stats.intervalsMs(from: ticks.filter { $0 >= start && $0 <= end })
     }
 
     func presentIntervals(from start: Double, to end: Double) -> [Double] {
-        let times = probe.presented(from: start, to: end).filter { $0 > 0 }.sorted()
-        return zip(times.dropFirst(), times).map { ($0 - $1) * 1000 }
-    }
-
-    @objc private func tick(_ link: CADisplayLink) {
-        frame += 1
-        ticks.append(CACurrentMediaTime())
-        let phase = CGFloat(frame % 120) / 120
-        let travel = max(80, Self.screenBounds(for: stage).width - 200)
-        bar.transform = CGAffineTransform(translationX: phase * travel, y: sin(phase * .pi * 2) * 40)
-        bar.backgroundColor = UIColor(hue: phase, saturation: 0.75, brightness: 0.9, alpha: 1)
-        label.text = "Storage mixed UI frame \(frame)"
+        driver.presentIntervals(from: start, to: end)
     }
 }

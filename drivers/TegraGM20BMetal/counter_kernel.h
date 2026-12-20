@@ -104,6 +104,24 @@ static uint2 since(uint4 a, uint unitsLo, uint unitsHi)
     return uint2(a.z - mLo, a.w - mHi - (a.z < mLo ? 1u : 0u));
 }
 
+static inline uint2 resolveRecord(uint4 r, device const SwitchClockAnchors &anchors)
+{
+    if (r.x == 0)
+        return uint2(0u, 0u);
+    const uint published = anchors.published;
+    const uint kept = min(published, 62u);
+    if (kept != 0u) {
+        uint idx = mod63(published - 1u);
+        for (uint k = 0; k < kept; k++) {
+            const uint4 a = anchors.slot[idx];
+            if (a.y < r.w || (a.y == r.w && a.x <= r.z))
+                return since(a, r.z, r.w);
+            idx = idx != 0u ? idx - 1u : 62u;
+        }
+    }
+    return uint2(0xffffffffu, 0xffffffffu);
+}
+
 kernel void switch_counter_resolve(device const uint4 *records [[buffer(0)]], device uint *samples [[buffer(1)]],
                                    constant SwitchCounterResolve &p [[buffer(2)]],
                                    device const SwitchClockAnchors &anchors [[buffer(3)]],
@@ -111,24 +129,7 @@ kernel void switch_counter_resolve(device const uint4 *records [[buffer(0)]], de
 {
     if (i >= p.count)
         return;
-    const uint4 r = records[i];
-    uint2 ns = uint2(0u, 0u);
-    if (r.x != 0) {
-        ns = uint2(0xffffffffu, 0xffffffffu);
-        const uint published = anchors.published;
-        const uint kept = min(published, 62u);
-        if (kept != 0u) {
-            uint idx = mod63(published - 1u);
-            for (uint k = 0; k < kept; k++) {
-                const uint4 a = anchors.slot[idx];
-                if (a.y < r.w || (a.y == r.w && a.x <= r.z)) {
-                    ns = since(a, r.z, r.w);
-                    break;
-                }
-                idx = idx != 0u ? idx - 1u : 62u;
-            }
-        }
-    }
+    const uint2 ns = resolveRecord(records[i], anchors);
     samples[2 * i] = ns.x;
     samples[2 * i + 1] = ns.y;
 }
@@ -145,24 +146,7 @@ kernel void switch_counter_resolve_bytes(device const uint4 *records [[buffer(0)
 {
     if (i >= p.count)
         return;
-    const uint4 r = records[i];
-    uint2 ns = uint2(0u, 0u);
-    if (r.x != 0) {
-        ns = uint2(0xffffffffu, 0xffffffffu);
-        const uint published = anchors.published;
-        const uint kept = min(published, 62u);
-        if (kept != 0u) {
-            uint idx = mod63(published - 1u);
-            for (uint k = 0; k < kept; k++) {
-                const uint4 a = anchors.slot[idx];
-                if (a.y < r.w || (a.y == r.w && a.x <= r.z)) {
-                    ns = since(a, r.z, r.w);
-                    break;
-                }
-                idx = idx != 0u ? idx - 1u : 62u;
-            }
-        }
-    }
+    const uint2 ns = resolveRecord(records[i], anchors);
     device uchar *at = samples + p.shift + 8 * i;
     for (uint k = 0; k < 4; k++) {
         at[k] = uchar(ns.x >> (8 * k));

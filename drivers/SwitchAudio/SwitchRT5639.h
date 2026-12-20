@@ -188,6 +188,7 @@ private:
     };
 
     static void i2cComplete(void *ctx, int status);
+    bool submitI2cTransfer(size_t txlen, void *rx, size_t rxlen);
     bool submitI2cRead(uint8_t reg);
     bool submitI2cWrite(uint8_t reg, uint16_t value);
     void enqueueProbeRegs(bool capture);

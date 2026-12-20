@@ -71,6 +71,21 @@ static inline void switch_a3_wr_be16(void *p, uint16_t v)
     b[1] = (uint8_t)v;
 }
 
+static inline uint32_t switch_a3_rd_be32(const void *p)
+{
+    const uint8_t *b = p;
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+}
+
+static inline void switch_a3_wr_be32(void *p, uint32_t v)
+{
+    uint8_t *b = p;
+    b[0] = (uint8_t)(v >> 24);
+    b[1] = (uint8_t)(v >> 16);
+    b[2] = (uint8_t)(v >> 8);
+    b[3] = (uint8_t)v;
+}
+
 static inline int switch_a3_mac_valid(const uint8_t mac[6])
 {
     if (!mac || (mac[0] & 1u))

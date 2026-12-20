@@ -3,6 +3,7 @@
 #include "SwitchCAR.h"
 #include <IOKit/IOLib.h>
 #include "../SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr uint64_t kFusePA = 0x7000F800;
@@ -48,21 +49,10 @@ bool gLogged[4][kOutcomes];
 
 IOLock *lock()
 {
-    IOLock *held = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-    if (held)
-        return held;
-    IOLock *made = IOLockAlloc();
-    if (!made) {
-        held = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-        if (held)
-            return held;
+    IOLock *lock = switch_lazy_lock(gLock);
+    if (__builtin_expect(!lock, 0))
         panic("SwitchCAR: no memory for engine clock lock");
-    }
-    if (!__atomic_compare_exchange_n(&gLock, &held, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        IOLockFree(made);
-        return held;
-    }
-    return made;
+    return lock;
 }
 
 // FUSE_SOC_SPEEDO_0 on a T210B01; -1 elsewhere: the table is T210B01's.

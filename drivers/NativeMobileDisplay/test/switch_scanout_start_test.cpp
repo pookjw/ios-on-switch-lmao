@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
+#include "../SwitchDisplayCde.h"
 
 namespace {
 
@@ -49,6 +50,13 @@ struct Display {
         kWinOptions,
         kWinbufStartAddr,
         kWinbufMemfetchControl,
+        kWinbufCdeControl,
+        kWinbufCdeComptagBaseLo,
+        kWinbufCdeComptagBaseHi,
+        kWinbufCdeZbcColor,
+        kWinbufCdeSurfaceOffset,
+        kWinbufCdeCtbEntry,
+        kWinbufCdeCgSwOvr,
         kDcIntStatus,
         kDcIntEnable,
         kDcStateControl,
@@ -91,6 +99,7 @@ struct Display {
     };
 
     std::array<Layout, TegraScanoutRing::kMaxEntries> layouts{};
+    std::array<native_planes::CdeState, TegraScanoutRing::kMaxEntries> cdes{};
 
     struct Plane {
         uint64_t seq = 0;
@@ -105,7 +114,7 @@ struct Display {
     } probe;
 
     TegraScanoutRing ring;
-    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, marks{};
+    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, entryShownAt{}, marks{};
     std::array<bool, TegraScanoutRing::kMaxEntries> entryPlaneSet{};
     std::array<Plane, TegraScanoutRing::kMaxEntries> entryPlane{};
     Plane planeNext{}, planeTarget{}, stagedPlane{};
@@ -159,10 +168,32 @@ struct Display {
         offset = layout.hOffset;
     }
 
+    native_planes::CdeState cdeOf(int i) const
+    {
+        return cdes.at(i);
+    }
+
+    void writeUiCde(int i)
+    {
+        const native_planes::CdeState cde = cdeOf(i);
+        uiWord(kWinbufCdeCgSwOvr) = switch_display_cde::kCgEnable;
+        if (!cde.enabled()) {
+            uiWord(kWinbufCdeControl) = 0u;
+            return;
+        }
+        uiWord(kWinbufCdeComptagBaseLo) = cde.comptagBaseLo;
+        uiWord(kWinbufCdeComptagBaseHi) = cde.comptagBaseHi;
+        uiWord(kWinbufCdeZbcColor) = cde.zbcColor;
+        uiWord(kWinbufCdeSurfaceOffset) = cde.surfaceOffset;
+        uiWord(kWinbufCdeCtbEntry) = cde.ctbEntry;
+        uiWord(kWinbufCdeControl) = cde.control;
+    }
+
     bool sameLayout(int a, int b) const
     {
         const auto &x = layouts.at(a), &y = layouts.at(b);
-        return x.kind == y.kind && x.stride == y.stride && x.hOffset == y.hOffset;
+        return x.kind == y.kind && x.stride == y.stride && x.hOffset == y.hOffset &&
+               switch_display_cde::sameCdeGeometry(cdes.at(a), cdes.at(b));
     }
 
     uint64_t seqOf(uint64_t request) const
@@ -275,6 +306,19 @@ struct Display {
 
     void releaseIdleDirectReads()
     {}
+
+    void publishDirectSlotPins()
+    {}
+
+    void observeLatchedSeq(uint64_t, uint64_t)
+    {}
+
+    bool blockUiReplace = false;
+
+    bool planeBlocksUiReplace() const
+    {
+        return blockUiReplace;
+    }
 
     void noteLatchedUnderflow(uint32_t latched)
     {
@@ -399,11 +443,13 @@ TEST(ScanoutStart, CopyAfterDirectUsesNormalFlipWithoutRecheckingBootWindow)
     d.frameEnd(true);
     const int copied = d.ring.target();
     ASSERT_NE(copied, Display::kNoBuffer);
+    d.dc.values[Display::kWinbufMemfetchControl] = 0u;
     d.flipRequest = 42;
     d.presentEntry(copied);
     EXPECT_EQ(d.pitchChecks, 1u);
     EXPECT_EQ(d.hooks, 1u);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], d.surfaceAddress(copied));
+    EXPECT_EQ(d.dc.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.dc.values[Display::kWinbufSurfaceKind], Display::kBlockSurfaceKind);
     EXPECT_EQ(d.dc.values[Display::kWinLineStride], Display::kBlockLineStride);
     d.frameEnd(true);
@@ -502,6 +548,7 @@ TEST(ScanoutStart, LandscapeFlipsWriteWindowBAndLeaveWindowAToTheVideo)
     ASSERT_TRUE(d.rotationLatched);
     d.uiOnB = true;
     d.windowB.values = d.dc.values;
+    d.windowB.values[Display::kWinbufMemfetchControl] = 0u;
     d.activeB = d.active;
     const auto windowA = d.dc.values;
     const int copied = d.ring.target();
@@ -510,6 +557,7 @@ TEST(ScanoutStart, LandscapeFlipsWriteWindowBAndLeaveWindowAToTheVideo)
     d.flipRequest = 43;
     d.presentEntry(copied);
     EXPECT_EQ(d.windowB.values[Display::kWinbufStartAddr], d.surfaceAddress(copied));
+    EXPECT_EQ(d.windowB.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.windowB.values[Display::kWinbufSurfaceKind], Display::kBlockSurfaceKind);
     EXPECT_EQ(d.windowB.values[Display::kWinLineStride], Display::kBlockLineStride);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], windowA[Display::kWinbufStartAddr]);
@@ -598,6 +646,41 @@ TEST(ScanoutStart, AnUnderflowRunFromASlotIsOneLineAndHoldsNothing)
     d.frameEnd(false);
     EXPECT_EQ(d.underflowRun, 0u);
     EXPECT_TRUE(d.directScanChosen());
+}
+
+TEST(ScanoutStart, MergedPendingSwapHoldsNextFlipInsteadOfSuperseding)
+{
+    Display d;
+    d.layouts[Display::kSlot0 + 1] = d.layouts[Display::kSlot0];
+    d.presentEntry(Display::kSlot0);
+    d.frameEnd(true);
+    d.flipRequest = 50;
+    d.presentEntry(Display::kSlot0 + 1);
+    ASSERT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.entryPendingSeq[Display::kSlot0 + 1], 50u);
+    d.entrySeq[Display::kSlot0 + 1] = 51;
+    d.flipRequest = 52;
+    d.presentEntry(Display::kSlot0);
+    EXPECT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.ring.superseded, Display::kNoBuffer);
+    EXPECT_EQ(d.ring.held, Display::kSlot0);
+    EXPECT_EQ(d.entrySeq[Display::kSlot0], 52u);
+}
+
+TEST(ScanoutStart, PlaneBlocksUiReplaceHoldsNextFlipInsteadOfDualSupersede)
+{
+    Display d;
+    d.layouts[Display::kSlot0 + 1] = d.layouts[Display::kSlot0];
+    d.presentEntry(Display::kSlot0);
+    d.frameEnd(true);
+    d.flipRequest = 60;
+    d.presentEntry(Display::kSlot0 + 1);
+    d.blockUiReplace = true;
+    d.flipRequest = 61;
+    d.presentEntry(Display::kSlot0);
+    EXPECT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.ring.superseded, Display::kNoBuffer);
+    EXPECT_EQ(d.ring.held, Display::kSlot0);
 }
 
 }  // namespace

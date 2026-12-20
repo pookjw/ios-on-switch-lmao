@@ -407,6 +407,8 @@ void switch_host1x_intr_stop()
     gBoundsAppliedGen = gen;
     IOLockUnlock(gBoundsLock);
     wakeups.flush();
+    if (gKick)
+        gKick->disable();
     if (gBounds)
         thread_call_cancel_wait(gBounds);
 }
@@ -415,6 +417,8 @@ void switch_host1x_intr_start()
 {
     if (!gLock)
         return;
+    if (gKick)
+        gKick->enable();
     SwitchHost1xExpired done;
     FenceWakeups wakeups;
     const IOInterruptState ints = IOSimpleLockLockDisableInterrupt(gLock);

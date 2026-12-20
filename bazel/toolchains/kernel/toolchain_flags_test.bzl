@@ -48,7 +48,14 @@ _cxx_debug_auto_var_init_test = _make(
 _cxx_release_test = _make(
     "release",
     expected = ["-fno-lto", "-UBUILT_LTO"],
-    forbidden = ["IOMATCHDEBUG=1", "IOALLOCDEBUG=1", "-DIOMATCHDEBUG=1", "-DIOALLOCDEBUG=1"],
+    forbidden = [
+        "IOMATCHDEBUG=1",
+        "IOALLOCDEBUG=1",
+        "OSALLOCDEBUG=1",
+        "-DIOMATCHDEBUG=1",
+        "-DIOALLOCDEBUG=1",
+        "-DOSALLOCDEBUG=1",
+    ],
     forbidden_prefixes = ["-fsanitize", "-ftrivial-auto-var-init"],
     ubsan = True,
 )
@@ -63,7 +70,16 @@ _bsd_c_release_lto_test = _make(
 _cxx_release_lto_test = _make(
     "release",
     expected = ["-flto=full"],
-    forbidden = ["-fno-lto", "-UBUILT_LTO", "IOMATCHDEBUG=1", "IOALLOCDEBUG=1"],
+    forbidden = [
+        "-fno-lto",
+        "-UBUILT_LTO",
+        "IOMATCHDEBUG=1",
+        "IOALLOCDEBUG=1",
+        "OSALLOCDEBUG=1",
+        "-DIOMATCHDEBUG=1",
+        "-DIOALLOCDEBUG=1",
+        "-DOSALLOCDEBUG=1",
+    ],
     forbidden_prefixes = ["-fsanitize", "-ftrivial-auto-var-init"],
 )
 

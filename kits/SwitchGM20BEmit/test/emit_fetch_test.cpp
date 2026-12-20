@@ -13,13 +13,11 @@
 #include "../../SwitchGM20B/SwitchGM20BTegra.h"
 #include "../SwitchGM20BMacroSlots.h"
 #include "SwitchGM20BMacros.h"
-#include "method_checks.h"
-#include "mme_fermi.h"
-#include "mme_fermi_sim.h"
+#include "mme_sim_harness.h"
 
 namespace {
 
-using Method = std::pair<uint32_t, uint32_t>;
+using switch_gm20b_test::Method;
 
 constexpr uint32_t kSplit = 29, kInstance = 26, kPrimitive = 24;
 constexpr uint32_t kFirst = NVB197_BEGIN_SPLIT_MODE_NORMAL_BEGIN_OPEN_END << kSplit,
@@ -32,19 +30,8 @@ constexpr uint32_t kFirst = NVB197_BEGIN_SPLIT_MODE_NORMAL_BEGIN_OPEN_END << kSp
                            NVB197_BEGIN_PRIMITIVE_ID_UNCHANGED << kPrimitive,
                    kWhole = NVB197_BEGIN_SPLIT_MODE_NORMAL_BEGIN_NORMAL_END << kSplit;
 
-struct Simulation {
-    std::vector<uint32_t> arguments;
-    size_t consumed = 0;
-    switch_gm20b_test::Scratch scratch;
+struct Simulation : switch_gm20b_test::MmeSim {
     uint32_t topology = 0;
-    std::vector<Method> methods;
-
-    static uint32_t load(void *opaque)
-    {
-        auto &s = *static_cast<Simulation *>(opaque);
-        EXPECT_LT(s.consumed, s.arguments.size());
-        return s.consumed < s.arguments.size() ? s.arguments[s.consumed++] : 0;
-    }
 
     static uint32_t state(void *opaque, uint16_t method)
     {
@@ -55,25 +42,6 @@ struct Simulation {
         const bool icb = word == SWITCH_GM20B_SCRATCH_ICB_LOCATION || word == SWITCH_GM20B_SCRATCH_ICB_LENGTH;
         EXPECT_TRUE(icb || (word >= SWITCH_GM20B_SCRATCH_FETCH_FIRST && word < SWITCH_GM20B_SCRATCH_FETCH_END)) << word;
         return s.scratch.method(method);
-    }
-
-    static void emit(void *opaque, uint16_t method, uint32_t value)
-    {
-        switch_gm20b_test::expectMaxwellB(method);
-        const uint32_t load = NVB197_LOAD_CONSTANT_BUFFER(0);
-        static_cast<Simulation *>(opaque)->methods.emplace_back(method >= load && method < load + 64 ? load : method,
-                                                                value);
-    }
-
-    static void barrier(void *)
-    {
-        ADD_FAILURE() << "a fetch macro needs no MME barrier";
-    }
-
-    static uint32_t *dram(void *, uint32_t)
-    {
-        ADD_FAILURE() << "a fetch macro needs no MME memory";
-        return nullptr;
     }
 };
 
@@ -104,12 +72,7 @@ std::vector<Method> run(const uint32_t (&words)[N], uint32_t primitive, const st
     s.scratch[SWITCH_GM20B_SCRATCH_FETCH_BEGIN] = kFirst;
     s.scratch[SWITCH_GM20B_SCRATCH_FETCH_NEXT] = kNext;
     s.scratch[SWITCH_GM20B_SCRATCH_FETCH_CONTINUED] = kContinued;
-    std::vector<mme_fermi_inst> decoded(N);
-    mme_fermi_decode(decoded.data(), words, uint32_t(N));
-    const mme_sim_state_ops ops = {Simulation::load, Simulation::state, Simulation::emit, Simulation::barrier,
-                                   Simulation::dram};
-    mme_fermi_sim_core(uint32_t(N), decoded.data(), &ops, &s);
-    EXPECT_EQ(s.consumed, arguments.size());
+    s.run(words, N, Simulation::state);
     return s.methods;
 }
 

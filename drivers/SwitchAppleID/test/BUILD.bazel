@@ -10,7 +10,11 @@ lint_files()
     out = name + ".cpp",
 ) for name in [
     "SwitchActivation",
+    "SwitchAnisette",
     "SwitchAppleID",
+    "SwitchITunesCloud",
+    "SwitchMescal",
+    "SwitchPushToken",
 ]]
 
 [copy_file(
@@ -20,7 +24,13 @@ lint_files()
 ) for name in [
     "AbsintheBag",
     "SwitchActivation",
+    "SwitchAnisette",
     "SwitchAppleID",
+    "SwitchGrandSlam",
+    "SwitchITunesCloud",
+    "SwitchImageRebind",
+    "SwitchMescal",
+    "SwitchPushToken",
 ]]
 
 [copy_file(
@@ -29,54 +39,104 @@ lint_files()
     out = "host/" + name + ".cpp",
 ) for name in [
     "ActivationTests",
+    "AnisetteTests",
     "AppleIDTests",
+    "ITunesCloudTests",
+    "MescalTests",
+    "PushTokenTests",
 ]]
 
-host_test(
-    name = "activation_test",
-    srcs = [
-        ":ActivationTests",
-        ":SwitchActivation_header",
-        ":SwitchActivation_source",
-    ],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-UNDEBUG",
-    ],
-    defines = ["SWITCH_APPLEID_TEST=1"],
-    gtest_main = False,
-    linkopts = [
-        "-framework",
-        "CoreFoundation",
-        "-framework",
-        "Foundation",
-    ],
-)
+_OBJC_COPTS = [
+    "-x",
+    "objective-c++",
+    "-fobjc-arc",
+    "-UNDEBUG",
+]
 
-host_test(
-    name = "appleid_test",
-    srcs = [
-        ":AbsintheBag_header",
-        ":AppleIDTests",
-        ":SwitchAppleID_header",
-        ":SwitchAppleID_source",
-    ],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-UNDEBUG",
-    ],
+_OBJC_LINKOPTS = [
+    "-framework",
+    "CoreFoundation",
+    "-framework",
+    "Foundation",
+]
+
+_TESTS = [
+    (
+        "activation_test",
+        [
+            ":ActivationTests",
+            ":SwitchActivation_header",
+            ":SwitchActivation_source",
+            ":SwitchImageRebind_header",
+        ],
+        [],
+    ),
+    (
+        "anisette_test",
+        [
+            ":AnisetteTests",
+            ":SwitchAnisette_header",
+            ":SwitchAnisette_source",
+            "//drivers/SwitchFairPlay:SAPClient.h",
+        ],
+        [],
+    ),
+    (
+        "mescal_test",
+        [
+            ":MescalTests",
+            ":SwitchMescal_header",
+            ":SwitchMescal_source",
+            "//drivers/SwitchFairPlay:SAPClient.h",
+        ],
+        [],
+    ),
+    (
+        "itunescloud_test",
+        [
+            ":ITunesCloudTests",
+            ":SwitchITunesCloud_header",
+            ":SwitchITunesCloud_source",
+            "//drivers/SwitchFairPlay:SAPClient.h",
+        ],
+        [],
+    ),
+    (
+        "push_token_test",
+        [
+            ":PushTokenTests",
+            ":SwitchPushToken_header",
+            ":SwitchPushToken_source",
+        ],
+        [],
+    ),
+    (
+        "appleid_test",
+        [
+            ":AbsintheBag_header",
+            ":AppleIDTests",
+            ":SwitchAnisette_header",
+            ":SwitchAppleID_header",
+            ":SwitchAppleID_source",
+            ":SwitchGrandSlam_header",
+            ":SwitchITunesCloud_header",
+            ":SwitchImageRebind_header",
+            ":SwitchMescal_header",
+            ":SwitchPushToken_header",
+        ],
+        [
+            "-framework",
+            "Security",
+        ],
+    ),
+]
+
+[host_test(
+    name = name,
+    srcs = srcs,
+    copts = _OBJC_COPTS,
     defines = ["SWITCH_APPLEID_TEST=1"],
     gtest_main = False,
-    linkopts = [
-        "-framework",
-        "CoreFoundation",
-        "-framework",
-        "Foundation",
-        "-framework",
-        "Security",
-    ],
-)
+    linkopts = _OBJC_LINKOPTS + extra_linkopts,
+    deps = ["//kits/SwitchObjC:headers"],
+) for name, srcs, extra_linkopts in _TESTS]

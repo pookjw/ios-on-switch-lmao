@@ -171,6 +171,17 @@ public:
         wakeLocked();
     }
 
+    // Engine lock held. Unlinks active fences that have not yet started retiring on host1x's work loop and marks
+    // them overdue so drainOverdueAndWaitLocked() can complete them without waiting for hardware that cannot answer.
+    void abortActiveLocked(bool (*removeFence)(switch_host1x_fence *))
+    {
+        for (auto &slot : slots_) {
+            if (slot.active && !slot.overdue && removeFence(&slot.fence))
+                slot.overdue = true;
+        }
+        wakeLocked();
+    }
+
     bool findWatchdogLocked(bool falconError, uint32_t *threshold, uint32_t *seenEpoch, bool *wasOverdue) const
     {
         const SwitchNVENCFlightSlot *oldest = nullptr;

@@ -115,13 +115,19 @@ TEST(SdPoolSource, WorkerExitDrainAndResourceCleanup)
     EXPECT_THAT(drain, Not(HasSubstr("finishFlushWaitersLocked")));
 
     const std::string release = body("void NativeSwitchBlock::releaseResources()");
-    for (const char *needle :
-         {"switch_dma_free(&bounceMemory);", "switch_dma_free(&cmdMemory);", "switch_dma_free(&sinkMemory);",
-          "freeAdma();", "IOFree(trimBits, trimBytes);", "thread_call_free(trimCall);",
-          "thread_call_free(trimSaveCall);", "thread_call_free(filesRemoval);", "IOSimpleLockFree(hwLock);",
-          "IOLockFree(queueLock);", "irqNub->unregisterInterrupt(0);"}) {
+    for (const char *needle : {"switch_dma_free(&bounceMemory);", "switch_dma_free(&cmdMemory);",
+                               "switch_dma_free(&sinkMemory);", "freeAdma();", "IOFree(trimBits, trimBytes);",
+                               "thread_call_free(trimCall);", "thread_call_free(trimSaveCall);",
+                               "thread_call_free(filesRemoval);", "IOSimpleLockFree(hwLock);", "IOLockFree(queueLock);",
+                               "IOLockFree(completeLock);", "stopCompletions();", "irqNub->unregisterInterrupt(0);"}) {
         EXPECT_THAT(release, HasSubstr(needle));
     }
+    EXPECT_LT(Index(release, "stopCompletions();"), Index(release, "releaseRequestPool();"));
+    EXPECT_LT(Index(stop, "stopCompletions();"), Index(stop, "releaseRequestPool();"));
+    EXPECT_THAT(body("void NativeSwitchBlock::suspend()"), HasSubstr("drainCompletions();"));
+    EXPECT_THAT(body("void NativeSwitchBlock::shutdown()"), HasSubstr("drainCompletions();"));
+    const std::string slotDone = body("void NativeSwitchBlock::completeSlot(");
+    EXPECT_LT(Index(slotDone, "slot.inUse = false;"), Index(slotDone, "dispatchCompletion("));
     EXPECT_THAT(body("void NativeSwitchBlock::free()"), HasSubstr("releaseResources();"));
     EXPECT_THAT(body("bool NativeSwitchBlock::setup()"), HasSubstr("self->releaseResources();"));
     EXPECT_THAT(body("const char *NativeSwitchBlock::setupAdma()"), HasSubstr("freeAdma();"));

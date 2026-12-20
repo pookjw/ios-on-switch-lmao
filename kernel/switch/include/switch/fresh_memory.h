@@ -25,3 +25,4 @@ enum switch_iokit_fresh_cache {
 };
 
 IOMemoryDescriptor *switch_iokit_fresh_memory(uint64_t bytes, uint64_t run, switch_iokit_fresh_cache cache, void **cpu);
+bool switch_iokit_is_fresh_memory(const IOMemoryDescriptor *desc);

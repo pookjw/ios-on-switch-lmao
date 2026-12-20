@@ -4,20 +4,10 @@
 
 #include <atomic>
 #include <cerrno>
-#include <cstdarg>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <mutex>
 #include <sys/types.h>
-#include <string>
-#include <vector>
+#include "drivers/SwitchWLAN/test/switch_wlan_common_stubs.h"
 
-using IOReturn = int;
-
-constexpr uint32_t kMillisecondScale = 1000000;
 constexpr uint32_t KEV_VENDOR_APPLE = 1;
 constexpr int IFM_IEEE80211 = 0x80;
 constexpr int IFM_AUTO = 0;
@@ -83,9 +73,6 @@ inline std::vector<PostedEvent> gPostedEvents;
 
 extern "C" int kev_post_msg(struct kev_msg *msg);
 
-class IOService;
-class IOWorkLoop;
-
 struct IOLock {
     std::mutex mu;
 };
@@ -115,34 +102,24 @@ __attribute__((no_thread_safety_analysis)) inline void IOLockUnlock(IOLock *l)
     l->mu.unlock();
 }
 
-inline void *IOMallocData(size_t size)
-{
-    return std::malloc(size);
-}
-
-inline void *IOMallocZeroData(size_t size)
-{
-    return std::calloc(1, size);
-}
-
-inline void IOFreeData(void *ptr, size_t)
-{
-    std::free(ptr);
-}
-
 __attribute__((format(printf, 1, 2))) inline void IOLog(const char *, ...)
 {}
 
 inline uint64_t gNowNs;
+
+inline uint64_t mach_absolute_time()
+{
+    return gNowNs;
+}
 
 inline uint64_t mach_continuous_time()
 {
     return gNowNs;
 }
 
-inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns)
+inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
 {
-    *ns = t;
+    *deadline = gNowNs + static_cast<uint64_t>(interval) * scale;
 }
 
 inline int copyin(user_addr_t src, void *dst, size_t len)

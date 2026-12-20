@@ -37,9 +37,18 @@ void IOLog(const char *format, ...) __printflike(1, 2);
 
 // kern/clock.h, kern/cpu_number.h
 #define NSEC_PER_USEC 1000ull
+#define NSEC_PER_MSEC 1000000ull
 uint64_t mach_absolute_time(void);
 void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+
+static inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime((uint64_t)interval * scale, &delta);
+    *deadline = mach_absolute_time() + delta;
+}
+
 int cpu_number(void);
 
 // machine/machine_routines.h (osfmk/arm/machine_routines.h, kern/kern_types.h)

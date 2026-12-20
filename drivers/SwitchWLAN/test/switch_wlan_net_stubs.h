@@ -5,43 +5,18 @@
 #ifndef SWITCH_TEST_SWITCH_WLAN_NET_STUBS_H
 #define SWITCH_TEST_SWITCH_WLAN_NET_STUBS_H
 #define SWITCH_WLAN_NET_HOST_TEST 1
-#include <cstdarg>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <deque>
 #include <functional>
-#include <string>
-#include <vector>
-
-using UInt8 = uint8_t;
-using UInt16 = uint16_t;
-using UInt32 = uint32_t;
-using UInt64 = uint64_t;
-using SInt32 = int32_t;
-using IOReturn = int;
-using IOOptionBits = uint32_t;
-using errno_t = int;
-using caddr_t = char *;
-using u_int = unsigned int;
-
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002be);
-constexpr IOReturn kIOReturnNoFrames = static_cast<IOReturn>(0xe00002d0);
-constexpr IOReturn kIOReturnNotAttached = static_cast<IOReturn>(0xe00002d9);
+#include "drivers/SwitchWLAN/test/switch_wlan_common_stubs.h"
 
 inline std::vector<std::string> gLog;
 
 __attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
 {
-    char line[512];
     va_list ap;
     va_start(ap, format);
-    vsnprintf(line, sizeof(line), format, ap);
+    swlan_test_append_log(gLog, format, ap);
     va_end(ap);
-    gLog.emplace_back(line);
 }
 
 // The tests are single-threaded: the lock only checks that the driver pairs its calls.
@@ -77,15 +52,6 @@ inline uint64_t mach_absolute_time()
 {
     return 0;
 }
-
-inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns)
-{
-    *ns = t;
-}
-
-class IOService;
-
-class IOWorkLoop {};
 
 // ---- mbufs: a packet is a chain of buffers of kMbufRoom bytes, linked to the next packet by nextpkt ------------------
 struct mbuf {
@@ -324,9 +290,6 @@ inline errno_t ifnet_set_link_quality(ifnet_t ifp, int quality)
 }
 
 // ---- IONetworkingFamily, as SwitchWLANNet.cpp uses it ---------------------------------------------------------------
-class IONetworkMedium;
-class OSData;
-
 class IOEthernetController {
 public:
     struct Report {

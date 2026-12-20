@@ -6,6 +6,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "XusbPadctl.h"
 #include "XusbUtmiPad.h"
@@ -683,9 +684,7 @@ SettleStatus Hardware::advanceSettle(DciSettle &state, bool allowFastPoll)
                     return xr(reg);
                 },
                 [] {
-                    uint64_t ns = 0;
-                    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-                    return ns;
+                    return switch_now_ns();
                 },
                 &seen);
             if (polled == SettleStatus::Pending)

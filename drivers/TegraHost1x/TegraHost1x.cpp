@@ -25,6 +25,7 @@
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
+#include "../../kits/SwitchEngineGate/SwitchSharedPartition.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 
 namespace {
@@ -452,24 +453,36 @@ extern "C" int tegra_host1x_syncpt_cpu_increment(uint32_t id)
 }
 #endif
 
-// Clients have quiesced (their last fences reached) before this. SC7 powers the sync unit and channels down, so the
-// syncpoint values handed out are saved (Linux host1x_syncpt_save) and the channels are stopped.
 extern "C" void tegra_host1x_suspend(void)
 {
     if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != 1)
         return;
-    switch_host1x_errors_stop();
-    if (gIrq)
-        gIrq->disable();
-    switch_host1x_intr_stop();
     IOLockLock(gSubmitLock);
+    if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != 1) {
+        IOLockUnlock(gSubmitLock);
+        return;
+    }
+    SwitchHost1xDisplayStream *cancelled = switch_host1x_channels_stop_locked();
     for (uint32_t id = 0; id < kSyncpts; id++) {
         if (gPool.everOwned(id))
             gSaved[id] = sync(SYNC_SYNCPT + 4 * id);
     }
-    switch_host1x_channels_stop();
     __atomic_store_n(&gState, 2, __ATOMIC_RELEASE);
     IOLockUnlock(gSubmitLock);
+    switch_host1x_channels_finish_stop(cancelled);
+    switch_host1x_errors_stop();
+    if (gIrq)
+        gIrq->disable();
+    switch_host1x_intr_stop();
+    const auto drain = [](OSObject *, void *, void *, void *, void *) -> IOReturn {
+        switch_host1x_errors_drain();
+        switch_host1x_intr_handle();
+        return kIOReturnSuccess;
+    };
+    if (gLoop)
+        (void)gLoop->runAction(drain, nullptr);
+    else
+        (void)drain(nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 // Clock adopted (or enabled) again, the sync unit configured as at boot, the saved syncpoint values written back
@@ -507,52 +520,71 @@ extern "C" void tegra_host1x_resume(void)
     IOLockUnlock(gSubmitLock);
 }
 
-// The sleep agent's hooks (SwitchSuspend calls them in thread context, interrupts on). They live here, in the file
-// that is always built, so they exist whether or not NVDEC is; NVDEC, NVENC, VIC and NVJPG register their quiesce and
-// reload once they are up. Clients quiesce in the reverse order of registration and reload in order.
-// Registration may race (each engine registers from its own bring-up thread), so it is serialised by a lock: the
-// entry is written, then published by a release store of the count the sleep agent reads, so the agent never calls a
-// half-written entry and a fifth client can never write past the table.
 namespace {
-constexpr uint32_t kSleepClients = 4;
-
 struct SleepClient {
-    void (*suspend)(), (*resume)();
-} gSleepClients[kSleepClients];
+    void (*suspend)();
+    void (*resume)();
+} gSleepClients[TEGRA_HOST1X_SLEEP_ENGINE_COUNT];
 
-uint32_t gSleepClientCount;
+bool gSleepClientRegistered[TEGRA_HOST1X_SLEEP_ENGINE_COUNT];
 IOLock *gRegisterLock;
+SwitchSharedPartition gNvjpgPartition;
 }  // namespace
 
-extern "C" void tegra_host1x_set_sleep_client(void (*suspend)(), void (*resume)())
+extern "C" void tegra_host1x_set_sleep_client(enum tegra_host1x_sleep_engine engine, void (*suspend)(),
+                                              void (*resume)())
 {
+    const uint32_t slot = static_cast<uint32_t>(engine);
+    if (slot >= TEGRA_HOST1X_SLEEP_ENGINE_COUNT) {
+        IOLog("TegraHost1x: invalid sleep engine slot %u ignored\n", slot);
+        return;
+    }
     IOLock *lock = lazyLock(&gRegisterLock);
     if (!lock) {
-        IOLog("TegraHost1x: cannot allocate sleep-client registration lock; engine will not reload after sleep\n");
+        IOLog("TegraHost1x: cannot allocate sleep-client registration lock; engine %u will not reload after sleep\n",
+              slot);
         return;
     }
     IOLockLock(lock);
-    const uint32_t i = gSleepClientCount;
-    if (i < kSleepClients) {
-        gSleepClients[i] = {suspend, resume};
-        __atomic_store_n(&gSleepClientCount, i + 1, __ATOMIC_RELEASE);
-    }
+    gSleepClients[slot] = {suspend, resume};
+    __atomic_store_n(&gSleepClientRegistered[slot], suspend != nullptr || resume != nullptr, __ATOMIC_RELEASE);
     IOLockUnlock(lock);
-    if (i >= kSleepClients)
-        IOLog("TegraHost1x: a fifth sleep client was refused (four at most); its engine is not reloaded after sleep\n");
+}
+
+extern "C" void tegra_media_suspend(void)
+{
+    for (uint32_t i = TEGRA_HOST1X_SLEEP_ENGINE_COUNT; i-- > 0;) {
+        if (__atomic_load_n(&gSleepClientRegistered[i], __ATOMIC_ACQUIRE) && gSleepClients[i].suspend)
+            gSleepClients[i].suspend();
+    }
+}
+
+extern "C" void tegra_media_resume(void)
+{
+    for (uint32_t i = 0; i < TEGRA_HOST1X_SLEEP_ENGINE_COUNT; i++) {
+        if (__atomic_load_n(&gSleepClientRegistered[i], __ATOMIC_ACQUIRE) && gSleepClients[i].resume)
+            gSleepClients[i].resume();
+    }
 }
 
 extern "C" void tegra_nvdec_suspend(void)
 {
-    for (uint32_t i = __atomic_load_n(&gSleepClientCount, __ATOMIC_ACQUIRE); i-- > 0;)
-        gSleepClients[i].suspend();
+    tegra_media_suspend();
     tegra_host1x_suspend();
 }
 
 extern "C" void tegra_nvdec_resume(void)
 {
     tegra_host1x_resume();
-    const uint32_t count = __atomic_load_n(&gSleepClientCount, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < count; i++)
-        gSleepClients[i].resume();
+    tegra_media_resume();
+}
+
+extern "C" void tegra_nvjpg_partition_acquire(uint32_t owner)
+{
+    (void)gNvjpgPartition.acquire(owner);
+}
+
+extern "C" bool tegra_nvjpg_partition_release(uint32_t owner)
+{
+    return gNvjpgPartition.release(owner);
 }

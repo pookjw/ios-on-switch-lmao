@@ -489,10 +489,21 @@ TEST_F(Wake, UsbCWakeReasons)
     std::vector<std::string> full;
     for (const char *reason : {"pwrbtn", "usb-c", "usb-c-display", "usb-c-event", "usb", "usb-ss", "joycon-rail", "bt",
                                "wifi", "battery", "rtc", "soc-rtc", "unknown"}) {
-        if (wake_full_in_lpw(reason))
+        if (wake_full_in_lpw(reason, 0))
             full.emplace_back(reason);
     }
-    EXPECT_EQ(full, (std::vector<std::string>{"pwrbtn", "usb-c", "usb-c-display"}));
+    EXPECT_EQ(full, (std::vector<std::string>{"pwrbtn", "usb-c", "usb-c-display", "usb", "usb-ss", "joycon-rail"}));
+    EXPECT_EQ(wake_full_in_lpw("rtc", 1), 1);
+    EXPECT_EQ(wake_full_in_lpw("soc-rtc", 1), 1);
+    EXPECT_EQ(wake_full_in_lpw("rtc", 2), 0);
+    EXPECT_EQ(wake_full_in_lpw("soc-rtc", 2), 0);
+    EXPECT_EQ(wake_full_in_lpw("rtc", 3), 0);
+    for (const char *reason : {"pwrbtn", "soc-rtc", "unknown"})
+        EXPECT_EQ(wake_rtc_overrides(reason, 0), 1) << reason;
+    EXPECT_EQ(wake_rtc_overrides("pwrbtn", 1), 0);
+    EXPECT_EQ(wake_rtc_overrides("soc-rtc", 1), 1);
+    for (const char *reason : {"usb-c", "usb", "usb-ss", "joycon-rail", "bt", "wifi", "battery", "sd-cd"})
+        EXPECT_EQ(wake_rtc_overrides(reason, 0), 0) << reason;
 }
 
 TEST_F(Wake, PdWakeReasonFromTheControllersState)

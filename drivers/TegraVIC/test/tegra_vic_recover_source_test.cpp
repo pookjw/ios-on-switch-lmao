@@ -61,10 +61,15 @@ TEST(VICRecoverWiring, SuspendParksAndDrainsBeforeGateSuspendAndCancelDropsPower
     EXPECT_THAT(Body(vic, "void bringUp(void *, wait_result_t)\n{"), HasSubstr("cleanupBringUp("));
 
     const std::string cancel = SourceText("../TegraVICCancel.cpp");
-    const std::string cancelBody = Body(cancel, "void cancel(thread_call_param_t, thread_call_param_t)\n{");
-    EXPECT_THAT(cancelBody, HasSubstr("switch_vic_power_hold()"));
-    EXPECT_THAT(cancelBody, HasSubstr("switch_vic_power_release()"));
-    EXPECT_LT(cancelBody.find("switch_vic_engine_boot()"), cancelBody.find("switch_vic_power_lock()"));
+    EXPECT_THAT(
+        cancel,
+        HasSubstr("false,\n    switch_vic_power_hold,\n    switch_vic_power_release,\n    switch_vic_power_lock,"));
+    EXPECT_THAT(cancel, HasSubstr("switch_vic_engine_boot,"));
+    const std::string sharedCancel = SourceText("../../../kits/SwitchEngineIO/SwitchEngineCancel.h");
+    const std::string cancelBody = Body(sharedCancel, "void run() const\n    {");
+    EXPECT_THAT(cancelBody, HasSubstr("cfg->powerHold()"));
+    EXPECT_THAT(cancelBody, HasSubstr("cfg->powerRelease()"));
+    EXPECT_LT(cancelBody.find("cfg->engineBoot()"), cancelBody.find("wedgeLock = power ? power : cfg->powerLock()"));
 }
 
 TEST(VICRecoverWiring, UserClientWiresServiceFreeValidatesSelectorsAndBoundsCloseDrain)

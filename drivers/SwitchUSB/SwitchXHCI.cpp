@@ -26,6 +26,7 @@
 #include <os/log.h>
 #endif
 #include "../ArmGIC/SwitchInterrupts.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 OSReturn switch_kernel_classes(void (*initialize)());
@@ -44,17 +45,10 @@ IOLock *gRunningLock;
 
 IOLock *runningLock()
 {
-    IOLock *lock = __atomic_load_n(&gRunningLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(lock != nullptr, 1))
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
+    IOLock *lock = switch_lazy_lock(gRunningLock);
+    if (__builtin_expect(!lock, 0))
         panic("SwitchUSB: no memory for SwitchXHCI running lock");
-    IOLock *none = nullptr;
-    if (__atomic_compare_exchange_n(&gRunningLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return lock;
 }
 }  // namespace
 
@@ -106,6 +100,11 @@ void SwitchXHCI::detachTegraSources()
 
 void SwitchXHCI::releaseTegraResources()
 {
+    if (lostPowerCall) {
+        thread_call_cancel_wait(lostPowerCall);
+        thread_call_free(lostPowerCall);
+        lostPowerCall = nullptr;
+    }
     detachTegraSources();
     OSSafeReleaseNULL(mailbox);
     OSSafeReleaseNULL(mboxReplyTimer);
@@ -164,6 +163,12 @@ bool SwitchXHCI::start(IOService *provider)
         return false;
     }
     mboxReplyTimerAdded = true;
+    lostPowerCall = thread_call_allocate_with_options(&SwitchXHCI::reportLostPower, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                      THREAD_CALL_OPTIONS_ONCE);
+    if (!lostPowerCall) {
+        releaseTegraResources();
+        return false;
+    }
 #if !XNU_12377_121_6
     nameUSBCPort(this);
 #endif
@@ -172,12 +177,6 @@ bool SwitchXHCI::start(IOService *provider)
         return false;
     }
     mailbox->enable();
-    // For powerStateWillChangeTo's system wake. 24B119's AppleUSBHostController registers too (it reads the root
-    // domain's changes in its own powerStateWillChangeTo); IOServicePM keeps one entry per driver.
-    if (getPMRootDomain()) {
-        getPMRootDomain()->registerInterestedDriver(this);
-        pmRegistered = true;
-    }
     // xhci-tegra.c tegra_xusb_probe_finish: firmware messages on (USBCMD.EU3S is regWrite32's).
     if (!enableMessages())
         IOLog("SwitchUSB: XUSB falcon did not take MSG_ENABLED\n");
@@ -216,11 +215,9 @@ void SwitchXHCI::stop(IOService *provider)
             },
             this);
     }
+    if (lostPowerCall)
+        thread_call_cancel_wait(lostPowerCall);
     detachTegraSources();
-    if (pmRegistered && getPMRootDomain()) {
-        getPMRootDomain()->deRegisterInterestedDriver(this);
-        pmRegistered = false;
-    }
     AppleUSBXHCI::stop(provider);
 }
 

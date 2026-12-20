@@ -1,5 +1,4 @@
 import json
-import subprocess
 import tempfile
 import time
 import unittest
@@ -20,7 +19,7 @@ SWITCH_GUARD_PATCHES = (
 
 class ReclaimMpuCPU(unittest.TestCase):
     def test_reclaim_succeeds_under_stock_cortex_r4_mpu(self):
-        qemu, nm = switch_tool('qemu-system-arm'), switch_tool('arm-none-eabi-nm')
+        qemu = switch_tool('qemu-system-arm')
         source = Path(__file__).resolve().parent
         stock = (source.parent / 'brcm/brcmfmac4356A3-pcie.bin').read_bytes()
         patched = bytearray(stock)
@@ -30,11 +29,7 @@ class ReclaimMpuCPU(unittest.TestCase):
             patched[off : off + 4] = replacement
 
         elf = source / 'reclaim_mpu_cpu.elf'
-        symbols = {}
-        for line in subprocess.check_output([nm, str(elf)], text=True).splitlines():
-            fields = line.split()
-            if len(fields) == 3:
-                symbols[fields[2]] = int(fields[0], 16)
+        symbols = switch_cpu.switch_nm_symbols(elf)
 
         with tempfile.TemporaryDirectory(prefix='switch-a3-mpu-', dir='/private/tmp') as directory:
             path = Path(directory)

@@ -8,7 +8,7 @@
 #include "SwitchWLANAddrMonitor.h"
 #include "SwitchWLANApple80211.h"
 #include "SwitchWLANNet.h"
-#include "SwitchWLANWorkSignal.h"
+#include "../../kits/SwitchLock/SwitchWorkSignal.h"
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs external linkage
 class SwitchNetLoopOwner : public OSObject {
@@ -632,34 +632,37 @@ void register_awdl_net_handler(void (*fn)(void *), void *ctx)
     __atomic_store_n(&gAwdlNetHandler, fn, __ATOMIC_RELEASE);
 }
 
+namespace {
+
+bool triggerNetBit(uint32_t bit)
+{
+    NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE);
+    if (!s)
+        return false;
+    s->signal->trigger(bit);
+    return true;
+}
+
+}  // namespace
+
 void signal_awdl_net()
 {
-    if (NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE))
-        s->signal->trigger(kNetBitAwdlNet);
+    (void)triggerNetBit(kNetBitAwdlNet);
 }
 
 bool signal_en0_events()
 {
-    NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE);
-    if (!s)
-        return false;
-    s->signal->trigger(kNetBitEn0Events);
-    return true;
+    return triggerNetBit(kNetBitEn0Events);
 }
 
 bool signal_en0_rx()
 {
-    NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE);
-    if (!s)
-        return false;
-    s->signal->trigger(kNetBitEn0Rx);
-    return true;
+    return triggerNetBit(kNetBitEn0Rx);
 }
 
 void signal_addr_sync()
 {
-    if (NetLoopState *s = __atomic_load_n(&gNetState, __ATOMIC_ACQUIRE))
-        s->signal->trigger(kNetBitAddrSync);
+    (void)triggerNetBit(kNetBitAddrSync);
 }
 
 void schedule_cached_scan(uint32_t delay_ms)

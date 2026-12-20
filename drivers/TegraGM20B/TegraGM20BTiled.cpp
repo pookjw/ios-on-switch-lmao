@@ -21,6 +21,11 @@
 #include "SwitchGpuSmmu.h"
 #include "SwitchGpuSurfaceComp.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
+
+extern "C" __attribute__((weak)) int switch_gpu_cde_on(void)
+{
+	return 0;
+}
 #if TGM_STATS
 #include <os/log.h>
 extern "C" void proc_selfname(char *buf, int size);
@@ -186,7 +191,13 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 		return PitchSampledFirst;
 	if (surfaceForbidden(c))
 		return PitchSampledFirst;
-	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c))
+	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c) || tgm_coh_pitch_mapped(c))
+		return PitchShared;
+	const struct switch_gpu_backing *backing = tgm_coh_backing(c);
+	// Paired with SwitchDirectSlots' SEQ_CST fence between scanout hold and layout hold so a surface already
+	// mapped for pitch scanout is never tiled in place.
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (backing && switch_gpu_backing_scanned(backing))
 		return PitchShared;
 	const tgm_relayout_pages pages = tgm_coh_pages(c);
 	const uint64_t bytes = static_cast<uint64_t>(pages.npages) << 12;
@@ -197,13 +208,15 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 	    static_cast<uint64_t>(bytesPerRow) * height > bytes)
 		return PitchShape;
 	t.bytes_per_row = bytesPerRow;
-	const struct switch_gpu_backing *backing = tgm_coh_backing(c);
-	const int scanned = backing ? switch_gpu_backing_scanned(backing) : 0;
+	const int scanned = 0;
 	const int smmuReady = switch_gpu_smmu_ready();
+	const int cdeReady = switch_gpu_cde_on ? switch_gpu_cde_on() : 0;
 	uint32_t compKind =
 		compress && writes
-			? switch_gpu_surface_comp_kind(width, height, bpp, bytes, t.layout.bytes,
-						       scanned, tgm_coh_compressible(c), smmuReady)
+			? switch_gpu_surface_comp_kind_cde(width, height, bpp, bytes,
+							   t.layout.bytes, scanned,
+							   tgm_coh_compressible(c), smmuReady,
+							   cdeReady)
 			: 0u;
 	if (compKind) {
 		// Publish pendingKind before re-checking scanout_holds (paired with display slots'
@@ -284,8 +297,9 @@ int askLayout(struct tgm_coh *c, uint32_t width, uint32_t height, uint32_t bpp,
 			const tgm_relayout_pages pages = tgm_coh_pages(c);
 			__atomic_add_fetch(&gTiledLive, 1, __ATOMIC_ACQ_REL);
 			tgm_coh_tiled_index_add(c);
-			// Mark and publish before disconnecting PTEs so any concurrent fault sees the tiled state.
+			// Mark and publish before disconnecting PTEs so any concurrent fault or wire sees the tiled state.
 			tgm_tiled_mark_pages(pages.pas, pages.npages);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			tgm_cpu_disconnect_pages(pages.pas, pages.npages);
 		}
 		note(d, tgm_coh_surface_id(c), width, height, bpp, 8u << t->layout.y_log2);
@@ -402,6 +416,32 @@ extern "C" int tgm_tiled_untile_requested(struct tgm_coh *c, uint32_t caller_ref
 			forbidSurface(c);
 		}
 	}
+	tgm_coh_unlock(c);
+	return ret;
+}
+
+extern "C" int tgm_tiled_untile_for_pitch(struct tgm_coh *c, uint32_t caller_refs)
+{
+	if (!c)
+		return 0;
+	tgm_coh_lock(c);
+	tgm_tiled *t = __atomic_load_n(tgm_coh_tiled(c), __ATOMIC_ACQUIRE);
+	int ret = 0;
+	if (t && t->tiled) {
+		if (tgm_coh_untile_ready(c, caller_refs)) {
+			ret = untileLocked(c, t);
+			if (!ret) {
+				t->noRetile = 1;
+				__atomic_store_n(&t->untileRequested, 0, __ATOMIC_RELEASE);
+				forbidSurface(c);
+			}
+		} else {
+			__atomic_store_n(&t->untileRequested, 1, __ATOMIC_RELEASE);
+			ret = -16;
+		}
+	}
+	if (!ret)
+		tgm_coh_mark_pitch_mapped(c);
 	tgm_coh_unlock(c);
 	return ret;
 }

@@ -24,11 +24,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 void consume(LibraryCompiler &compiler, id<MTLDevice> device, id<MTLFunction> function, NSArray *linked = nil,
              bool stageInput = false)
 {

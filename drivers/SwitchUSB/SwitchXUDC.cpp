@@ -7,6 +7,7 @@
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "SwitchUSB.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 OSReturn switch_kernel_classes(void (*initialize)());
@@ -16,22 +17,15 @@ void switchxudc_static_init(void) __asm__("__GLOBAL__sub_I_SwitchXUDC.cpp");
 OSDefineMetaClassAndStructors(SwitchXUDC, IOUSBDeviceController) SwitchXUDC *SwitchXUDC::running;
 
 namespace {
-bool gHostVbus, gLaneReady;  // switchxudc_set_vbus
+bool gHostVbus;  // switchxudc_set_vbus
 IOLock *gRunningLock;
 
 IOLock *runningLock()
 {
-    IOLock *lock = __atomic_load_n(&gRunningLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(lock != nullptr, 1))
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
+    IOLock *lock = switch_lazy_lock(gRunningLock);
+    if (__builtin_expect(!lock, 0))
         panic("SwitchUSB: no memory for SwitchXUDC running lock");
-    IOLock *none = nullptr;
-    if (__atomic_compare_exchange_n(&gRunningLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return lock;
 }
 }  // namespace
 
@@ -67,7 +61,7 @@ void SwitchXUDC::clearRunning(SwitchXUDC *controller)
 bool SwitchXUDC::begin(IOService *provider, char *why, size_t whySize)
 {
     stage = Stage::Idle;
-    speed = kSpeedNone;
+    __atomic_store_n(&speed, kSpeedNone, __ATOMIC_RELEASE);
     if (!hw.map()) {
         snprintf(why, whySize, "MMIO map failed");
         return false;
@@ -236,42 +230,76 @@ void SwitchXUDC::attachInterrupt()
     interrupt->enable();
 }
 
+// Called from maxCapabilityForDomainState on the IOPM thread without the work loop gate.
+bool SwitchXUDC::cableAttached() const
+{
+    return __atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE) && !__atomic_load_n(&hostOwnsPort, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&asleep, __ATOMIC_ACQUIRE) && !__atomic_load_n(&lostToSleep, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE);
+}
+
+// On 24B119 IOUSBDeviceController owns a 5-state IOPM power plane where kPowerStateOn (4) sets kIOPMPreventIdleSleep
+// and drives handleUSBCableConnect/Disconnect; 21H461 has no power plane and expects direct cable callbacks.
+void SwitchXUDC::syncCableState()
+{
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&asleep, __ATOMIC_ACQUIRE))
+        return;
+    const bool attached = cableAttached();
+#if XNU_12377_121_6
+    constexpr unsigned long kPowerStateOff = 0;
+    constexpr unsigned long kPowerStateOn = 4;
+    if (changePowerStateTo(attached ? kPowerStateOn : kPowerStateOff) != kIOReturnSuccess)
+        return;
+    if (!controlRequest())
+        return;
+    if (attached && !wantBus && getPowerState() == kPowerStateOn) {
+        (void)handleUSBCableConnect();
+    } else if (!attached && wantBus && getPowerState() == kPowerStateOff) {
+        (void)handleUSBCableDisconnect();
+    }
+#else
+    if (!controlRequest())
+        return;
+    if (attached && !wantBus) {
+        (void)handleUSBCableConnect();
+    } else if (!attached && wantBus) {
+        (void)handleUSBCableDisconnect();
+    }
+#endif
+}
+
 void SwitchXUDC::goOnBus(bool on)
 {
     (void)endReturn();
     wantBus = on;
-    if (hostOwnsPort) {  // the host has the pad: remember the wish
+    if (__atomic_load_n(&hostOwnsPort, __ATOMIC_ACQUIRE))
         return;
-    }
     setBus(on);
 }
 
-// The pad changes hands. To the host: off the bus as a cable pull would be, the family's wish kept. Back: on the bus
-// again if the family wants it.
 IOReturn SwitchXUDC::portOwner(bool host)
 {
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
         return kIOReturnAborted;
-    if (host == hostOwnsPort)
+    if (host == __atomic_load_n(&hostOwnsPort, __ATOMIC_ACQUIRE))
         return kIOReturnSuccess;
     if (host) {
-        wantBus = endReturn() || wantBus || onBus;
+        (void)endReturn();
+        __atomic_store_n(&hostOwnsPort, true, __ATOMIC_RELEASE);
         setBus(false);
-        hostOwnsPort = true;
+        syncCableState();
     } else {
-        hostOwnsPort = false;
-        if (wantBus)
+        __atomic_store_n(&hostOwnsPort, false, __ATOMIC_RELEASE);
+        syncCableState();
+        if (wantBus && !onBus && cableAttached())
             setBus(true);
     }
     return kIOReturnSuccess;
 }
 
-// The VBUS a host gives the port (SwitchUSB.cpp from SwitchPD's attach and detach), kept for a controller that is
-// not running or not on the bus yet.
-extern "C" void switchxudc_set_vbus(bool present, bool laneReady)
+extern "C" void switchxudc_set_vbus(bool present)
 {
     __atomic_store_n(&gHostVbus, present, __ATOMIC_RELEASE);
-    __atomic_store_n(&gLaneReady, laneReady, __ATOMIC_RELEASE);
     SwitchXUDC *controller = SwitchXUDC::retainRunning();
     if (controller) {
         controller->getWorkLoop()->runAction(
@@ -286,13 +314,14 @@ extern "C" void switchxudc_set_vbus(bool present, bool laneReady)
 
 void SwitchXUDC::vbusChanged()
 {
-    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&asleep, __ATOMIC_ACQUIRE))
         return;
-    if (!hostOwnsPort && !asleep && !returning)
-        setBus(wantBus && __atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE) &&
-               __atomic_load_n(&gLaneReady, __ATOMIC_ACQUIRE));
+    const bool attached = cableAttached();
+    if (!__atomic_load_n(&hostOwnsPort, __ATOMIC_ACQUIRE) && !returning)
+        setBus(wantBus && attached);
     if (onBus)
-        hw.setVbus(__atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE));
+        hw.setVbus(attached);
+    syncCableState();
 }
 
 extern "C" void switchxudc_set_host_owns_port(bool host)
@@ -317,26 +346,34 @@ IOReturn SwitchXUDC::systemSleep(bool entering)
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
         return kIOReturnAborted;
     if (entering) {
-        if (asleep)
+        if (__atomic_load_n(&asleep, __ATOMIC_ACQUIRE))
             return kIOReturnSuccess;
-        asleep = true;
-        __atomic_store_n(&gLaneReady, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&asleep, true, __ATOMIC_RELEASE);
         const bool returned = endReturn();
-        busAfterSleep = wantBus || onBus || returned;
-        if (!hostOwnsPort)
+        wantBus = wantBus || onBus || returned;
+        if (!__atomic_load_n(&hostOwnsPort, __ATOMIC_ACQUIRE))
             setBus(false);
+        setHostPresent(false);
         abortSettles();
         if (interrupt)
             interrupt->disable();
+        if (idleHoldCall)
+            thread_call_cancel_wait(idleHoldCall);
+        if (idleHold) {
+            if (IOPMrootDomain *root = getPMRootDomain())
+                root->releasePMAssertion(idleHold);
+            idleHold = 0;
+        }
         return kIOReturnSuccess;
     }
-    if (!asleep)
+    if (!__atomic_load_n(&asleep, __ATOMIC_ACQUIRE))
         return kIOReturnSuccess;
-    asleep = false;
+    __atomic_store_n(&asleep, false, __ATOMIC_RELEASE);
     char why[160] = "";
     if (!hw.powerOn(why, sizeof(why))) {
-        lostToSleep = true;
+        __atomic_store_n(&lostToSleep, true, __ATOMIC_RELEASE);
         IOLog("SwitchUSB: device mode off after sleep: %s\n", why);
+        syncCableState();
         return kIOReturnSuccess;
     }
     for (uint32_t dci = 2; dci < kMaxDci; ++dci) {
@@ -347,12 +384,9 @@ IOReturn SwitchXUDC::systemSleep(bool entering)
     }
     if (interrupt)
         interrupt->enable();
-    wantBus = busAfterSleep;
-    if (hostOwnsPort) {
-        wantBus = busAfterSleep;
-    } else if (busAfterSleep) {
+    if (!__atomic_load_n(&hostOwnsPort, __ATOMIC_ACQUIRE) && wantBus && cableAttached())
         setBus(true);
-    }
+    syncCableState();
     return kIOReturnSuccess;
 }
 
@@ -403,7 +437,7 @@ void SwitchXUDC::emergencyDisconnect(const char *reason)
     onBus = false;
     abortSettles();
     hw.disconnect();
-    speed = kSpeedNone;
+    __atomic_store_n(&speed, kSpeedNone, __ATOMIC_RELEASE);
     suspended = false;
     setHostPresent(false);
     dropAllAfterDisconnect();
@@ -413,8 +447,7 @@ void SwitchXUDC::setBus(bool on)
 {
     if (on == onBus)
         return;
-    if (on && (lostToSleep || asleep || __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
-               !__atomic_load_n(&gHostVbus, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gLaneReady, __ATOMIC_ACQUIRE)))
+    if (on && !cableAttached())
         return;
     if (on) {
         abortSettles();
@@ -437,7 +470,7 @@ void SwitchXUDC::setBus(bool on)
     abortSettles();
     hw.disconnect();
     dropAllAfterDisconnect();
-    speed = kSpeedNone;
+    __atomic_store_n(&speed, kSpeedNone, __ATOMIC_RELEASE);
     suspended = false;
     setHostPresent(false);
 }
@@ -453,7 +486,7 @@ void SwitchXUDC::setHostPresent(bool present)
     hostPresent = present;
     if (__atomic_exchange_n(&idleWanted, present, __ATOMIC_ACQ_REL) == present)
         return;
-    if (idleHoldCall && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+    if (idleHoldCall && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && !__atomic_load_n(&asleep, __ATOMIC_ACQUIRE))
         thread_call_enter(idleHoldCall);
 }
 
@@ -464,8 +497,9 @@ void SwitchXUDC::applyIdleHold(thread_call_param_t owner, thread_call_param_t)
     if (!root)
         return;
     for (;;) {
-        const bool want =
-            __atomic_load_n(&self->idleWanted, __ATOMIC_ACQUIRE) && !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE);
+        const bool want = __atomic_load_n(&self->idleWanted, __ATOMIC_ACQUIRE) &&
+                          !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) &&
+                          !__atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE);
         if (want == (self->idleHold != 0))
             return;
         if (want) {
@@ -705,6 +739,12 @@ bool switchxudc_start(IOService *provider, char *why, size_t whySize)
         return false;
     }
     SwitchXUDC::setRunning(controller);
+    controller->getWorkLoop()->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) {
+            static_cast<SwitchXUDC *>(owner)->vbusChanged();
+            return kIOReturnSuccess;
+        },
+        controller);
     controller->release();  // the registry holds it
     return true;
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwitchUPHY.h"
 #include <IOKit/IOLib.h>
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 IOLock *gLock;
@@ -10,20 +11,10 @@ bool gReady;
 
 IOLock *lock()
 {
-    IOLock *have = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(have != nullptr, 1))
-        return have;
-    IOLock *made = IOLockAlloc();
-    if (!made) {
-        have = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-        if (have)
-            return have;
+    IOLock *lock = switch_lazy_lock(gLock);
+    if (__builtin_expect(!lock, 0))
         panic("SwitchUPHY: no memory for lock");
-    }
-    if (__atomic_compare_exchange_n(&gLock, &have, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return made;
-    IOLockFree(made);
-    return have;
+    return lock;
 }
 }  // namespace
 

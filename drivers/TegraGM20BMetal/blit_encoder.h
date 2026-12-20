@@ -13,6 +13,7 @@ namespace gm20b {
 class CommandBuffer;
 class Device;
 struct CopySurface;
+struct GlassScaleDecision;
 
 // Copy-engine work between passes (MAXWELL_DMA_COPY_A, as NVK's nouveau_copy_rect does it for pitch memory)
 class BlitEncoder {
@@ -36,6 +37,7 @@ public:
                     uint32_t height, uint32_t fmt2d);
     // [x0, x1) x [y0, y1) of `t` set to `word` by the 2D engine's solid rectangle (rule clear.twod, twod_fill.h)
     void fillTwod(const Texture &t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t word);
+    void downsampleBackdropTwod(const Texture &src, const Texture &dst, const GlassScaleDecision &decision);
     // `lines` rows of `width` pixels of `bpp` bytes, from `src` (row stride srcPitch) to `dst` (dstPitch) (vkCmdCopyImage and the
     // buffer<->image copies of linear images)
     void copyRect(uint64_t src, uint32_t srcPitch, uint64_t dst, uint32_t dstPitch, uint32_t width, uint32_t lines,

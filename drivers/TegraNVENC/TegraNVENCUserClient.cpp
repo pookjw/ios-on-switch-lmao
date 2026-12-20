@@ -25,30 +25,15 @@
 #include "TegraNVENCDirect.h"
 #include "TegraNVENCPitchPlan.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineBufferTable.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineErrno.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineUserClient.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 
 namespace {
 constexpr uint32_t kMaxBuffers = 64, kMaxConnections = 16, kOutputHistory = 16;
 constexpr uint64_t kMaxBufferBytes = 32ULL << 20;
 volatile uint32_t gConnections;
-
-IOReturn ioreturn(int err)
-{
-    switch (err) {
-    case 0:
-        return kIOReturnSuccess;
-    case -12:
-        return kIOReturnNoMemory;
-    case -22:
-        return kIOReturnBadArgument;
-    case -60:
-        return kIOReturnTimeout;
-    case -19:
-        return kIOReturnNotReady;
-    default:
-        return kIOReturnError;
-    }
-}
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
@@ -62,16 +47,13 @@ class AppleAVE2UserClient : public IOUserClient {
         IOMemoryMap *map;  // the buffer in the task that allocated it
     };
 
-    struct SnapshotEntry {
-        uint32_t handle;
-        TegraNVENCBlock block;
-    };
+    using BufferTable = SwitchEngineBufferTable<Buffer, TegraNVENCBlock, kMaxBuffers, TEGRA_NVENC_DIRECT_HANDLE>;
+    using Snapshot = SwitchEngineSubmitSnapshot<TegraNVENCBlock, kMaxBuffers>;
 
     struct SubmitScratch {
         TegraNVENCSubmit submit;  // single-owner while submitting_ is true
         TegraNVENCSubmit direct;  // single-owner while submitting_ is true
-        SnapshotEntry blocks[kMaxBuffers];
-        uint32_t blockCount;
+        Snapshot snapshot;
     };
 
     struct OutputRecord {
@@ -86,15 +68,12 @@ class AppleAVE2UserClient : public IOUserClient {
     SubmitScratch *scratch_ = nullptr;
     OutputRecord outputs_[kOutputHistory] = {};
     uint32_t outputCursor_ = 0;
-    Buffer buffers_[kMaxBuffers] = {};
+    BufferTable buffers_ = {};
     TegraNVENCBlock pitchScratch_ = {};
-    uint32_t nextHandle_ = 1, lastFence_ = 0, submitWaiters_ = 0;
+    uint32_t lastFence_ = 0, submitWaiters_ = 0;
     bool submitted_ = false, counted_ = false, submitting_ = false, closing_ = false;
 
-    Buffer *find(uint32_t handle);
     OutputRecord *findOutputLocked(uint32_t fence);
-    bool inActiveSubmitLocked(const switch_gpu_backing *backing) const;
-    void snapshotHandleLocked(uint32_t handle);
     void snapshotSubmitLocked();
     static bool quiesceFence(bool submitted, uint32_t fence);
     bool quiesce() const;
@@ -147,16 +126,7 @@ public:
 
 OSDefineMetaClassAndStructors(AppleAVE2UserClient, IOUserClient)
 
-    AppleAVE2UserClient::Buffer *AppleAVE2UserClient::find(uint32_t handle)
-{
-    for (uint32_t i = 0; handle && i < kMaxBuffers; i++) {
-        if (buffers_[i].handle == handle)
-            return &buffers_[i];
-    }
-    return nullptr;
-}
-
-AppleAVE2UserClient::OutputRecord *AppleAVE2UserClient::findOutputLocked(uint32_t fence)
+    AppleAVE2UserClient::OutputRecord *AppleAVE2UserClient::findOutputLocked(uint32_t fence)
 {
     for (OutputRecord &rec : outputs_) {
         if (rec.valid && rec.fence == fence)
@@ -165,54 +135,15 @@ AppleAVE2UserClient::OutputRecord *AppleAVE2UserClient::findOutputLocked(uint32_
     return nullptr;
 }
 
-bool AppleAVE2UserClient::inActiveSubmitLocked(const switch_gpu_backing *backing) const
-{
-    for (uint32_t i = 0; i < scratch_->blockCount; ++i) {
-        if (scratch_->blocks[i].block.backing == backing)
-            return true;
-    }
-    return false;
-}
-
-void AppleAVE2UserClient::snapshotHandleLocked(uint32_t handle)
-{
-    if (!handle)
-        return;
-    for (uint32_t i = 0; i < scratch_->blockCount; ++i) {
-        if (scratch_->blocks[i].handle == handle)
-            return;
-    }
-    const Buffer *b = find(handle);
-    if (!b || scratch_->blockCount >= kMaxBuffers)
-        return;
-    if (b->block.backing)
-        switch_gpu_backing_retain(b->block.backing);
-    scratch_->blocks[scratch_->blockCount++] = {handle, b->block};
-}
-
 void AppleAVE2UserClient::snapshotSubmitLocked()
 {
-    scratch_->blockCount = 0;
-    const uint32_t entries = scratch_->submit.entry_count <= TEGRA_NVENC_MAX_ENTRIES ? scratch_->submit.entry_count : 0;
-    for (uint32_t i = 0; i < entries; ++i) {
-        if (scratch_->submit.entries[i].kind == TEGRA_NVENC_ENTRY_RELOC)
-            snapshotHandleLocked(scratch_->submit.entries[i].value);
-    }
-    const uint32_t cleans = scratch_->submit.clean_count <= TEGRA_NVENC_MAX_RANGES ? scratch_->submit.clean_count : 0;
-    for (uint32_t i = 0; i < cleans; ++i)
-        snapshotHandleLocked(scratch_->submit.clean[i].handle);
+    switch_engine_snapshot_submit(scratch_->snapshot, buffers_, scratch_->submit, TEGRA_NVENC_MAX_ENTRIES,
+                                  TEGRA_NVENC_ENTRY_RELOC, TEGRA_NVENC_MAX_RANGES, switch_gpu_backing_retain);
 }
 
 bool AppleAVE2UserClient::resolveSnapshot(void *context, uint32_t handle, TegraNVENCBlock *block)
 {
-    const auto *client = static_cast<const AppleAVE2UserClient *>(context);
-    for (uint32_t i = 0; handle && i < client->scratch_->blockCount; ++i) {
-        if (client->scratch_->blocks[i].handle == handle) {
-            *block = client->scratch_->blocks[i].block;
-            return true;
-        }
-    }
-    return false;
+    return static_cast<const AppleAVE2UserClient *>(context)->scratch_->snapshot.resolve(handle, block);
 }
 
 struct DirectContext {
@@ -317,33 +248,21 @@ int AppleAVE2UserClient::submitDirect(const TegraNVENCSubmit *submit, const Swit
 
 bool AppleAVE2UserClient::quiesceFence(bool submitted, uint32_t fence)
 {
-    if (!submitted)
-        return true;
-    const int ret = tegra_nvenc_wait(fence);
-    return ret == 0 || ret == -5 || tegra_nvenc_wedged();
+    return switch_engine_quiesce_fence(submitted, fence, tegra_nvenc_wait, tegra_nvenc_wedged);
 }
 
 // The connection's jobs are done, or were cancelled (-5: the engine was reset and its memory client flushed before the
 // failure was published), or the engine is wedged: parked, it touches no memory until a later job powers it on.
 bool AppleAVE2UserClient::quiesce() const
 {
-    if (!submitted_)
-        return true;
-    const int ret = tegra_nvenc_wait(lastFence_);
-    return ret == 0 || ret == -5 || tegra_nvenc_wedged();
+    return switch_engine_quiesce_fence(submitted_, lastFence_, tegra_nvenc_wait, tegra_nvenc_wedged);
 }
 
 // The client's mappings of the buffer are revoked before its pages can go to anyone else. A buffer a wedged job may
 // still write stays wired and mapped in NVENC's address space for good.
 void AppleAVE2UserClient::drop(Buffer *b, bool returnMemory)
 {
-    if (b->map) {
-        b->map->unmap();
-        b->map->release();
-    }
-    if (returnMemory)
-        tegra_nvenc_buffer_free(&b->block);
-    *b = {};
+    BufferTable::drop(b, returnMemory, tegra_nvenc_buffer_free);
 }
 
 IOReturn AppleAVE2UserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
@@ -365,11 +284,7 @@ IOReturn AppleAVE2UserClient::clientClose()
     closing_ = true;
     if (submitWaiters_)
         IOLockWakeup(lock_, &submitting_, false);
-    while (submitting_) {
-        ++submitWaiters_;
-        IOLockSleep(lock_, &submitting_, THREAD_UNINT);
-        --submitWaiters_;
-    }
+    switch_engine_wait_submitting_locked(lock_, submitting_, submitWaiters_);
     const bool submitted = submitted_;
     const uint32_t fence = lastFence_;
     IOLockUnlock(lock_);
@@ -377,10 +292,7 @@ IOReturn AppleAVE2UserClient::clientClose()
     if (!idle)
         IOLog("TegraNVENC: a closing client's job never finished; its buffers stay wired\n");
     IOLockLock(lock_);
-    for (Buffer &b : buffers_) {
-        if (b.handle)
-            drop(&b, idle);
-    }
+    buffers_.dropAll(idle, tegra_nvenc_buffer_free);
     if (idle && pitchScratch_.iova)
         tegra_nvenc_buffer_free(&pitchScratch_);
     IOLockUnlock(lock_);
@@ -392,10 +304,7 @@ void AppleAVE2UserClient::free()
 {
     if (lock_) {
         const bool idle = quiesce();
-        for (Buffer &b : buffers_) {
-            if (b.handle)
-                drop(&b, idle);
-        }
+        buffers_.dropAll(idle, tegra_nvenc_buffer_free);
         if (idle && pitchScratch_.iova)
             tegra_nvenc_buffer_free(&pitchScratch_);
         IOLockFree(lock_);
@@ -431,7 +340,7 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
     if (!ret)
         ret = tegra_nvenc_input_failure(w->fence);
     if (ret)
-        return ioreturn(ret);
+        return switch_errno_to_ioreturn(ret);
 
     struct InvalSpan {
         uint8_t *va;
@@ -458,7 +367,7 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
     OutputRecord *rec = findOutputLocked(w->fence);
     for (uint32_t i = 0; i < w->invalidate_count; i++) {
         const TegraNVENCRange *r = &w->invalidate[i];
-        const Buffer *b = find(r->handle);
+        const Buffer *b = buffers_.find(r->handle);
         if (!b || static_cast<uint64_t>(r->offset) + r->length > b->block.size) {
             result = kIOReturnBadArgument;
             break;
@@ -472,8 +381,8 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
             statusCovered = true;
     }
     if (!result && rec && !rec->invalidated) {
-        const Buffer *statusBuf = find(rec->spec.statusHandle);
-        const Buffer *bitsBuf = find(rec->spec.bitsHandle);
+        const Buffer *statusBuf = buffers_.find(rec->spec.statusHandle);
+        const Buffer *bitsBuf = buffers_.find(rec->spec.bitsHandle);
         if (statusBuf && statusBuf->block.size >= sizeof(nvenc_pic_stat_s) &&
             rec->spec.statusOffset <= statusBuf->block.size - sizeof(nvenc_pic_stat_s) && bitsBuf &&
             bitsBuf->block.size >= rec->spec.bitsLimit &&
@@ -523,109 +432,19 @@ IOReturn AppleAVE2UserClient::waitMethod(const void *in, uint32_t inSize, uint32
 
 IOReturn AppleAVE2UserClient::bufferAllocMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize)
 {
-    if (inSize != sizeof(TegraNVENCBufferAlloc) || *outSize < sizeof(TegraNVENCBufferReply) || !out)
-        return kIOReturnBadArgument;
-    TegraNVENCBufferAlloc request;
-    memcpy(&request, in, sizeof(request));
-    if (!request.size || request.size > kMaxBufferBytes)
-        return kIOReturnBadArgument;
-    IOLockLock(lock_);
-    if (closing_) {
-        IOLockUnlock(lock_);
-        return kIOReturnNotOpen;
-    }
-    bool hasRoom = false;
-    for (uint32_t i = 0; i < kMaxBuffers; i++) {
-        if (!buffers_[i].handle) {
-            hasRoom = true;
-            break;
-        }
-    }
-    IOLockUnlock(lock_);
-    if (!hasRoom)
-        return kIOReturnNoResources;
-
-    Buffer created = {};
-    const IOReturn allocRet = ioreturn(tegra_nvenc_buffer_alloc(request.size, &created.block));
-    if (allocRet)
-        return allocRet;
-    created.map =
-        created.block.pages.memory->createMappingInTask(current_task(), 0, kIOMapAnywhere | kIOMapDefaultCache);
-    if (!created.map) {
-        tegra_nvenc_buffer_free(&created.block);
-        return kIOReturnNoMemory;
-    }
-
-    IOLockLock(lock_);
-    if (closing_) {
-        IOLockUnlock(lock_);
-        drop(&created, true);
-        return kIOReturnNotOpen;
-    }
-    Buffer *slot = nullptr;
-    for (uint32_t i = 0; i < kMaxBuffers && !slot; i++) {
-        if (!buffers_[i].handle)
-            slot = &buffers_[i];
-    }
-    if (!slot) {
-        IOLockUnlock(lock_);
-        drop(&created, true);
-        return kIOReturnNoResources;
-    }
-    uint32_t handle = nextHandle_++;
-    if (!nextHandle_ || nextHandle_ >= TEGRA_NVENC_DIRECT_HANDLE)
-        nextHandle_ = 1;
-    while (find(handle)) {
-        handle = nextHandle_++;
-        if (!nextHandle_ || nextHandle_ >= TEGRA_NVENC_DIRECT_HANDLE)
-            nextHandle_ = 1;
-    }
-    created.handle = handle;
-    *slot = created;
-    *outSize = sizeof(TegraNVENCBufferReply);
-    TegraNVENCBufferReply *reply = static_cast<TegraNVENCBufferReply *>(out);
-    reply->handle = slot->handle;
-    reply->reserved = 0;
-    reply->size = slot->block.size;
-    reply->address = slot->map->getAddress();
-    IOLockUnlock(lock_);
-    return kIOReturnSuccess;
+    return switch_engine_buffer_alloc_method<TegraNVENCBufferAlloc, TegraNVENCBufferReply, TegraNVENCBlock>(
+        lock_, closing_, buffers_, kMaxBufferBytes, current_task(), kIOMapAnywhere | kIOMapDefaultCache,
+        tegra_nvenc_buffer_alloc, tegra_nvenc_buffer_free, in, inSize, out, outSize);
 }
 
 IOReturn AppleAVE2UserClient::bufferFreeMethod(const void *in, uint32_t inSize, uint32_t *outSize)
 {
-    if (inSize != sizeof(TegraNVENCBuffer))
-        return kIOReturnBadArgument;
-    *outSize = 0;
-    TegraNVENCBuffer request;
-    memcpy(&request, in, sizeof(request));
-    IOLockLock(lock_);
-    if (closing_) {
-        IOLockUnlock(lock_);
-        return kIOReturnNotOpen;
-    }
-    Buffer *b = find(request.handle);
-    while (b && !closing_ && submitting_ && b->block.backing && inActiveSubmitLocked(b->block.backing)) {
-        ++submitWaiters_;
-        IOLockSleep(lock_, &submitting_, THREAD_UNINT);
-        --submitWaiters_;
-        b = find(request.handle);
-    }
-    if (closing_) {
-        IOLockUnlock(lock_);
-        return kIOReturnNotOpen;
-    }
-    if (!b) {
-        IOLockUnlock(lock_);
-        return kIOReturnBadArgument;
-    }
-    Buffer victim = *b;
-    *b = {};
-    const bool submitted = submitted_;
-    const uint32_t fence = lastFence_;
-    IOLockUnlock(lock_);
-    drop(&victim, quiesceFence(submitted, fence));
-    return kIOReturnSuccess;
+    return switch_engine_buffer_free_method<TegraNVENCBuffer, Buffer>(
+        lock_, closing_, submitting_, submitWaiters_, submitted_, lastFence_, buffers_, scratch_->snapshot,
+        [](const Buffer &) {
+            return true;
+        },
+        quiesceFence, drop, in, inSize, outSize);
 }
 
 IOReturn AppleAVE2UserClient::submitPrepared(bool hasLast, uint32_t prevFence, const SwitchNVENCCompletion *completion,
@@ -641,7 +460,7 @@ IOReturn AppleAVE2UserClient::submitPrepared(bool hasLast, uint32_t prevFence, c
         if (!tegra_nvenc_ready() || tegra_nvenc_wedged())
             return kIOReturnNotReady;
         if (const int err = tegra_nvenc_check_submit(submit, resolveSnapshot, this, &why))
-            return ioreturn(err);
+            return switch_errno_to_ioreturn(err);
         const char *nativeWhy = nullptr;
         const int direct = submitDirect(submit, completion, fence, &nativeWhy);
         if (!direct) {
@@ -650,7 +469,7 @@ IOReturn AppleAVE2UserClient::submitPrepared(bool hasLast, uint32_t prevFence, c
             return kIOReturnSuccess;
         }
         if (direct != -95 && direct != -11)
-            return ioreturn(direct);
+            return switch_errno_to_ioreturn(direct);
         if (nativeWhy)
             switch_refusal("TegraNVENC", nativeWhy, "the native picture goes through VIC: %s", nativeWhy);
         else if (direct == -11)
@@ -675,7 +494,7 @@ IOReturn AppleAVE2UserClient::submitPrepared(bool hasLast, uint32_t prevFence, c
         if (err) {
             switch_refusal("TegraNVENC", why ? why : "pitch input", "pitch input conversion refused: %s",
                            why ? why : "refused");
-            return err == -95 ? kIOReturnUnsupported : ioreturn(err);
+            return switch_errno_to_ioreturn(err);
         }
         runSubmit = &scratch_->direct;
         runResolve = resolvePitch;
@@ -687,7 +506,7 @@ IOReturn AppleAVE2UserClient::submitPrepared(bool hasLast, uint32_t prevFence, c
         static volatile int logged;
         if (why && !__atomic_exchange_n(&logged, 1, __ATOMIC_SEQ_CST))
             IOLog("TegraNVENC: submit refused: %s\n", why);
-        return ioreturn(err);
+        return switch_errno_to_ioreturn(err);
     }
     *submittedJob = true;
     return kIOReturnSuccess;
@@ -699,11 +518,7 @@ IOReturn AppleAVE2UserClient::submitMethod(const void *in, uint32_t inSize, void
         return kIOReturnBadArgument;
     *outSize = sizeof(TegraNVENCFence);
     IOLockLock(lock_);
-    while (submitting_ && !closing_) {
-        ++submitWaiters_;
-        IOLockSleep(lock_, &submitting_, THREAD_UNINT);
-        --submitWaiters_;
-    }
+    switch_engine_wait_submitting_locked(lock_, submitting_, submitWaiters_, &closing_);
     if (closing_) {
         IOLockUnlock(lock_);
         return kIOReturnNotOpen;
@@ -725,7 +540,7 @@ IOReturn AppleAVE2UserClient::submitMethod(const void *in, uint32_t inSize, void
 
     const int armed = switch_nvenc_completions_arm(completions_, &scratch_->submit, resolveSnapshot, this, &completion);
     if (armed) {
-        ret = ioreturn(armed);
+        ret = switch_errno_to_ioreturn(armed);
     } else {
         ret = submitPrepared(hasLast, prevFence, &completion, &fence, &route, &submittedJob);
         if (!submittedJob)
@@ -733,7 +548,6 @@ IOReturn AppleAVE2UserClient::submitMethod(const void *in, uint32_t inSize, void
     }
 
     switch_gpu_backing *toRelease[kMaxBuffers];
-    uint32_t releaseCount = 0;
     IOLockLock(lock_);
     if (submittedJob) {
         submitted_ = true;
@@ -743,11 +557,7 @@ IOReturn AppleAVE2UserClient::submitMethod(const void *in, uint32_t inSize, void
             ++outputCursor_;
         }
     }
-    for (uint32_t i = 0; i < scratch_->blockCount; ++i) {
-        if (scratch_->blocks[i].block.backing)
-            toRelease[releaseCount++] = scratch_->blocks[i].block.backing;
-    }
-    scratch_->blockCount = 0;
+    const uint32_t releaseCount = scratch_->snapshot.takeBackings(toRelease);
     submitting_ = false;
     if (submitWaiters_)
         IOLockWakeup(lock_, &submitting_, false);
@@ -799,30 +609,28 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t selector, IOExternalMethod
     (void)selector, (void)dispatch, (void)target, (void)reference;
     if (isInactive())
         return kIOReturnNotAttached;
-    if (!arguments || arguments->structureInputDescriptor || arguments->structureOutputDescriptor ||
-        arguments->scalarInputCount || arguments->scalarOutputCount || arguments->structureInputSize < 8)
-        return kIOReturnBadArgument;
-    const uint32_t *header = static_cast<const uint32_t *>(arguments->structureInput);
-    if (header[0] != TEGRA_NVENC_TUNNEL_MAGIC)
-        return kIOReturnBadArgument;
-    if (header[1] == TEGRA_NVENC_TUNNEL_PROBE)
+    bool isProbe = false;
+    SwitchEngineTunnelCall call = {};
+    if (const IOReturn parsed =
+            switch_engine_parse_tunnel(arguments, TEGRA_NVENC_TUNNEL_MAGIC, TEGRA_NVENC_TUNNEL_PROBE, &isProbe, &call))
+        return parsed;
+    if (isProbe)
         return kIOReturnSuccess;
-    const uint32_t method = header[1];
-    const uint32_t inSize = arguments->structureInputSize - 8;
-    uint32_t outSize = arguments->structureOutputSize;
+    const uint32_t method = call.method;
+    const uint32_t inSize = call.inSize;
+    uint32_t outSize = call.outSize;
     IOReturn ret;
     if (method == TegraNVENCMethodWait) {
-        ret = waitMethod(header + 2, inSize, &outSize);
+        ret = waitMethod(call.in, inSize, &outSize);
     } else if (method == TegraNVENCMethodBufferAlloc) {
-        ret = bufferAllocMethod(header + 2, inSize, arguments->structureOutput, &outSize);
+        ret = bufferAllocMethod(call.in, inSize, call.out, &outSize);
     } else if (method == TegraNVENCMethodBufferFree) {
-        ret = bufferFreeMethod(header + 2, inSize, &outSize);
+        ret = bufferFreeMethod(call.in, inSize, &outSize);
     } else if (method == TegraNVENCMethodSubmit) {
-        ret = submitMethod(header + 2, inSize, arguments->structureOutput, &outSize);
+        ret = submitMethod(call.in, inSize, call.out, &outSize);
     } else {
         IOLockLock(lock_);
-        ret = closing_ ? kIOReturnNotOpen
-                       : runLocked(method, inSize ? header + 2 : nullptr, inSize, arguments->structureOutput, &outSize);
+        ret = closing_ ? kIOReturnNotOpen : runLocked(method, inSize ? call.in : nullptr, inSize, call.out, &outSize);
         IOLockUnlock(lock_);
     }
     arguments->structureOutputSize = ret ? 0 : outSize;
@@ -849,29 +657,12 @@ IOReturn TegraNVENC::newUserClient(task_t task, void *securityID, UInt32 type, O
         return kIOReturnBadArgument;
     if (!tegra_nvenc_ready())
         return kIOReturnNotReady;
-    if (__atomic_add_fetch(&gConnections, 1, __ATOMIC_SEQ_CST) > kMaxConnections) {
-        __atomic_sub_fetch(&gConnections, 1, __ATOMIC_SEQ_CST);
-        return kIOReturnNoResources;
-    }
-    AppleAVE2UserClient *client = OSTypeAlloc(AppleAVE2UserClient);
-    if (!client || !client->initWithTask(task, securityID, type, properties)) {
-        if (client)
-            client->release();
-        __atomic_sub_fetch(&gConnections, 1, __ATOMIC_SEQ_CST);
-        return kIOReturnNoMemory;
-    }
-    client->countConnection();  // from here free() gives the slot back
-    if (!client->setUp() || !client->attach(this)) {
-        client->release();
-        return kIOReturnNoMemory;
-    }
-    if (!client->start(this)) {
-        client->detach(this);
-        client->release();
-        return kIOReturnError;
-    }
-    *handler = client;
-    return kIOReturnSuccess;
+    return switch_engine_new_user_client<AppleAVE2UserClient>(
+        this, &gConnections, kMaxConnections, task, securityID, type, properties, handler,
+        [](AppleAVE2UserClient *client) {
+            client->countConnection();  // from here free() gives the slot back
+            return client->setUp();
+        });
 }
 
 extern "C" int tegra_nvenc_publish(void)
@@ -887,18 +678,8 @@ extern "C" int tegra_nvenc_publish(void)
     service->setProperty("NativeSandboxGrantProcess",
                          "mediaserverd,videocodecd,replayd,avconferenced,cameracaptured,com.apple.WebKit");
     service->setProperty("TegraNVENCABIVersion", (unsigned long long)TEGRA_NVENC_ABI_VERSION, 32);
-    if (!service->attach(resources)) {
-        service->release();
-        IOLog("TegraNVENC: E3 FAIL could not attach the service\n");
+    if (!switch_engine_publish_service(service, resources, "TegraNVENC", "E3"))
         return -12;
-    }
-    if (!service->start(resources)) {
-        service->detach(resources);
-        service->release();
-        IOLog("TegraNVENC: E3 FAIL could not start the service\n");
-        return -12;
-    }
-    service->registerService();
     uint64_t limit = 0;
     uint64_t free = 0;
     tegra_nvenc_memory_usage(&limit, &free);

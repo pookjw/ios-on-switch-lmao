@@ -513,61 +513,7 @@ TEST_F(ResourceSetTest, SameUsesMissAndStaleSetBothRecoverTransparently)
     EXPECT_EQ(model.sameUseHits, 2u);
 }
 
-class SetIoctlGate {
-public:
-    explicit SetIoctlGate(uint32_t method) : method_(method)
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        active_ = this;
-        kernel_model::arriving.store(&arrive, std::memory_order_release);
-    }
-
-    ~SetIoctlGate()
-    {
-        release();
-        kernel_model::arriving.store(nullptr, std::memory_order_release);
-        std::lock_guard<std::mutex> l(mu_);
-        if (active_ == this)
-            active_ = nullptr;
-    }
-
-    bool waitHeld()
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
-            return held_;
-        });
-    }
-
-    void release()
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        released_ = true;
-        cv_.notify_all();
-    }
-
-private:
-    static int arrive(uint32_t method, const void *)
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        SetIoctlGate *g = active_;
-        if (!g || method != g->method_ || g->matched_)
-            return KERN_SUCCESS;
-        g->matched_ = true;
-        g->held_ = true;
-        g->cv_.notify_all();
-        g->cv_.wait(l, [&] {
-            return g->released_;
-        });
-        return KERN_SUCCESS;
-    }
-
-    uint32_t method_ = 0;
-    bool matched_ = false, held_ = false, released_ = false;
-    std::condition_variable cv_;
-    static inline std::mutex mu_;
-    static inline SetIoctlGate *active_ = nullptr;
-};
+using SetIoctlGate = kernel_model::IoctlGate;
 
 TEST_F(ResourceSetTest, ViewLeavingAndAddLaterDoNotBlockDuringResourceSetIoctls)
 {
@@ -758,6 +704,43 @@ TEST_F(ResourceSetTest, LeftReleasesEmptyKernelSetWhenLastMemberLeaves)
     set.view(view);
     EXPECT_EQ(view.set, 0u);
     EXPECT_FALSE(model.sets[setId - 1].live) << "empty resource set remained live in the kernel after last BO freed";
+}
+
+TEST_F(ResourceSetTest, AddAliasOfRegisteredBoSkipsKernelCreateAndKeepsGeneration)
+{
+    gm20b::Bo tiled;
+    ASSERT_TRUE(kernel.alloc(0x10000, false, tiled));
+    ASSERT_TRUE(set.add(kernel, tiled, kWrite));
+    set.view(view);
+    ASSERT_NE(view.set, 0u);
+    const uint32_t genBefore = model.sets[view.set - 1].generation;
+    const uint32_t verBefore = view.version;
+
+    gm20b::Bo pitchAlias = tiled;
+    pitchAlias.va = pitchAlias.vaBase = tiled.va + 0x200000;
+    model.refuseSets = 1;
+    ASSERT_TRUE(set.addAlias(kernel, pitchAlias, kWrite));
+    EXPECT_EQ(model.refuseSets, 1u) << "addAlias issued an unnecessary ResourceSetCreate";
+    EXPECT_EQ(model.sets[view.set - 1].generation, genBefore);
+    set.view(view);
+    EXPECT_NE(view.version, verBefore);
+    EXPECT_TRUE(view.holds(tiled));
+    EXPECT_TRUE(view.holds(pitchAlias));
+    model.refuseSets = 0;
+
+    gm20b::Bo deferred;
+    ASSERT_TRUE(kernel.alloc(0x10000, false, deferred));
+    set.addLater({{&deferred, kWrite}});
+    gm20b::Bo deferredAlias = deferred;
+    deferredAlias.va = deferredAlias.vaBase = deferred.va + 0x300000;
+    model.refuseSets = 1;
+    ASSERT_TRUE(set.addAlias(kernel, deferredAlias, kWrite));
+    EXPECT_EQ(model.refuseSets, 1u) << "addAlias of a pending BO issued an immediate ResourceSetCreate";
+    model.refuseSets = 0;
+    set.addPending(kernel);
+    set.view(view);
+    EXPECT_TRUE(view.holds(deferred));
+    EXPECT_TRUE(view.holds(deferredAlias));
 }
 
 }  // namespace

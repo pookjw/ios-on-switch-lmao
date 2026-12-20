@@ -37,14 +37,29 @@ std::vector<uint32_t> gPowerSaveCalls;
 uint8_t gStackMac[6];
 unsigned gStackMacSets;
 
-swlan::a80211::apple80211req makeReq(int32_t type, void *buf, uint32_t len)
+swlan::a80211::apple80211req makeReq(int32_t type, void *buf, uint32_t len, int32_t val = 0)
 {
     swlan::a80211::apple80211req rq = {};
     strlcpy(rq.req_if_name, "en0", sizeof rq.req_if_name);
     rq.req_type = type;
+    rq.req_val = val;
     rq.req_len = len;
     rq.req_data = reinterpret_cast<user_addr_t>(buf);
     return rq;
+}
+
+int doReq(bool set, int32_t type, void *buf = nullptr, uint32_t len = 0, int32_t val = 0)
+{
+    auto rq = makeReq(type, buf, len, val);
+    return swlan::net::apple80211(set, &rq);
+}
+
+int getVal(int32_t type, int32_t &out, int32_t initial = -1)
+{
+    auto rq = makeReq(type, nullptr, 0, initial);
+    const int rc = swlan::net::apple80211(false, &rq);
+    out = rq.req_val;
+    return rc;
 }
 
 void reset()
@@ -68,8 +83,7 @@ void reset()
     memset(wowParams.get(), 0, sizeof *wowParams);
     wowParams->version = 1;
     wowParams->wake_cond_map = SWLAN_WOWL_DEFAULT_MASK;
-    auto wowRq = makeReq(swlan::a80211::kWowParameters, wowParams.get(), sizeof *wowParams);
-    (void)swlan::net::apple80211(true, &wowRq);
+    (void)doReq(true, swlan::a80211::kWowParameters, wowParams.get(), sizeof *wowParams);
 
 #ifdef SWITCH_IPSW_KIND_21H461
     static const char kResetPlist[] = "<dict><key>IO80211InterfaceWoWParams</key><dict>"
@@ -83,20 +97,16 @@ void reset()
     prop->version = 1;
     prop->xml_len = sizeof(kResetPlist) - 1;
     memcpy(prop->xml_plist, kResetPlist, prop->xml_len);
-    auto propRq = makeReq(swlan::a80211::kSetProperty, prop.get(), 8u + prop->xml_len);
-    (void)swlan::net::apple80211(true, &propRq);
+    (void)doReq(true, swlan::a80211::kSetProperty, prop.get(), 8u + prop->xml_len);
 #elif defined(SWITCH_IPSW_KIND_24B119)
     swlan::a80211::wow_lpas_config cfg = {1u, 0u, 0u, 0u};
-    auto cfgRq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg);
-    (void)swlan::net::apple80211(true, &cfgRq);
+    (void)doReq(true, swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg);
 #endif
 
     gWowSetCalls.clear();
     gWowPatternsCalls.clear();
     if (!gPowerSaveCalls.empty()) {
-        auto psRq = makeReq(swlan::a80211::kPowerSave, nullptr, 0);
-        psRq.req_val = 2;
-        (void)swlan::net::apple80211(true, &psRq);
+        (void)doReq(true, swlan::a80211::kPowerSave, nullptr, 0, 2);
         gPowerSaveCalls.clear();
     }
 }
@@ -277,34 +287,29 @@ TEST_F(Apple80211PrivateMacTest, AssociateForwardsValidPrivateMacAndClearsWhenAb
     a.flags1 = swlan::a80211::kAssocFlag1PrivateMac;
     memcpy(a.private_mac, pmac, 6);
 
-    auto rq = makeReq(swlan::a80211::kAssociate, &a, sizeof a);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kAssociate, &a, sizeof a), 0);
     EXPECT_TRUE(gConnectHasPrivateMac);
     EXPECT_EQ(memcmp(gConnectPrivateMac, pmac, 6), 0);
 
     a.flags1 = 0;
-    rq = makeReq(swlan::a80211::kAssociate, &a, sizeof a);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kAssociate, &a, sizeof a), 0);
     EXPECT_FALSE(gConnectHasPrivateMac);
 
     a.flags1 = 0x48;
     a.flags2 = 0xe0;
-    rq = makeReq(swlan::a80211::kAssociate, &a, sizeof a);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kAssociate, &a, sizeof a), 0);
     EXPECT_TRUE(gConnectHasPrivateMac);
     EXPECT_EQ(memcmp(gConnectPrivateMac, pmac, 6), 0);
 
     a.private_mac[0] = 0xcb;
-    rq = makeReq(swlan::a80211::kAssociate, &a, sizeof a);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kAssociate, &a, sizeof a), 0);
     EXPECT_FALSE(gConnectHasPrivateMac);
 }
 
 TEST_F(Apple80211PrivateMacTest, HwAddrReportsPermanentMacEvenWhileRandomized)
 {
     const uint8_t pmac[6] = {0x6a, 0x5f, 0x06, 0x33, 0x8c, 0x7d};
-    auto setRq = makeReq(swlan::a80211::kSetMacAddress, const_cast<uint8_t *>(pmac), sizeof pmac);
-    EXPECT_EQ(swlan::net::apple80211(true, &setRq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetMacAddress, const_cast<uint8_t *>(pmac), sizeof pmac), 0);
     ASSERT_EQ(gSetMacRadioCalls.size(), 1u);
     EXPECT_EQ(memcmp(gSetMacRadioCalls[0].data(), pmac, 6), 0);
     EXPECT_EQ(gStackMacSets, 1u);
@@ -315,8 +320,7 @@ TEST_F(Apple80211PrivateMacTest, HwAddrReportsPermanentMacEvenWhileRandomized)
     EXPECT_EQ(memcmp(gPostedEvents[0].payload.data(), pmac, 6), 0);
 
     swlan::a80211::hw_addr_req hw = {};
-    auto hwRq = makeReq(swlan::a80211::kHwAddr, &hw, sizeof hw);
-    EXPECT_EQ(swlan::net::apple80211(false, &hwRq), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kHwAddr, &hw, sizeof hw), 0);
     EXPECT_EQ(hw.version, 1u);
     EXPECT_EQ(memcmp(hw.addr, gStatus.perm_mac, 6), 0);
     EXPECT_NE(memcmp(hw.addr, pmac, 6), 0);
@@ -325,16 +329,13 @@ TEST_F(Apple80211PrivateMacTest, HwAddrReportsPermanentMacEvenWhileRandomized)
 TEST_F(Apple80211PrivateMacTest, SetMacAddressRejectsInvalidAddresses)
 {
     uint8_t shortBuf[5] = {0x02, 1, 2, 3, 4};
-    auto rq = makeReq(swlan::a80211::kSetMacAddress, shortBuf, sizeof shortBuf);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetMacAddress, shortBuf, sizeof shortBuf), EINVAL);
 
     uint8_t zero[6] = {};
-    rq = makeReq(swlan::a80211::kSetMacAddress, zero, sizeof zero);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetMacAddress, zero, sizeof zero), EINVAL);
 
     uint8_t multicast[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0x01};
-    rq = makeReq(swlan::a80211::kSetMacAddress, multicast, sizeof multicast);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetMacAddress, multicast, sizeof multicast), EINVAL);
     EXPECT_TRUE(gSetMacRadioCalls.empty());
     EXPECT_TRUE(gPostedEvents.empty());
 }
@@ -349,14 +350,12 @@ TEST_F(Apple80211PrivateMacTest, PrivateMacIoctlRoundTripsAndRestoresHardwareMac
     setPm.timeout = 86400;
     memcpy(setPm.addr, pmac, 6);
 
-    auto rq = makeReq(swlan::a80211::kPrivateMac, &setPm, sizeof setPm);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kPrivateMac, &setPm, sizeof setPm), 0);
     ASSERT_EQ(gSetMacRadioCalls.size(), 1u);
     EXPECT_EQ(memcmp(gSetMacRadioCalls[0].data(), pmac, 6), 0);
 
     swlan::a80211::private_mac_req getPm = {};
-    rq = makeReq(swlan::a80211::kPrivateMac, &getPm, sizeof getPm);
-    EXPECT_EQ(swlan::net::apple80211(false, &rq), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kPrivateMac, &getPm, sizeof getPm), 0);
     EXPECT_EQ(getPm.version, 1u);
     EXPECT_EQ(getPm.auto_enable, 1u);
     EXPECT_EQ(getPm.flags, 3u);
@@ -365,13 +364,11 @@ TEST_F(Apple80211PrivateMacTest, PrivateMacIoctlRoundTripsAndRestoresHardwareMac
 
     swlan::a80211::private_mac_req badPm = setPm;
     badPm.addr[0] = 0xcb;
-    rq = makeReq(swlan::a80211::kPrivateMac, &badPm, sizeof badPm);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kPrivateMac, &badPm, sizeof badPm), EINVAL);
 
     swlan::a80211::private_mac_req disablePm = {};
     disablePm.version = 1;
-    rq = makeReq(swlan::a80211::kPrivateMac, &disablePm, sizeof disablePm);
-    EXPECT_EQ(swlan::net::apple80211(true, &rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kPrivateMac, &disablePm, sizeof disablePm), 0);
     ASSERT_EQ(gSetMacRadioCalls.size(), 2u);
     EXPECT_EQ(memcmp(gSetMacRadioCalls[1].data(), gStatus.perm_mac, 6), 0);
     EXPECT_EQ(memcmp(gStackMac, gStatus.perm_mac, 6), 0);
@@ -385,8 +382,7 @@ TEST_F(Apple80211PrivateMacTest, PrivateMacIoctlRoundTripsAndRestoresHardwareMac
 TEST_F(Apple80211PrivateMacTest, PhyModeReportsSupported11acAndActiveLinkMode)
 {
     uint32_t words[3] = {};
-    auto rq = makeReq(swlan::a80211::kPhyMode, words, sizeof words);
-    EXPECT_EQ(swlan::net::apple80211(false, &rq), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kPhyMode, words, sizeof words), 0);
     EXPECT_EQ(words[0], 1u);
     EXPECT_EQ(words[1], 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u);
     EXPECT_EQ(words[2], 0u);
@@ -394,20 +390,17 @@ TEST_F(Apple80211PrivateMacTest, PhyModeReportsSupported11acAndActiveLinkMode)
     gStatus.state = SWLAN_STA_UP;
     gStatus.freq_mhz = 5320;
     gStatus.phy_mode = 0x80u;
-    rq = makeReq(swlan::a80211::kPhyMode, words, sizeof words);
-    EXPECT_EQ(swlan::net::apple80211(false, &rq), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kPhyMode, words, sizeof words), 0);
     EXPECT_EQ(words[2], 0x80u);
 
     gStatus.freq_mhz = 2437;
     gStatus.phy_mode = 0x10u;
-    rq = makeReq(swlan::a80211::kPhyMode, words, sizeof words);
-    EXPECT_EQ(swlan::net::apple80211(false, &rq), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kPhyMode, words, sizeof words), 0);
     EXPECT_EQ(words[2], 0x10u);
 
     gStatus.freq_mhz = 5180;
     gStatus.phy_mode = 0u;
-    rq = makeReq(swlan::a80211::kPhyMode, words, sizeof words);
-    EXPECT_EQ(swlan::net::apple80211(false, &rq), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kPhyMode, words, sizeof words), 0);
     EXPECT_EQ(words[2], 0x2u);
 }
 
@@ -436,8 +429,7 @@ TEST_F(Apple80211PrivateMacTest, WowParametersGetOverwritesPrefilledSentinelBuff
     for (uint32_t i = 0; i < swlan::a80211::kMaxWowPatterns; ++i)
         buf->patterns[i].len = swlan::a80211::kMaxWowPatternLen;
 
-    auto rq = makeReq(swlan::a80211::kWowParameters, buf.get(), sizeof *buf);
-    ASSERT_EQ(swlan::net::apple80211(false, &rq), 0);
+    ASSERT_EQ(doReq(false, swlan::a80211::kWowParameters, buf.get(), sizeof *buf), 0);
     EXPECT_EQ(buf->version, 1u);
     EXPECT_EQ(buf->wake_cond_map, SWLAN_WOWL_DEFAULT_MASK);
     EXPECT_EQ(buf->beacon_loss_time, 0u);
@@ -450,10 +442,8 @@ TEST_F(Apple80211PrivateMacTest, WowParametersGetOverwritesPrefilledSentinelBuff
             ASSERT_EQ(buf->patterns[i].pattern[b], 0u) << "slot " << i << " byte " << b;
     }
 
-    auto shortRq = makeReq(swlan::a80211::kWowParameters, buf.get(), 12u);
-    EXPECT_EQ(swlan::net::apple80211(false, &shortRq), EINVAL);
-    auto nullRq = makeReq(swlan::a80211::kWowParameters, nullptr, sizeof *buf);
-    EXPECT_EQ(swlan::net::apple80211(false, &nullRq), EINVAL);
+    EXPECT_EQ(doReq(false, swlan::a80211::kWowParameters, buf.get(), 12u), EINVAL);
+    EXPECT_EQ(doReq(false, swlan::a80211::kWowParameters, nullptr, sizeof *buf), EINVAL);
 }
 
 TEST_F(Apple80211PrivateMacTest, WowParametersSetRoundTripsValidatesAndFiltersFirmwarePatterns)
@@ -466,19 +456,15 @@ TEST_F(Apple80211PrivateMacTest, WowParametersSetRoundTripsValidatesAndFiltersFi
     in->enable_lpas = 1u;
     in->enable_captive = 1u;
 
-    auto badLen = makeReq(swlan::a80211::kWowParameters, in.get(), 12u);
-    EXPECT_EQ(swlan::net::apple80211(true, &badLen), EINVAL);
-    auto nullData = makeReq(swlan::a80211::kWowParameters, nullptr, sizeof *in);
-    EXPECT_EQ(swlan::net::apple80211(true, &nullData), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowParameters, in.get(), 12u), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowParameters, nullptr, sizeof *in), EINVAL);
 
     in->pattern_count = swlan::a80211::kMaxWowPatterns + 1u;
-    auto tooMany = makeReq(swlan::a80211::kWowParameters, in.get(), sizeof *in);
-    EXPECT_EQ(swlan::net::apple80211(true, &tooMany), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowParameters, in.get(), sizeof *in), EINVAL);
 
     in->pattern_count = 1u;
     in->patterns[0].len = swlan::a80211::kMaxWowPatternLen + 1u;
-    auto tooLong = makeReq(swlan::a80211::kWowParameters, in.get(), sizeof *in);
-    EXPECT_EQ(swlan::net::apple80211(true, &tooLong), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowParameters, in.get(), sizeof *in), EINVAL);
     EXPECT_TRUE(gWowPatternsCalls.empty());
     EXPECT_TRUE(gWowSetCalls.empty());
 
@@ -506,8 +492,7 @@ TEST_F(Apple80211PrivateMacTest, WowParametersSetRoundTripsValidatesAndFiltersFi
             in->patterns[slot].pattern[b] = static_cast<uint8_t>(0x10u + k * 16u + (b & 0x0Fu));
     }
 
-    auto setRq = makeReq(swlan::a80211::kWowParameters, in.get(), sizeof *in);
-    ASSERT_EQ(swlan::net::apple80211(true, &setRq), 0);
+    ASSERT_EQ(doReq(true, swlan::a80211::kWowParameters, in.get(), sizeof *in), 0);
     ASSERT_EQ(gWowPatternsCalls.size(), 1u);
     ASSERT_EQ(gWowPatternsCalls[0].patterns.size(), 8u);
     for (uint32_t k = 0; k < 8u; ++k) {
@@ -520,8 +505,7 @@ TEST_F(Apple80211PrivateMacTest, WowParametersSetRoundTripsValidatesAndFiltersFi
 
     auto out = std::make_unique<swlan::a80211::wow_parameter_data>();
     memset(out.get(), 0xAA, sizeof *out);
-    auto getRq = makeReq(swlan::a80211::kWowParameters, out.get(), sizeof *out);
-    ASSERT_EQ(swlan::net::apple80211(false, &getRq), 0);
+    ASSERT_EQ(doReq(false, swlan::a80211::kWowParameters, out.get(), sizeof *out), 0);
     EXPECT_EQ(out->version, 1u);
     EXPECT_EQ(out->wake_cond_map, 0x3Fu);
     EXPECT_EQ(out->beacon_loss_time, 25u);
@@ -549,80 +533,65 @@ TEST_F(Apple80211PrivateMacTest, WowParametersSetRoundTripsValidatesAndFiltersFi
         in->patterns[i].len = 4u;
         in->patterns[i].pattern[0] = static_cast<uint8_t>(0xA0u + i);
     }
-    setRq = makeReq(swlan::a80211::kWowParameters, in.get(), sizeof *in);
-    ASSERT_EQ(swlan::net::apple80211(true, &setRq), 0);
+    ASSERT_EQ(doReq(true, swlan::a80211::kWowParameters, in.get(), sizeof *in), 0);
     ASSERT_EQ(gWowPatternsCalls.size(), 2u);
     ASSERT_EQ(gWowPatternsCalls[1].patterns.size(), SWLAN_WOWL_PATTERN_MAX_COUNT);
     for (uint32_t i = 0; i < SWLAN_WOWL_PATTERN_MAX_COUNT; ++i)
         EXPECT_EQ(gWowPatternsCalls[1].patterns[i][0], static_cast<uint8_t>(0xA0u + i));
 
     in->pattern_count = 0u;
-    setRq = makeReq(swlan::a80211::kWowParameters, in.get(), sizeof *in);
-    ASSERT_EQ(swlan::net::apple80211(true, &setRq), 0);
+    ASSERT_EQ(doReq(true, swlan::a80211::kWowParameters, in.get(), sizeof *in), 0);
     ASSERT_EQ(gWowPatternsCalls.size(), 3u);
     EXPECT_TRUE(gWowPatternsCalls[2].patterns.empty());
 }
 
 TEST_F(Apple80211PrivateMacTest, WowEnabledGetAndSetWorksViaValAndBuffer)
 {
-    auto setOff = makeReq(swlan::a80211::kWowEnabled, nullptr, 0);
-    setOff.req_val = 0;
-    EXPECT_EQ(swlan::net::apple80211(true, &setOff), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowEnabled, nullptr, 0, 0), 0);
     ASSERT_EQ(gWowSetCalls.size(), 1u);
     EXPECT_EQ(gWowSetCalls[0].enabled, 0);
 
-    auto getVal = makeReq(swlan::a80211::kWowEnabled, nullptr, 0);
-    getVal.req_val = -1;
-    EXPECT_EQ(swlan::net::apple80211(false, &getVal), 0);
-    EXPECT_EQ(getVal.req_val, 0);
+    int32_t v = -1;
+    EXPECT_EQ(getVal(swlan::a80211::kWowEnabled, v), 0);
+    EXPECT_EQ(v, 0);
 
     uint32_t onBuf[2] = {1u, 1u};
-    auto setOn = makeReq(swlan::a80211::kWowEnabled, onBuf, sizeof onBuf);
-    EXPECT_EQ(swlan::net::apple80211(true, &setOn), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowEnabled, onBuf, sizeof onBuf), 0);
     ASSERT_EQ(gWowSetCalls.size(), 2u);
     EXPECT_EQ(gWowSetCalls[1].enabled, 1);
 
     uint32_t outBuf[2] = {};
-    auto getBuf = makeReq(swlan::a80211::kWowEnabled, outBuf, sizeof outBuf);
-    EXPECT_EQ(swlan::net::apple80211(false, &getBuf), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kWowEnabled, outBuf, sizeof outBuf), 0);
     EXPECT_EQ(outBuf[0], 1u);
     EXPECT_EQ(outBuf[1], 1u);
 }
 
 TEST_F(Apple80211PrivateMacTest, PowerSaveDefaultGetAndSetWorksViaValAndBuffer)
 {
-    auto getDef = makeReq(swlan::a80211::kPowerSave, nullptr, 0);
-    getDef.req_val = -1;
-    EXPECT_EQ(swlan::net::apple80211(false, &getDef), 0);
-    EXPECT_EQ(getDef.req_val, 2);
+    int32_t v = -1;
+    EXPECT_EQ(getVal(swlan::a80211::kPowerSave, v), 0);
+    EXPECT_EQ(v, 2);
     EXPECT_TRUE(gPowerSaveCalls.empty());
 
     uint32_t defBuf[2] = {};
-    auto getDefBuf = makeReq(swlan::a80211::kPowerSave, defBuf, sizeof defBuf);
-    EXPECT_EQ(swlan::net::apple80211(false, &getDefBuf), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kPowerSave, defBuf, sizeof defBuf), 0);
     EXPECT_EQ(defBuf[0], 1u);
     EXPECT_EQ(defBuf[1], 2u);
 
-    auto setOff = makeReq(swlan::a80211::kPowerSave, nullptr, 0);
-    setOff.req_val = 0;
-    EXPECT_EQ(swlan::net::apple80211(true, &setOff), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kPowerSave, nullptr, 0, 0), 0);
     ASSERT_EQ(gPowerSaveCalls.size(), 1u);
     EXPECT_EQ(gPowerSaveCalls[0], 0u);
 
-    auto getOff = makeReq(swlan::a80211::kPowerSave, nullptr, 0);
-    getOff.req_val = -1;
-    EXPECT_EQ(swlan::net::apple80211(false, &getOff), 0);
-    EXPECT_EQ(getOff.req_val, 0);
+    EXPECT_EQ(getVal(swlan::a80211::kPowerSave, v), 0);
+    EXPECT_EQ(v, 0);
 
     uint32_t fastBuf[2] = {1u, 2u};
-    auto setFast = makeReq(swlan::a80211::kPowerSave, fastBuf, sizeof fastBuf);
-    EXPECT_EQ(swlan::net::apple80211(true, &setFast), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kPowerSave, fastBuf, sizeof fastBuf), 0);
     ASSERT_EQ(gPowerSaveCalls.size(), 2u);
     EXPECT_EQ(gPowerSaveCalls[1], 2u);
 
     uint32_t outBuf[2] = {};
-    auto getFast = makeReq(swlan::a80211::kPowerSave, outBuf, sizeof outBuf);
-    EXPECT_EQ(swlan::net::apple80211(false, &getFast), 0);
+    EXPECT_EQ(doReq(false, swlan::a80211::kPowerSave, outBuf, sizeof outBuf), 0);
     EXPECT_EQ(outBuf[0], 1u);
     EXPECT_EQ(outBuf[1], 2u);
 }
@@ -687,32 +656,37 @@ TEST_F(Apple80211PrivateMacTest, SetPropertyParsesWowParamsPlistAndRejectsMalfor
     ASSERT_EQ(gWowSetCalls.size(), 4u);
     EXPECT_EQ(gWowSetCalls[3].enabled, 0);
 
+    const std::string lpasOnly = "<dict><key>IO80211InterfaceWoWParams</key><dict>"
+                                 "<key>IO80211InterfaceEnableWoW</key><false/>"
+                                 "<key>IO80211InterfaceEnableLowPwrAssocMode</key><true/>"
+                                 "<key>IO80211InterfaceNetworkWoWDenyListed</key><false/>"
+                                 "</dict></dict>";
+    ASSERT_EQ(sendPlist(lpasOnly), 0);
+    ASSERT_EQ(gWowSetCalls.size(), 5u);
+    EXPECT_EQ(gWowSetCalls[4].enabled, 1);
+
+    auto getEn = makeReq(swlan::a80211::kWowEnabled, nullptr, 0);
+    EXPECT_EQ(swlan::net::apple80211(false, &getEn), 0);
+    EXPECT_EQ(getEn.req_val, 0);
+
     EXPECT_EQ(sendPlist("<dict><key>OtherProp</key><dict><key>A</key><true/></dict></dict>"), EOPNOTSUPP);
     EXPECT_EQ(sendPlist("<dict><key>IO80211InterfaceWoWParams</key><dict><key>IO80211InterfaceEnableWoW</key><true/>"),
               EOPNOTSUPP);
 
     auto prop = std::make_unique<swlan::a80211::set_property_data>();
     memset(prop.get(), 0, sizeof *prop);
-    auto shortReq = makeReq(swlan::a80211::kSetProperty, prop.get(), 4u);
-    EXPECT_EQ(swlan::net::apple80211(true, &shortReq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetProperty, prop.get(), 4u), EINVAL);
 
     prop->xml_len = 0u;
-    auto zeroXml = makeReq(swlan::a80211::kSetProperty, prop.get(), 8u);
-    EXPECT_EQ(swlan::net::apple80211(true, &zeroXml), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetProperty, prop.get(), 8u), EINVAL);
 
     prop->xml_len = 32u;
-    auto truncReq = makeReq(swlan::a80211::kSetProperty, prop.get(), 16u);
-    EXPECT_EQ(swlan::net::apple80211(true, &truncReq), EINVAL);
-
-    auto overReq = makeReq(swlan::a80211::kSetProperty, prop.get(), sizeof(*prop) + 1u);
-    EXPECT_EQ(swlan::net::apple80211(true, &overReq), EINVAL);
-
-    auto nullReq = makeReq(swlan::a80211::kSetProperty, nullptr, 16u);
-    EXPECT_EQ(swlan::net::apple80211(true, &nullReq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetProperty, prop.get(), 16u), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetProperty, prop.get(), sizeof(*prop) + 1u), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kSetProperty, nullptr, 16u), EINVAL);
 
     uint32_t cfg24[4] = {1u, 1u, 1u, 0u};
-    auto req496 = makeReq(496, cfg24, sizeof cfg24);
-    EXPECT_EQ(swlan::net::apple80211(true, &req496), EOPNOTSUPP);
+    EXPECT_EQ(doReq(true, 496, cfg24, sizeof cfg24), EOPNOTSUPP);
 }
 #endif
 
@@ -720,37 +694,46 @@ TEST_F(Apple80211PrivateMacTest, SetPropertyParsesWowParamsPlistAndRejectsMalfor
 TEST_F(Apple80211PrivateMacTest, WowLpasConfigUpdatesStateAndRejectsBadLenOr383)
 {
     swlan::a80211::wow_lpas_config cfg = {1u, 1u, 1u, 0u};
-    auto rq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg);
-    ASSERT_EQ(swlan::net::apple80211(true, &rq), 0);
+    ASSERT_EQ(doReq(true, swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg), 0);
     ASSERT_EQ(gWowSetCalls.size(), 1u);
     EXPECT_EQ(gWowSetCalls[0].enabled, 1);
 
     auto wowOut = std::make_unique<swlan::a80211::wow_parameter_data>();
-    auto getWow = makeReq(swlan::a80211::kWowParameters, wowOut.get(), sizeof *wowOut);
-    ASSERT_EQ(swlan::net::apple80211(false, &getWow), 0);
+    ASSERT_EQ(doReq(false, swlan::a80211::kWowParameters, wowOut.get(), sizeof *wowOut), 0);
     EXPECT_EQ(wowOut->enable_lpas, 1u);
     EXPECT_EQ(wowOut->enable_captive, 1u);
 
     cfg = {1u, 1u, 0u, 1u};
-    rq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg);
-    ASSERT_EQ(swlan::net::apple80211(true, &rq), 0);
+    ASSERT_EQ(doReq(true, swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg), 0);
     ASSERT_EQ(gWowSetCalls.size(), 2u);
     EXPECT_EQ(gWowSetCalls[1].enabled, 0);
 
-    auto getEn = makeReq(swlan::a80211::kWowEnabled, nullptr, 0);
-    EXPECT_EQ(swlan::net::apple80211(false, &getEn), 0);
-    EXPECT_EQ(getEn.req_val, 0);
+    int32_t v = -1;
+    EXPECT_EQ(getVal(swlan::a80211::kWowEnabled, v), 0);
+    EXPECT_EQ(v, 0);
 
-    auto shortRq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, 12u);
-    EXPECT_EQ(swlan::net::apple80211(true, &shortRq), EINVAL);
-    auto longRq = makeReq(swlan::a80211::kWowLpasConfig, &cfg, 20u);
-    EXPECT_EQ(swlan::net::apple80211(true, &longRq), EINVAL);
-    auto nullRq = makeReq(swlan::a80211::kWowLpasConfig, nullptr, sizeof cfg);
-    EXPECT_EQ(swlan::net::apple80211(true, &nullRq), EINVAL);
+    // LPAS enabled with 0 WoW clients (real iPadOS locked Wi-Fi state) must still keep the chip associated in sleep.
+    cfg = {0u, 1u, 0u, 0u};
+    ASSERT_EQ(doReq(true, swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg), 0);
+    ASSERT_EQ(gWowSetCalls.size(), 3u);
+    EXPECT_EQ(gWowSetCalls[2].enabled, 1);
+
+    v = -1;
+    EXPECT_EQ(getVal(swlan::a80211::kWowEnabled, v), 0);
+    EXPECT_EQ(v, 0);
+
+    // Turning both WoW and LPAS off parks/releases the chip.
+    cfg = {0u, 0u, 0u, 0u};
+    ASSERT_EQ(doReq(true, swlan::a80211::kWowLpasConfig, &cfg, sizeof cfg), 0);
+    ASSERT_EQ(gWowSetCalls.size(), 4u);
+    EXPECT_EQ(gWowSetCalls[3].enabled, 0);
+
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowLpasConfig, &cfg, 12u), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowLpasConfig, &cfg, 20u), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kWowLpasConfig, nullptr, sizeof cfg), EINVAL);
 
     uint8_t prop21[32] = {};
-    auto req383 = makeReq(383, prop21, sizeof prop21);
-    EXPECT_EQ(swlan::net::apple80211(true, &req383), EOPNOTSUPP);
+    EXPECT_EQ(doReq(true, 383, prop21, sizeof prop21), EOPNOTSUPP);
 }
 #endif
 
@@ -758,8 +741,7 @@ TEST_F(Apple80211PrivateMacTest, ChannelsInfoPopulatesDualBandRegulatoryTable)
 {
     auto info = std::make_unique<swlan::a80211::channels_info_data>();
     memset(info.get(), 0xAA, sizeof *info);
-    auto rq = makeReq(swlan::a80211::kChannelsInfo, info.get(), sizeof *info);
-    ASSERT_EQ(swlan::net::apple80211(false, &rq), 0);
+    ASSERT_EQ(doReq(false, swlan::a80211::kChannelsInfo, info.get(), sizeof *info), 0);
     EXPECT_EQ(info->version, 1u);
     ASSERT_EQ(info->count, 36u);
 
@@ -798,18 +780,14 @@ TEST_F(Apple80211PrivateMacTest, ChannelsInfoPopulatesDualBandRegulatoryTable)
     EXPECT_TRUE(sawCh52Dfs);
     EXPECT_TRUE(sawCh165);
 
-    auto shortRq = makeReq(swlan::a80211::kChannelsInfo, info.get(), 128u);
-    EXPECT_EQ(swlan::net::apple80211(false, &shortRq), EINVAL);
+    EXPECT_EQ(doReq(false, swlan::a80211::kChannelsInfo, info.get(), 128u), EINVAL);
 }
 
 TEST_F(Apple80211PrivateMacTest, LqmSummaryPowerDebugMcsAndRangingCapsUseCachedTelemetry)
 {
     auto lqm = std::make_unique<swlan::a80211::lqm_summary_data>();
-    auto lqmRq = makeReq(swlan::a80211::kLqmSummary, lqm.get(), sizeof *lqm);
-    EXPECT_EQ(swlan::net::apple80211(false, &lqmRq), ENOENT);
-
-    auto mcsRq = makeReq(swlan::a80211::kMcs, nullptr, 0);
-    EXPECT_EQ(swlan::net::apple80211(false, &mcsRq), ENOENT);
+    EXPECT_EQ(doReq(false, swlan::a80211::kLqmSummary, lqm.get(), sizeof *lqm), ENOENT);
+    EXPECT_EQ(doReq(false, swlan::a80211::kMcs), ENOENT);
 
     gStatus.state = SWLAN_STA_UP;
     gStatus.signal_dbm = -52;
@@ -827,7 +805,7 @@ TEST_F(Apple80211PrivateMacTest, LqmSummaryPowerDebugMcsAndRangingCapsUseCachedT
     gTelemetry.valid = 1;
     gNowNs = 123456789000ULL;
 
-    ASSERT_EQ(swlan::net::apple80211(false, &lqmRq), 0);
+    ASSERT_EQ(doReq(false, swlan::a80211::kLqmSummary, lqm.get(), sizeof *lqm), 0);
     EXPECT_EQ(lqm->rssi, -52);
     EXPECT_EQ(lqm->snr, 40);
     EXPECT_EQ(lqm->tx_frames, 12345u);
@@ -837,13 +815,12 @@ TEST_F(Apple80211PrivateMacTest, LqmSummaryPowerDebugMcsAndRangingCapsUseCachedT
     EXPECT_EQ(lqm->rx_mcast_frames, 4321u);
     EXPECT_EQ(lqm->rx_total_frames, 54321u);
 
-    mcsRq = makeReq(swlan::a80211::kMcs, nullptr, 0);
-    ASSERT_EQ(swlan::net::apple80211(false, &mcsRq), 0);
-    EXPECT_EQ(mcsRq.req_val, 9);
+    int32_t mcs = -1;
+    ASSERT_EQ(getVal(swlan::a80211::kMcs, mcs), 0);
+    EXPECT_EQ(mcs, 9);
 
     auto pwr = std::make_unique<swlan::a80211::power_debug_info_data>();
-    auto pwrRq = makeReq(swlan::a80211::kPowerDebugInfo, pwr.get(), sizeof *pwr);
-    ASSERT_EQ(swlan::net::apple80211(false, &pwrRq), 0);
+    ASSERT_EQ(doReq(false, swlan::a80211::kPowerDebugInfo, pwr.get(), sizeof *pwr), 0);
     EXPECT_EQ(pwr->instant_time_stamp, 123u);
     EXPECT_EQ(pwr->instant_time_stamp_usec, 456789u);
     EXPECT_EQ(pwr->instant_associated_sleep_duration, 9876u);
@@ -852,90 +829,67 @@ TEST_F(Apple80211PrivateMacTest, LqmSummaryPowerDebugMcsAndRangingCapsUseCachedT
     EXPECT_EQ(pwr->cached_associated_sleep_duration, 9876u);
 
     swlan::a80211::ranging_caps_data caps = {};
-    auto capsRq = makeReq(swlan::a80211::kRangingCaps, &caps, sizeof caps);
-    ASSERT_EQ(swlan::net::apple80211(false, &capsRq), 0);
+    ASSERT_EQ(doReq(false, swlan::a80211::kRangingCaps, &caps, sizeof caps), 0);
     EXPECT_EQ(caps.version, 1u);
     EXPECT_EQ(caps.count, 0u);
 }
 
 TEST_F(Apple80211PrivateMacTest, VerifiedSetSelectorsValidatePayloadSizesAndIoucWorks)
 {
-    auto hostApOff = makeReq(swlan::a80211::kHostApMode, nullptr, 0);
-    hostApOff.req_val = 0;
-    EXPECT_EQ(swlan::net::apple80211(true, &hostApOff), 0);
-    hostApOff.req_val = 1;
-    EXPECT_EQ(swlan::net::apple80211(true, &hostApOff), EOPNOTSUPP);
+    EXPECT_EQ(doReq(true, swlan::a80211::kHostApMode, nullptr, 0, 0), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kHostApMode, nullptr, 0, 1), EOPNOTSUPP);
 
     swlan::a80211::btcoex_profile_req btProf = {};
     btProf.version = 1;
-    auto btRq = makeReq(swlan::a80211::kBtCoexProfile, &btProf, sizeof btProf);
-    EXPECT_EQ(swlan::net::apple80211(true, &btRq), 0);
-    btRq.req_len = 8;
-    EXPECT_EQ(swlan::net::apple80211(true, &btRq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kBtCoexProfile, &btProf, sizeof btProf), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kBtCoexProfile, &btProf, 8u), EINVAL);
 
-    auto btActiveSet = makeReq(swlan::a80211::kBtCoexProfileActive, nullptr, 0);
-    btActiveSet.req_val = 1;
-    EXPECT_EQ(swlan::net::apple80211(true, &btActiveSet), 0);
-    auto btActiveGet = makeReq(swlan::a80211::kBtCoexProfileActive, nullptr, 0);
-    EXPECT_EQ(swlan::net::apple80211(false, &btActiveGet), 0);
-    EXPECT_EQ(btActiveGet.req_val, 1);
+    int32_t v = -1;
+    EXPECT_EQ(doReq(true, swlan::a80211::kBtCoexProfileActive, nullptr, 0, 1), 0);
+    EXPECT_EQ(getVal(swlan::a80211::kBtCoexProfileActive, v), 0);
+    EXPECT_EQ(v, 1);
 
-    auto displaySet = makeReq(swlan::a80211::kDisplayState, nullptr, 0);
-    displaySet.req_val = 0;
-    EXPECT_EQ(swlan::net::apple80211(true, &displaySet), 0);
-    auto displayGet = makeReq(swlan::a80211::kDisplayState, nullptr, 0);
-    EXPECT_EQ(swlan::net::apple80211(false, &displayGet), 0);
-    EXPECT_EQ(displayGet.req_val, 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kDisplayState, nullptr, 0, 0), 0);
+    EXPECT_EQ(getVal(swlan::a80211::kDisplayState, v), 0);
+    EXPECT_EQ(v, 0);
 
     swlan::a80211::mode_6g_req m6 = {1u, 0u};
-    auto m6Rq = makeReq(swlan::a80211::k6GMode, &m6, sizeof m6);
-    EXPECT_EQ(swlan::net::apple80211(true, &m6Rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::k6GMode, &m6, sizeof m6), 0);
 
     uint8_t b = 1;
     for (int32_t sel :
          {swlan::a80211::kDhcpRenewalData, swlan::a80211::kMovingNetwork, swlan::a80211::kFastlaneProfileState,
           swlan::a80211::kInterfaceSetting, swlan::a80211::kExternalPowerState, swlan::a80211::kInfraEnumerated}) {
-        auto rq = makeReq(sel, &b, sizeof b);
-        EXPECT_EQ(swlan::net::apple80211(true, &rq), 0) << "selector " << sel;
-        rq.req_len = 2;
-        EXPECT_EQ(swlan::net::apple80211(true, &rq), EINVAL) << "selector " << sel;
+        EXPECT_EQ(doReq(true, sel, &b, sizeof b), 0) << "selector " << sel;
+        EXPECT_EQ(doReq(true, sel, &b, 2u), EINVAL) << "selector " << sel;
     }
 
     uint32_t u = 1;
     for (int32_t sel : {swlan::a80211::kMimoConfig, swlan::a80211::kPowerProfile, swlan::a80211::kRealTime3PartyApp}) {
-        auto rq = makeReq(sel, &u, sizeof u);
-        EXPECT_EQ(swlan::net::apple80211(true, &rq), 0) << "selector " << sel;
-        rq.req_len = 1;
-        EXPECT_EQ(swlan::net::apple80211(true, &rq), EINVAL) << "selector " << sel;
+        EXPECT_EQ(doReq(true, sel, &u, sizeof u), 0) << "selector " << sel;
+        EXPECT_EQ(doReq(true, sel, &u, 1u), EINVAL) << "selector " << sel;
     }
 
-    auto hbRq = makeReq(swlan::a80211::kHeartbeat, nullptr, 0);
-    EXPECT_EQ(swlan::net::apple80211(true, &hbRq), 0);
-    hbRq.req_len = 4;
-    EXPECT_EQ(swlan::net::apple80211(true, &hbRq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kHeartbeat), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kHeartbeat, nullptr, 4u), EINVAL);
 
     swlan::a80211::app_state_req app = {1u, 0u};
-    auto appRq = makeReq(swlan::a80211::kAppState, &app, sizeof app);
-    EXPECT_EQ(swlan::net::apple80211(true, &appRq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kAppState, &app, sizeof app), 0);
 
     swlan::a80211::ipv4_params_req v4 = {};
-    auto v4Rq = makeReq(swlan::a80211::kIpv4Params, &v4, sizeof v4);
-    EXPECT_EQ(swlan::net::apple80211(true, &v4Rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kIpv4Params, &v4, sizeof v4), 0);
 
     swlan::a80211::ipv6_params_req v6 = {};
     v6.count = 2;
-    auto v6Rq = makeReq(swlan::a80211::kIpv6Params, &v6, sizeof v6);
-    EXPECT_EQ(swlan::net::apple80211(true, &v6Rq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kIpv6Params, &v6, sizeof v6), 0);
     v6.count = 11;
-    EXPECT_EQ(swlan::net::apple80211(true, &v6Rq), EINVAL);
+    EXPECT_EQ(doReq(true, swlan::a80211::kIpv6Params, &v6, sizeof v6), EINVAL);
 
     swlan::a80211::roam_params_req roam = {};
-    auto roamRq = makeReq(swlan::a80211::kRoamParams, &roam, sizeof roam);
-    EXPECT_EQ(swlan::net::apple80211(true, &roamRq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kRoamParams, &roam, sizeof roam), 0);
 
     swlan::a80211::accessory_state_req acc = {};
-    auto accRq = makeReq(swlan::a80211::kAccessoryState, &acc, sizeof acc);
-    EXPECT_EQ(swlan::net::apple80211(true, &accRq), 0);
+    EXPECT_EQ(doReq(true, swlan::a80211::kAccessoryState, &acc, sizeof acc), 0);
 
     // UserClient kernel-buffer GET and SET path (scalar GET + buffer GET + SET).
     int32_t val = 0;
@@ -966,32 +920,30 @@ TEST_F(Apple80211PrivateMacTest, ConcurrentRequestsNeverCorruptPerCallBuffersOrH
             auto wowOut = std::make_unique<swlan::a80211::wow_parameter_data>();
             for (unsigned i = 0; i < kIters; ++i) {
                 memset(chans.get(), 0x5A, sizeof *chans);
-                auto chRq = makeReq(swlan::a80211::kSupportedChannels, chans.get(), sizeof *chans);
-                if (swlan::net::apple80211(false, &chRq) != 0 || chans->version != 1u || chans->count != 36u)
+                if (doReq(false, swlan::a80211::kSupportedChannels, chans.get(), sizeof *chans) != 0 ||
+                    chans->version != 1u || chans->count != 36u)
                     failures.fetch_add(1u, std::memory_order_relaxed);
 
                 char drvVer[256] = {};
-                auto verRq = makeReq(swlan::a80211::kDriverVersion, drvVer, sizeof drvVer);
-                if (swlan::net::apple80211(false, &verRq) != 0 || strcmp(drvVer, "SwitchWLAN 1") != 0)
+                if (doReq(false, swlan::a80211::kDriverVersion, drvVer, sizeof drvVer) != 0 ||
+                    strcmp(drvVer, "SwitchWLAN 1") != 0)
                     failures.fetch_add(1u, std::memory_order_relaxed);
 
-                auto dispSet = makeReq(swlan::a80211::kDisplayState, nullptr, 0);
-                dispSet.req_val = static_cast<int32_t>((t + i) & 1u);
-                if (swlan::net::apple80211(true, &dispSet) != 0)
+                if (doReq(true, swlan::a80211::kDisplayState, nullptr, 0, static_cast<int32_t>((t + i) & 1u)) != 0)
                     failures.fetch_add(1u, std::memory_order_relaxed);
 
-                auto dispGet = makeReq(swlan::a80211::kDisplayState, nullptr, 0);
-                if (swlan::net::apple80211(false, &dispGet) != 0 || (dispGet.req_val != 0 && dispGet.req_val != 1))
+                int32_t dispVal = -1;
+                if (getVal(swlan::a80211::kDisplayState, dispVal) != 0 || (dispVal != 0 && dispVal != 1))
                     failures.fetch_add(1u, std::memory_order_relaxed);
 
                 memset(chInfo.get(), 0xA5, sizeof *chInfo);
-                auto ciRq = makeReq(swlan::a80211::kChannelsInfo, chInfo.get(), sizeof *chInfo);
-                if (swlan::net::apple80211(false, &ciRq) != 0 || chInfo->version != 1u || chInfo->count != 36u)
+                if (doReq(false, swlan::a80211::kChannelsInfo, chInfo.get(), sizeof *chInfo) != 0 ||
+                    chInfo->version != 1u || chInfo->count != 36u)
                     failures.fetch_add(1u, std::memory_order_relaxed);
 
                 memset(wowOut.get(), 0xCC, sizeof *wowOut);
-                auto wowRq = makeReq(swlan::a80211::kWowParameters, wowOut.get(), sizeof *wowOut);
-                if (swlan::net::apple80211(false, &wowRq) != 0 || wowOut->version != 1u)
+                if (doReq(false, swlan::a80211::kWowParameters, wowOut.get(), sizeof *wowOut) != 0 ||
+                    wowOut->version != 1u)
                     failures.fetch_add(1u, std::memory_order_relaxed);
             }
         });

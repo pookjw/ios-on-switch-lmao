@@ -65,7 +65,10 @@ TEST(TegraSPISource, AsyncQueueNeverHoldsIOLockAcrossTransfers)
                               "IOSimpleLockUnlockEnableInterrupt(b.qLock, s);"));
 
     const CodeText complete = Block(spi, "void completeCallEntry(");
-    EXPECT_TRUE(complete.before("IOSimpleLockUnlockEnableInterrupt(b.qLock, s);", "cb(ctx, status);"));
+    EXPECT_TRUE(complete.has("switch_bus_drain_done("));
+    const CodeText drain =
+        Block(SourceText("../../../kits/SwitchLock/SwitchBusQueue.h"), "void switch_bus_drain_done(");
+    EXPECT_TRUE(drain.before("unlockBus(b, s);", "cb(ctx, status);"));
 }
 
 TEST(TegraSPISource, InitPublishesAtomicallyAndDoesNotLeakMappings)
@@ -73,8 +76,7 @@ TEST(TegraSPISource, InitPublishesAtomicallyAndDoesNotLeakMappings)
     const std::string spi = SourceText("../TegraSPI.cpp");
 
     const CodeText setup = Block(spi, "IOLock *setupLock()");
-    EXPECT_TRUE(setup.has("__atomic_load_n(&gSetupLock, __ATOMIC_ACQUIRE)"));
-    EXPECT_TRUE(setup.has("__atomic_compare_exchange_n(&gSetupLock"));
+    EXPECT_TRUE(setup.has("switch_lazy_lock(gSetupLock)"));
 
     const CodeText map = Block(spi, "bool mapRegisters()");
     EXPECT_TRUE(map.has("if (!gCar) gCar = switch_mmio_map(kCarPA, kCarSize);"));
@@ -88,4 +90,24 @@ TEST(TegraSPISource, InitPublishesAtomicallyAndDoesNotLeakMappings)
     EXPECT_TRUE(init.has("__atomic_load_n(&b.initialized, __ATOMIC_ACQUIRE)"));
     EXPECT_TRUE(init.has("__atomic_store_n(&b.ready, true, __ATOMIC_RELEASE);"));
     EXPECT_TRUE(init.has("__atomic_store_n(&b.initialized, true, __ATOMIC_RELEASE);"));
+}
+
+TEST(TegraSPISource, SuspendDrainsThreadCallsBeforeClockGateAndTimeoutReadsLocked)
+{
+    const std::string spi = SourceText("../TegraSPI.cpp");
+
+    const CodeText timeoutRead(switch_ios::test::Between(
+        Body(spi, "void handleTimeout("), "const uint32_t myGen = b.wireGen;", "if ((trans & TRANS_RDY)"));
+    EXPECT_TRUE(timeoutRead.before("switch_mmio_read32(b.regs, TRANS_STATUS)", "unlockBus(b, s);"));
+    EXPECT_TRUE(timeoutRead.before("switch_mmio_read32(b.regs, INTR_MASK)", "unlockBus(b, s);"));
+
+    const CodeText suspend = Block(spi, "extern \"C\" void tegra_spi_suspend(");
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.timeoutCall)", "thread_call_cancel_wait(b.pumpCall)"));
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.pumpCall)", "thread_call_cancel_wait(b.completeCall)"));
+    EXPECT_TRUE(suspend.before("thread_call_cancel_wait(b.completeCall)", "b.irqNub->disableInterrupt(0);"));
+    EXPECT_TRUE(suspend.before("b.irqNub->disableInterrupt(0);", "info.enable + 4"));
+
+    const CodeText resume = Block(spi, "extern \"C\" void tegra_spi_resume(");
+    EXPECT_TRUE(resume.has("b.doneHead != nullptr"));
+    EXPECT_TRUE(resume.has("thread_call_enter(b.completeCall)"));
 }

@@ -10,6 +10,7 @@
 #include "XusbPartitions.h"
 #include "XusbPorts.h"
 #include "XusbUtmiPad.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
 
 namespace xhost {
 namespace {
@@ -54,17 +55,10 @@ IOSimpleLock *gMmioLock;
 
 IOSimpleLock *mmioLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gMmioLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(lock != nullptr, 1))
-        return lock;
-    IOSimpleLock *fresh = IOSimpleLockAlloc();
-    if (!fresh)
+    IOSimpleLock *lock = switch_lazy_simple_lock(gMmioLock);
+    if (__builtin_expect(!lock, 0))
         panic("SwitchUSB: no memory for XUSB host MMIO lock");
-    IOSimpleLock *none = nullptr;
-    if (__atomic_compare_exchange_n(&gMmioLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOSimpleLockFree(fresh);
-    return none;
+    return lock;
 }
 }  // namespace
 

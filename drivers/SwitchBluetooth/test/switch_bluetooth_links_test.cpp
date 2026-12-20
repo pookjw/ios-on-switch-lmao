@@ -368,4 +368,20 @@ TEST_F(Links, RailKeyTableEvictsOldestWhenFull)
     EXPECT_EQ(Bytes(kept.begin() + 6, kept.end()), key);
 }
 
+TEST_F(Links, AcceptedGamepadRecordedForConnectionCompleteRegardlessOfRequestedRole)
+{
+    note(hciAddr(kRight), 0x000508);
+    EXPECT_EQ(accept(kRight, 1), std::make_tuple(1, 0, 0x000508u));
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kRight).data()), 1);
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kRight).data()), 0);
+
+    note(hciAddr(kLeft), 0x000508);
+    EXPECT_EQ(accept(kLeft, 0), std::make_tuple(0, 0, 0u));
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kLeft).data()), 1);
+
+    note(hciAddr(kAirPods), 0x240418);
+    EXPECT_EQ(accept(kAirPods, 1), std::make_tuple(0, 1, 0u));
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kAirPods).data()), 0);
+}
+
 }  // namespace

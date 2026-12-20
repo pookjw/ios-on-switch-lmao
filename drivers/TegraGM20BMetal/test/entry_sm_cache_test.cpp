@@ -14,49 +14,16 @@ constexpr uint32_t kSetActiveZcullRegion = 0x1590;
 constexpr uint32_t kDataConst = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE) |
                                 NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE);
 
-struct Method {
-    uint32_t subc, method, value;
-};
+using Method = kernel_model::Method;
 
 std::vector<Method> submitted(size_t first)
 {
-    std::vector<Method> out;
-    const auto &jobs = kernel_model::model.jobs;
-    for (size_t j = first; j < jobs.size(); j++) {
-        uint32_t op = 0, subc = 0, m = 0, left = 0;
-        for (const uint32_t w : jobs[j].words) {
-            if (left) {
-                out.push_back({subc, m, w});
-                left--;
-                if (op == 1 || op == 5)
-                    m += 4;
-                if (op == 5)
-                    op = 3;
-                continue;
-            }
-            if (!w)
-                continue;
-            op = w >> 29;
-            subc = w >> 13 & 7;
-            m = (w & 0xfff) << 2;
-            if (op == 4)
-                out.push_back({subc, m, w >> 16 & 0x1fff});
-            else
-                left = w >> 16 & 0x1fff;
-        }
-    }
-    return out;
+    return kernel_model::decodedMethods(first);
 }
 
 gm20b::CapturedProgram makeProgram(const char *id, uint8_t mark, uint32_t codeBytes = 64)
 {
-    gm20b::CapturedProgram p;
-    p.image.assign(80 + codeBytes, 0);
-    p.image[80] = mark;
-    p.id = id;
-    p.gprs = 8;
-    p.cbufTypes = {gm20b::CbufRoot, gm20b::CbufSet};
-    return p;
+    return harness::capturedProgram(id, mark, {gm20b::CbufRoot, gm20b::CbufSet}, codeBytes);
 }
 
 gm20b::RuntimeRecord uboRecord(uint64_t key, bool withTexture = false)
@@ -82,23 +49,8 @@ gm20b::RuntimeRecord uboRecord(uint64_t key, bool withTexture = false)
 
 uint32_t entryShaderInvalBits(const std::vector<uint32_t> &words)
 {
-    for (size_t at = 0; at < words.size();) {
-        const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                       method = (h & 0xfff) << 2;
-        if (!h)
-            continue;
-        if (form == 4) {
-            if (subc == 0 && method == kShaderCachesNoWfi)
-                return count;
-            continue;
-        }
-        for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
-            const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
-            if (subc == 0 && m == kShaderCachesNoWfi)
-                return words[at];
-        }
-    }
-    return 0;
+    const auto vals = kernel_model::methodValues(words, kShaderCachesNoWfi);
+    return vals.empty() ? 0u : vals.front();
 }
 
 size_t countMethod(const std::vector<Method> &ms, uint32_t method)

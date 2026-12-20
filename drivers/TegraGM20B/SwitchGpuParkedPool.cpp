@@ -123,19 +123,6 @@ bool reclaimParkedStep(bool pressure, bool room)
 	return progressed;
 }
 
-bool parkedNotifyDemand(uint64_t bytes)
-{
-	ParkedPool *p = parkedPoolExisting();
-	if (!p || !bytes)
-		return false;
-	IOLockLock(p->lock);
-	const bool hasCached = p->lru.cachedCount() != 0u;
-	if (hasCached)
-		p->demandBytes = switch_gpu_park_clamp_demand(p->demandBytes, bytes);
-	IOLockUnlock(p->lock);
-	return hasCached;
-}
-
 bool parkedHasAny()
 {
 	ParkedPool *p = parkedPoolExisting();
@@ -419,10 +406,18 @@ bool AGXDeviceUserClient::reclaimParkedBo(uint64_t handle)
 		}
 		retiredTail_ = at;
 		if (idle) {
+			bool needsL2Flush = false;
 			IOLockLock(unmapLock_);
-			for (RetiredBinding *record = idle; record; record = record->next)
+			for (RetiredBinding *record = idle; record; record = record->next) {
+				if (record->needsL2Flush ||
+				    switch_gpu_mapping_needs_ltc_flush(record->mapping))
+					needsL2Flush = true;
+				switch_gpu_mapping_mark_l2_flushed(record->mapping);
 				switch_gpu_vm_unmap(vm_, &record->mapping);
+			}
 			IOLockUnlock(unmapLock_);
+			if (needsL2Flush)
+				tgm_ltc_flush();
 			while (idle) {
 				RetiredBinding *next = idle->next;
 				noteBind(TGM_BIND_GONE, idle->va, idle->range, idle->bo, 0,
@@ -439,33 +434,22 @@ bool AGXDeviceUserClient::reclaimParkedBo(uint64_t handle)
 	if (!bo->bindings) {
 		// Keep bo->buffer and bo->parkedBacking intact until concurrent submitters exit.
 		IOLockUnlock(lock_);
-		if (passSubmitters(false)) {
-			ReclaimedBacking *done = nullptr;
+		if (!passSubmitters(false)) {
 			IOLockLock(lock_);
-			if (!submitGate_.closed()) {
-				if (Bo *still = findBo(handle);
-				    still && still->parkState == SwitchGpuParkState::Reclaiming &&
-				    !still->bindings && still->reclaimPayload)
-					done = detachReclaimedLocked(still);
+			if (submitGate_.closed()) {
+				IOLockUnlock(lock_);
+				return false;
+			}
+			if (!__atomic_load_n(&retirementStopped_, __ATOMIC_ACQUIRE) &&
+			    releaseCall_) {
+				if (Bo *still = findBo(handle))
+					parkFinishReclaimLocked(still);
+				IOLockUnlock(lock_);
+				return true;
 			}
 			IOLockUnlock(lock_);
-			if (done)
-				releaseReclaimedOne(done);
-			return true;
+			passSubmitters(true);
 		}
-		IOLockLock(lock_);
-		if (submitGate_.closed()) {
-			IOLockUnlock(lock_);
-			return false;
-		}
-		if (!__atomic_load_n(&retirementStopped_, __ATOMIC_ACQUIRE) && releaseCall_) {
-			if (Bo *still = findBo(handle))
-				parkFinishReclaimLocked(still);
-			IOLockUnlock(lock_);
-			return true;
-		}
-		IOLockUnlock(lock_);
-		passSubmitters(true);
 		ReclaimedBacking *done = nullptr;
 		IOLockLock(lock_);
 		if (!submitGate_.closed()) {

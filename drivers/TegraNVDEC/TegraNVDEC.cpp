@@ -180,27 +180,24 @@ constexpr SwitchEngineProd kProd[] = {
 
 bool powerUp(bool *wasOn)
 {
-    const auto failed = [](unsigned partition) {
-        snprintf(gLine, sizeof(gLine),
-                 "N1 FAIL partition %u did not come up (PWRGATE_TOGGLE %#x STATUS %#x REMOVE_CLAMPING_CMD %#x "
-                 "CLAMP_STATUS %#x CLK_OUT_ENB_Y %#x RST_DEVICES_Y %#x)",
-                 partition, switch_pmc_read(PWRGATE_TOGGLE), switch_pmc_read(PWRGATE_STATUS),
-                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_Y),
-                 switch_car_read(RST_DEVICES_Y));
-        return false;
-    };
     if (!switch_pmc_partition_is_on(kNvjpgPartition)) {
         bool nvjpgWasOn = false;
-        if (!switch_engine_power_up(kNvjpgPower, &nvjpgWasOn))
-            return failed(kNvjpgPartition);
+        if (!switch_engine_power_up(kNvjpgPower, &nvjpgWasOn)) {
+            switch_engine_power_fail_line(gLine, sizeof(gLine), "N1", kNvjpgPartition, CLK_OUT_ENB_Y, RST_DEVICES_Y,
+                                          "Y");
+            return false;
+        }
         switch_car_clock_disable(kNvjpgClock);
     }
-    switch_car_write(CLK_SOURCE_NVDEC, switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz));
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn))
-        return failed(kPartition);
-    switch_engine_prod(gNvdec, kProd, sizeof(kProd) / sizeof(kProd[0]));
+    tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVDEC);
+    if (!switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_NVDEC,
+                                      switch_engine_clock_source(SWITCH_ENGINE_BUS_C3, &gClockKHz), gNvdec, kProd,
+                                      sizeof(kProd) / sizeof(kProd[0]), "N1", CLK_OUT_ENB_Y, RST_DEVICES_Y, "Y", gLine,
+                                      sizeof(gLine))) {
+        if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC) && switch_pmc_partition_is_on(kNvjpgPartition))
+            (void)switch_engine_power_down(kNvjpgPower);
+        return false;
+    }
     return true;
 }
 
@@ -215,8 +212,8 @@ bool loadImage()
                  static_cast<unsigned long>(length));
         return false;
     }
-    if (!gFirmware.memory) {  // kept for resume: the falcon is reloaded from it after SC7
-        if (!switch_dma_alloc(&gFirmware, gImage.size)) {
+    if (!gFirmware.va) {  // kept for resume: the falcon is reloaded from it after SC7
+        if (!tegra_nvdec_static_alloc(gImage.size, &gFirmware)) {
             snprintf(gLine, sizeof(gLine), "N1 FAIL no contiguous %u-byte firmware buffer below 4 GiB", gImage.size);
             return false;
         }
@@ -408,7 +405,7 @@ void bringUpStages()
     }
     bool wasOn = false;
     gLine[0] = 0;
-    if (!switch_dma_alloc(&gSetup, static_cast<size_t>(kSetupSlots) * kSetupSlotBytes) || !loadImage()) {
+    if (!tegra_nvdec_static_alloc(static_cast<size_t>(kSetupSlots) * kSetupSlotBytes, &gSetup) || !loadImage()) {
         IOLog("TegraNVDEC: %s\n", gLine[0] ? gLine : "N1 FAIL no contiguous setup slots below 4 GiB");
         giveUp();
         return;
@@ -458,7 +455,7 @@ void bringUpStages()
         return;
     }
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_NVDEC, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     gPublished = !tegra_nvdec_publish();
     if (!gPublished)
@@ -597,6 +594,8 @@ int gateOff(void *, bool drain)
     IOLockLock(power);
     gErrors.off();
     const bool off = switch_engine_power_down(kPower);
+    if (off && tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC) && switch_pmc_partition_is_on(kNvjpgPartition))
+        (void)switch_engine_power_down(kNvjpgPower);
     IOLockUnlock(power);
     return off ? SWITCH_ENGINE_GATE_OFF : -5;
 }
@@ -607,6 +606,12 @@ void engineSuspend()
     switch_nvdec_jobs_settle();
     switch_nvdec_completions_drain();
     gGate.drainAndSuspend();
+    IOLock *power = tegra_nvdec_power_lock();
+    IOLockLock(power);
+    if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC) && !switch_pmc_partition_is_on(kPartition) &&
+        switch_pmc_partition_is_on(kNvjpgPartition))
+        (void)switch_engine_power_down(kNvjpgPower);
+    IOLockUnlock(power);
     tegra_nvdec_memory_detach();
     gAttached = false;
 }
@@ -638,12 +643,7 @@ void switch_nvdec_power_done()
 
 bool switch_nvdec_power_hold()
 {
-    gGate.platform().lock();
-    const bool powered = gGate.powered();
-    if (powered)
-        gGate.holdLocked();
-    gGate.platform().unlock();
-    return powered;
+    return gGate.holdIfPowered();
 }
 
 void switch_nvdec_power_release()
@@ -680,14 +680,9 @@ extern "C" int tegra_nvdec_probe(void)
         settle(-1);
         return 0;
     }
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraNVDEC: could not start the bring-up thread\n");
+    if (switch_engine_probe_start(&started, bringUp, "TegraNVDEC") != 0) {
         settle(-1);
         return -1;
     }
-    thread_deallocate(thread);
     return 0;
 }

@@ -4,6 +4,7 @@
 #include "channel.h"
 #include "timer.h"
 #include "control.h"
+#include "test_support.h"
 
 union switch_test_memory {
     uint64_t alignment;
@@ -27,12 +28,6 @@ static int switch_submit_mode, switch_deferred, switch_expire_before_submit;
 volatile uint32_t switch_excursion_test_results[50];
 volatile uint32_t switch_excursion_test_done;
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
 #if DEVELOPMENT || DEBUG
 void switch_a3_control_record(uint16_t reason, int error, const struct switch_a3_owner *owner,
                               const struct switch_a3_timer *timer, const uint64_t *actual, uint32_t channels)
@@ -46,30 +41,10 @@ void switch_a3_control_record(uint16_t reason, int error, const struct switch_a3
 }
 #endif
 
-static void switch_zero(void *address, size_t bytes)
-{
-    uint8_t *out = address;
-    for (size_t index = 0; index < bytes; ++index)
-        out[index] = 0;
-}
+#define switch_zero switch_test_zero
 
-__attribute__((used)) void *memset(void *address, int value, size_t bytes)
-{
-    uint8_t *out = address;
-    for (size_t index = 0; index < bytes; ++index)
-        out[index] = value;
-    return address;
-}
-
-static uint64_t switch_excursion_heap[32];
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    if (length > sizeof switch_excursion_heap)
-        return NULL;
-    switch_zero(switch_excursion_heap, length);
-    return switch_excursion_heap;
-}
+SWITCH_A3_DEFINE_MEM_FUNCS()
+SWITCH_A3_DEFINE_SINGLE_HEAP(256)
 
 static void switch_write_pointer(void *base, unsigned offset, const void *value)
 {

@@ -111,7 +111,7 @@ TEST(XnuA64xTrapsSource, EveryHandledTrapIsNoted)
         EXPECT_THAT(emulate.substr(line, at - line), HasSubstr("switch_a64x_trap_noted(c, "))
             << "the handled return at offset " << at;
     }
-    EXPECT_EQ(returns, 5u);
+    EXPECT_EQ(returns, 6u);
 }
 
 TEST(XnuA64xTrapsSource, TextMappingIsBoundedByExecVmsize)

@@ -115,4 +115,22 @@ TEST(SwitchTime, CachedScaleReentrancyDoesNotSpin)
     const switch_time_scale second = switch_time_scale_cached(&cached, &state, 24'000'000ULL);
     EXPECT_EQ(switch_time_ticks_to_us(&second, 19200u), 1000u);
 }
+
+TEST(SwitchTime, BurstWindowDetectsStormAndResetsAfterWindow)
+{
+    switch_burst_window w = {};
+    constexpr uint64_t kOneSecNs = 1'000'000'000ULL;
+    const uint64_t t0 = switch_abs_from_ms(2000);
+    uint64_t elapsed = 0;
+    EXPECT_FALSE(switch_burst_window_hit(&w, t0, kOneSecNs, 3, &elapsed));
+    EXPECT_EQ(w.count, 1u);
+    EXPECT_FALSE(switch_burst_window_hit(&w, t0 + switch_abs_from_ms(10), kOneSecNs, 3, &elapsed));
+    EXPECT_FALSE(switch_burst_window_hit(&w, t0 + switch_abs_from_ms(20), kOneSecNs, 3, &elapsed));
+    EXPECT_TRUE(switch_burst_window_hit(&w, t0 + switch_abs_from_ms(30), kOneSecNs, 3, &elapsed));
+    EXPECT_EQ(w.count, 4u);
+    EXPECT_EQ(elapsed / 1'000'000ULL, 30u);
+
+    EXPECT_FALSE(switch_burst_window_hit(&w, t0 + switch_abs_from_ms(1001), kOneSecNs, 3, &elapsed));
+    EXPECT_EQ(w.count, 1u);
+}
 }  // namespace

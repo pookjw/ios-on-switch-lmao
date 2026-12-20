@@ -48,10 +48,10 @@ def find(tree: list, *path: str) -> list:
     return tree
 
 
-# The iPads the pinned IPSW kinds are for: model -> (platform-name, chip-id, soc-generation, model-number, regulatory).
+# The iPads the pinned IPSW kinds are for: model -> (platform-name, chip-id, board-id, soc-generation, model-number, regulatory).
 SOCS = {
-    b'iPad7,1\0': (b't8011\0', 0x8011, b'H9\0', b'MQDA2', b'A1670'),
-    b'iPad12,1\0': (b't8030\0', 0x8030, b'H12\0', b'MK2K3', b'A2602'),
+    b'iPad7,1\0': (b't8011\0', 0x8011, 0x0C, b'H9\0', b'MQDA2', b'A1670'),
+    b'iPad12,1\0': (b't8030\0', 0x8030, 0x18, b'H12\0', b'MK2K3', b'A2602'),
 }
 
 
@@ -79,13 +79,14 @@ class Identity(unittest.TestCase):
         self.assertEqual(root['compatible'], board + b'\0nvidia,fric\0nintendo,nx\0')
 
     def test_soc_is_the_ipads(self):
-        platform, chip, generation, model_number, regulatory = SOCS[properties(self.apple)['model']]
+        platform, chip, board_id, generation, model_number, regulatory = SOCS[properties(self.apple)['model']]
         root = properties(self.tree)
         self.assertEqual(root['platform-name'], platform)
         self.assertEqual(root['model-number'], model_number.ljust(32, b'\0'))
         self.assertEqual(root['regulatory-model-number'], regulatory.ljust(32, b'\0'))
         chosen = properties(find(self.tree, 'chosen'))
         self.assertEqual(chosen['chip-id'], struct.pack('<I', chip))
+        self.assertEqual(chosen['board-id'], struct.pack('<I', board_id))
         for key in (
             'certificate-production-status',
             'certificate-security-mode',
@@ -103,6 +104,17 @@ class Identity(unittest.TestCase):
             self.assertEqual(product.get(key), apple.get(key), key)
         self.assertEqual(product['model'], properties(self.apple)['model'])
         self.assertEqual(product['artwork-display-gamut'], b'sRGB\0')
+        self.assertEqual(product['has-applelpm'], struct.pack('<I', 0))
+
+    def test_product_forces_has_applelpm_zero_even_when_apple_enables_it(self):
+        mutated, _ = self.adt_edit.adt_parse(apple_tree())
+        self.adt_edit.put(self.adt_edit.child(mutated, 'product'), 'has-applelpm', struct.pack('<I', 1))
+        adt = self.adt_edit.with_ipad_identity(
+            self.adt_edit.ipad_adt(switch_tree()),
+            self.adt_edit.adt_serialize(mutated),
+        )
+        tree, _ = self.adt_edit.adt_parse(adt)
+        self.assertEqual(properties(find(tree, 'product'))['has-applelpm'], struct.pack('<I', 0))
 
     def test_backlight_white_point_type_is_apples(self):
         chosen, apple = properties(find(self.tree, 'chosen')), properties(find(self.apple, 'backlight'))
@@ -122,6 +134,9 @@ class Identity(unittest.TestCase):
         self.assertEqual(port['port-number'], struct.pack('<I', 1))
         self.assertEqual(port['transports-supported'], struct.pack('<II', 2, 3), 'USB 2.0 and USB 3')
         self.assertNotIn('transports-provisioned', port)
+        external = properties(find(self.tree, 'arm-io', 'display-external'))
+        self.assertEqual(external['device_type'], b'ext-display-subsystem\0')
+        self.assertEqual(external['external'], struct.pack('<I', 1))
 
     def test_audio_is_apples_acoustic_design(self):
         audio, apple = properties(find(self.tree, 'product', 'audio')), properties(find(self.apple, 'product', 'audio'))
@@ -168,12 +183,27 @@ class Capabilities(unittest.TestCase):
         tree, _ = adt_edit.adt_parse(adt_edit.with_ipad_identity(adt_edit.ipad_adt(booted), apple_tree()))
         self.assertEqual(properties(find(tree, 'chosen'))['amfi-only-platform-code'], struct.pack('<I', 0))
 
+    def test_arm_io_carries_panel_dot_pitch_through_ipad_identity(self):
+        adt_edit = load_adt_edit()
+        booted = native_oled_adt.generate_adt(
+            bytes(native_oled_adt.SEED_BYTES),
+            native_oled_adt.Profile(storage_probe=True, root_boot=True, full_ram=True),
+        )
+        raw_tree, _ = adt_edit.adt_parse(booted)
+        self.assertEqual(
+            properties(find(raw_tree, 'arm-io'))['dot-pitch'],
+            struct.pack('<I', native_oled_adt.DISPLAY_DOT_PITCH),
+        )
+        tree, _ = adt_edit.adt_parse(adt_edit.with_ipad_identity(adt_edit.ipad_adt(booted), apple_tree()))
+        self.assertEqual(properties(find(tree, 'arm-io'))['dot-pitch'], struct.pack('<I', 210))
+
     def test_buttons_and_maps(self):
         adt_edit = load_adt_edit()
         tree, _ = adt_edit.adt_parse(adt_edit.ipad_adt(switch_tree()))
         buttons = properties(find(tree, 'buttons'))
         self.assertIn('function-button_volup', buttons)
         self.assertNotIn('function-button_halleffect', buttons)
+        self.assertEqual(properties(find(tree, 'product'))['display-corner-radius'], struct.pack('<I', 0))
         self.assertEqual(properties(find(tree, 'product', 'maps'))['3d-maps'], struct.pack('<I', 0))
 
     def test_syscfg_is_there_and_empty(self):

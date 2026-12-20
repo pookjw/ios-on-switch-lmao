@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "SwitchAudio.h"
 #include "SwitchAudioDriver.h"
 #include "../SwitchDisplayPort/SwitchDisplayPort.h"
 #include <kern/clock.h>
@@ -244,10 +245,19 @@ IOReturn SwitchAudio::displaySetRate(uint32_t rate)
     return displayGate->runAction(displaySetRateGated, reinterpret_cast<void *>(static_cast<uintptr_t>(rate)));
 }
 
-IOReturn SwitchAudio::displaySleepGated(OSObject *owner, void *entering, void *, void *, void *)
+IOReturn SwitchAudio::displaySleepGated(OSObject *owner, void *actionArg, void *, void *, void *)
 {
     auto *const self = static_cast<SwitchAudio *>(owner);
-    self->displayAsleep = entering != nullptr;
+    const auto action = static_cast<DisplaySleepAction>(reinterpret_cast<uintptr_t>(actionArg));
+    const bool shutdown = action == kDisplayShutdown;
+    const bool entering = action != kDisplayWake;
+    if (shutdown)
+        self->displayShuttingDown = true;
+    if (!entering && self->displayShuttingDown)
+        return kIOReturnSuccess;
+    if (self->displayAsleep == entering)
+        return kIOReturnSuccess;
+    self->displayAsleep = entering;
     if (self->displayAsleep) {
         self->displayAudio.disconnect();
         uint64_t deadline = 0;
@@ -261,13 +271,44 @@ IOReturn SwitchAudio::displaySleepGated(OSObject *owner, void *entering, void *,
             }
         }
         self->displayAudio.sleep(true);
+        switch_displayport_audio_enable(false);
     } else {
         self->displayAudio.sleep(false);
     }
     if (self->displayInterrupt)
         self->displayInterrupt->disable();
-    if (!self->displayAsleep && switch_audio_display_sink().formats && self->displayCall)
+    if (!self->displayAsleep && !self->displayShuttingDown && switch_audio_display_sink().formats && self->displayCall)
         self->displayStartProbe();
     self->messageClients(kIOMessageServicePropertyChange);
     return kIOReturnSuccess;
+}
+
+void SwitchAudio::displaySuspend()
+{
+    if (displayGate)
+        displayGate->runAction(&SwitchAudio::displaySleepGated, reinterpret_cast<void *>(kDisplaySleep));
+}
+
+void SwitchAudio::displayResume()
+{
+    if (displayGate)
+        displayGate->runAction(&SwitchAudio::displaySleepGated, reinterpret_cast<void *>(kDisplayWake));
+}
+
+void SwitchAudio::displayShutdown()
+{
+    if (displayGate)
+        displayGate->runAction(&SwitchAudio::displaySleepGated, reinterpret_cast<void *>(kDisplayShutdown));
+}
+
+extern "C" void switch_display_audio_suspend(void)
+{
+    if (SwitchAudio *const audio = SwitchAudio::activeInstance())
+        audio->displaySuspend();
+}
+
+extern "C" void switch_display_audio_shutdown(void)
+{
+    if (SwitchAudio *const audio = SwitchAudio::activeInstance())
+        audio->displayShutdown();
 }

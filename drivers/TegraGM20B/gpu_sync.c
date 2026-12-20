@@ -60,9 +60,12 @@ static int sync_wait(u64 id, u32 seqno, u64 end)
 		tgm_chan_wanted((u32)id, seqno);
 		if (sync_done(id, seqno))
 			return 0;
+		if (READ_ONCE(tgm_gpu.shutting_down))
+			return -ENODEV;
 		if (nvxnu_nanotime() >= end)
 			return -ETIMEDOUT;
-		if (!tgm_waiter_idle(waiter, seq, end) && tgm_chan_announced_id(id, seqno))
+		if (!tgm_waiter_idle(waiter, seq, end) && !READ_ONCE(tgm_gpu.railed) &&
+		    !READ_ONCE(tgm_gpu.shutting_down) && tgm_chan_announced_id(id, seqno))
 			tgm_waiter_unwoken(waiter, seq, seqno);
 	}
 }
@@ -97,7 +100,8 @@ int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns
 				bits &= bits - 1u;
 				if (!switch_gpu_live_dir_read_entry(&tgm_live_dir, chid, &info))
 					continue;
-				if (n < (unsigned int)(sizeof(stack_want) / sizeof(stack_want[0]))) {
+				if (n <
+				    (unsigned int)(sizeof(stack_want) / sizeof(stack_want[0]))) {
 					stack_want[n].id = info.id;
 					stack_want[n].seqno = info.submitted;
 					n++;
@@ -139,16 +143,24 @@ int tegra_gm20b_sync_for_cpu(const void *va, uint64_t bytes, uint64_t timeout_ns
 	end = nvxnu_nanotime() + timeout_ns;
 	for (i = 0; i < n && !ret; i++) {
 		ret = sync_wait(want[i].id, want[i].seqno, end);
-		if (!ret || tgm_gpu.stage < 3)
+		if (!ret || ret == -ENODEV || tgm_gpu.stage < 3 || READ_ONCE(tgm_gpu.railed) ||
+		    READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off())
 			continue;
 		/* the caller would copy a surface the GPU may still be writing: what the GPU is stuck on is killed and
 		 * waited for; slow work only times the copy out */
 		verdict = TGM_HANG_PROGRESSING;
-		mutex_lock(&tgm_live_lock);
-		chan = live_by(want[i].id, 0);
-		if (chan)
-			verdict = tgm_hang_recover(chan, "sync_for_cpu", want[i].seqno, timeout_ns);
-		mutex_unlock(&tgm_live_lock);
+		if (gate_try()) {
+			if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+			    !nvxnu_irq_is_off()) {
+				mutex_lock(&tgm_live_lock);
+				chan = live_by(want[i].id, 0);
+				if (chan)
+					verdict = tgm_hang_recover(chan, "sync_for_cpu",
+								   want[i].seqno, timeout_ns);
+				mutex_unlock(&tgm_live_lock);
+			}
+			gate_leave();
+		}
 		if (verdict == TGM_HANG_STUCK)
 			tgm_chan_hung(chan, "sync_for_cpu", want[i].seqno, timeout_ns);
 		if (verdict == TGM_HANG_RECOVERING) {
@@ -173,14 +185,10 @@ uint32_t tgm_chan_uid(struct tgm_chan *chan)
 int tgm_writer_done(uint32_t uid, uint32_t seqno)
 {
 	struct switch_gpu_live_info info;
-	const volatile u32 *fc;
 
 	if (!switch_gpu_live_dir_find(&tgm_live_dir, uid, &info))
 		return 1;
-	if (info.error)
-		return 1;
-	fc = switch_gpu_live_dir_fence_cpu(&info, tgm_fence_pages.va, TGM_FENCE_BYTES);
-	return !fc || (s32)(READ_ONCE(*fc) - seqno) >= 0;
+	return switch_gpu_live_dir_info_done(&info, tgm_fence_pages.va, TGM_FENCE_BYTES, seqno);
 }
 
 /* tgm_live_lock held: what a wait for `uid` reaching `seqno` is late on. A kernel copy that sits on an acquire completes
@@ -223,23 +231,30 @@ static void writer_wait(u32 uid, u32 seqno, const struct tgm_relayout_writer *ac
 			const u32 seq = tgm_waiter_seq(waiter);
 
 			tgm_chan_wanted(uid, seqno);
-			if (tgm_writer_done(uid, seqno))
+			if (tgm_writer_done(uid, seqno) || READ_ONCE(tgm_gpu.shutting_down))
 				return;
 			if (nvxnu_nanotime() >= end)
 				break;
-			if (!tgm_waiter_idle(waiter, seq, end) &&
-			    tgm_chan_announced_uid(uid, seqno))
+			if (!tgm_waiter_idle(waiter, seq, end) && !READ_ONCE(tgm_gpu.railed) &&
+			    !READ_ONCE(tgm_gpu.shutting_down) && tgm_chan_announced_uid(uid, seqno))
 				tgm_waiter_unwoken(waiter, seq, seqno);
 		}
-		if (tgm_gpu.stage < 3)
+		if (tgm_gpu.stage < 3 || READ_ONCE(tgm_gpu.railed) ||
+		    READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off())
 			continue;
 		verdict = TGM_HANG_PROGRESSING;
-		mutex_lock(&tgm_live_lock);
-		chan = late_writer(uid, seqno, acquired, nacquired, &late);
-		if (chan)
-			verdict = tgm_hang_recover(chan, "IOSurface lock", late,
-						   nvxnu_nanotime() - start);
-		mutex_unlock(&tgm_live_lock);
+		if (gate_try()) {
+			if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+			    !nvxnu_irq_is_off()) {
+				mutex_lock(&tgm_live_lock);
+				chan = late_writer(uid, seqno, acquired, nacquired, &late);
+				if (chan)
+					verdict = tgm_hang_recover(chan, "IOSurface lock", late,
+								   nvxnu_nanotime() - start);
+				mutex_unlock(&tgm_live_lock);
+			}
+			gate_leave();
+		}
 		if (verdict == TGM_HANG_STUCK)
 			tgm_chan_hung(chan, "IOSurface lock", late, nvxnu_nanotime() - start);
 	}
@@ -298,7 +313,8 @@ int tgm_writers_all_done(void)
 
 void tgm_writers_wait_all(void)
 {
-	while (tegra_gm20b_sync_for_cpu(NULL, 0, TGM_WRITER_HANG_NS) == -ETIMEDOUT) {
+	while (!READ_ONCE(tgm_gpu.shutting_down) &&
+	       tegra_gm20b_sync_for_cpu(NULL, 0, TGM_WRITER_HANG_NS) == -ETIMEDOUT) {
 	}
 }
 

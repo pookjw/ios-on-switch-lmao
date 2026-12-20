@@ -49,16 +49,16 @@ void nvkm_instobj_batch_begin(struct nvkm_device *dev)
 	(void)dev;
 }
 
-unsigned nvkm_instobj_batch_end(struct nvkm_device *dev)
+struct nvkm_instobj_batch nvkm_instobj_batch_end(struct nvkm_device *dev)
 {
 	(void)dev;
-	return 0;
+	return (struct nvkm_instobj_batch){0, NULL};
 }
 
-void nvkm_instobj_batch_flush(struct nvkm_device *dev, unsigned pending)
+void nvkm_instobj_batch_flush(struct nvkm_device *dev, struct nvkm_instobj_batch batch)
 {
 	(void)dev;
-	(void)pending;
+	(void)batch;
 }
 
 __attribute__((constructor)) static void switch_chan_new_device(void)
@@ -505,6 +505,19 @@ void nvxnu_pass_barrier(void)
 {
 }
 
+void *switch_linux_call_alloc(void (*fn)(void *), void *arg)
+{
+	(void)fn;
+	(void)arg;
+	return NULL;
+}
+
+bool switch_linux_call_cancel_wait(void *call)
+{
+	(void)call;
+	return false;
+}
+
 void nvxnu_wword_wake(struct switch_gpu_wake_word *word, int pass)
 {
 }
@@ -631,4 +644,14 @@ int tgm_waiter_idle(uint32_t waiter, uint32_t seq, uint64_t deadline_ns)
 
 void tgm_waiter_unwoken(uint32_t waiter, uint32_t seq, uint32_t seqno)
 {
+}
+
+int nvxnu_irq_is_off(void)
+{
+	return 0;
+}
+
+void tgm_chan_abort_offline(struct tgm_chan *chan)
+{
+	(void)chan;
 }

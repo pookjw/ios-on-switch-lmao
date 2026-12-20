@@ -52,14 +52,19 @@ struct TegraNVJPGTraits {
     bool greyRgb;      // a grey file decodes to RGB (output chroma mode 0)
 };
 
-// One decode: a complete setup, the scan's bytes and the output planes as IOVAs (each a 256-byte multiple).
+// One decode or encode: a complete setup, bitstream IOVA and picture plane IOVAs (each a 256-byte multiple).
 struct TegraNVJPGJob {
-    nvjpg_dec_drv_pic_setup_s setup;
+    union {
+        nvjpg_dec_drv_pic_setup_s setup;
+        nvjpg_enc_drv_pic_setup_s encSetup;
+    };
+
     uint64_t bitstream;
     uint64_t plane[3];
     uint32_t planes;
     uint64_t pixels;            // the grid's pixels: the wait bound
     uint32_t selector, target;  // the AppleJPEGDriver selector it came through, its destination's format code
+    bool encode;
 };
 
 // Work queued behind a decode as it starts: `queue` gets NVJPG's syncpoint and the decode's fence.

@@ -32,7 +32,8 @@ bool sourceValid(const SwitchVICComposeSource &s, switch_gpu_backing *destinatio
 {
     const auto *scanout = s.scanout;
     if (!scanout || !scanout->lease || !scanout->view.native || !s.image.format || !s.image.format->planes ||
-        s.image.format->planes > 2 || scanout->view.native == destination || scanout->view.logical == destination)
+        s.image.format->planes > TEGRA_VIC_MAX_PLANES || scanout->view.native == destination ||
+        scanout->view.logical == destination)
         return false;
     const uint64_t bytes = uint64_t(scanout->allocation.page_count) << 12;
     for (uint32_t p = 0; p < s.image.format->planes; ++p)

@@ -807,6 +807,7 @@ static void teardown()
     gSpiFailAfter = 0;
     gDeferAsyncSpi = false;
     gDeferredSpi.clear();
+    gOnLockSleep = nullptr;
     IOTimerEventSource::deferUsTimers = false;
 }
 
@@ -1835,6 +1836,73 @@ TEST(SwitchMotion, ResumeOnBrokenSkipsHardwareAndStopCleansUp)
         for (IOTimerEventSource *t : IOTimerEventSource::all)
             EXPECT_FALSE(t->armed);
         driver->detach(IOService::getResourceService());
+        teardown();
+    }
+}
+
+TEST(SwitchMotion, GiveUpDuringSuspendWakesWaiterAndNeverSubmitsAfterSpiSuspend)
+{
+    {  // In-flight async SPI sample fails while suspending: giveUp() calls finishAsyncIdle() and wakes suspend().
+        Icm42607 chip;
+        check(start(chip), "giveUp suspend: started");
+        setInterval(kSwitchHIDAccelerometer, 10000);
+        gNow += 30000000;
+        const int16_t accel[3] = {100, -200, 4096}, none[3] = {};
+        gDeferAsyncSpi = true;
+        chip.produce(accel, none);
+        check(deliver() == 1, "giveUp suspend: started async sample");
+        ASSERT_FALSE(gDeferredSpi.empty());
+
+        gLockSleepTimeouts = 0;
+        const unsigned suspendsBefore = gSpiSuspends;
+        gSpiFailure = TEGRA_SPI_EIO;
+        gSpiFailAfter = 0;
+        gOnLockSleep = [] {
+            gDeferAsyncSpi = false;
+            pumpDeferredSpi();
+        };
+        switch_motion_suspend();
+        EXPECT_EQ(gLockSleepTimeouts, 0u) << "giveUp() during suspending must wake &spiInFlight without timing out";
+        EXPECT_EQ(gSpiSuspends, suspendsBefore + 1u);
+        gOnLockSleep = nullptr;
+        teardown();
+    }
+    {  // Watchdog giveUp() during in-flight sample + suspend(): finishAsyncIdle() must not submit ApplyOff.
+        Icm42607 chip;
+        check(start(chip), "giveUp pending off: started");
+        setInterval(kSwitchHIDAccelerometer, 10000);
+        gNow += 30000000;
+        const int16_t accel[3] = {100, -200, 4096}, none[3] = {};
+        gDeferAsyncSpi = true;
+        chip.produce(accel, none);
+        check(deliver() == 1, "giveUp pending off: started async sample");
+        ASSERT_FALSE(gDeferredSpi.empty());
+
+        // Complete IntStatusDrdy (dropping INT2) while keeping AccelData deferred in flight.
+        struct tegra_spi_request *drdyReq = gDeferredSpi.front();
+        gDeferredSpi.erase(gDeferredSpi.begin());
+        const int drdyStatus = tegra_spi_transfer(4, drdyReq->cs, drdyReq->tx, drdyReq->rx, drdyReq->len);
+        drdyReq->complete(drdyReq->ctx, drdyStatus);
+        ASSERT_FALSE(chip.line());
+        ASSERT_FALSE(gDeferredSpi.empty());
+
+        // Watchdog triggers giveUp() while SPI is in flight, setting pendingGiveUpOff = true.
+        IOTimerEventSource::last->fire();
+        chip.ops.clear();
+
+        gLockSleepTimeouts = 0;
+        const unsigned suspendsBefore = gSpiSuspends;
+        gOnLockSleep = [] {
+            gDeferAsyncSpi = false;
+            pumpDeferredSpi();
+        };
+        switch_motion_suspend();
+        EXPECT_EQ(gLockSleepTimeouts, 0u);
+        EXPECT_EQ(gSpiSuspends, suspendsBefore + 1u);
+        // After SPI4 suspends, no ApplyOff write (PwrMgmt0 = 0x1f -> 0) may occur.
+        for (const std::string &op : chip.ops)
+            EXPECT_EQ(op.find("W 1f 00"), std::string::npos) << "must not submit ApplyOff during/after suspend: " << op;
+        gOnLockSleep = nullptr;
         teardown();
     }
 }

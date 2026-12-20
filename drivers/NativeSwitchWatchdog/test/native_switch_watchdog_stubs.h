@@ -7,73 +7,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
-using IOReturn = int32_t;
-using IOOptionBits = uint32_t;
-using UInt32 = uint32_t;
-using vm_size_t = size_t;
-using task_t = void *;
-using boolean_t = int;
-using IOInterruptState = int;
-
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnError = -536870212;
-constexpr IOReturn kIOReturnNotReady = -536870184;
-constexpr IOReturn kIOReturnBadArgument = -536870206;
-constexpr IOReturn kIOReturnUnsupported = -536870201;
-
-constexpr uint32_t kSecondScale = 1000000000u;
-constexpr uint32_t kIOTimeOptionsWithLeeway = 1u;
-
-constexpr UInt32 kIOMessageSystemWillSleep = 0xe0000280u;
-constexpr UInt32 kIOMessageSystemWillNotSleep = 0xe0000290u;
-constexpr UInt32 kIOMessageSystemWillPowerOn = 0xe0000320u;
-constexpr UInt32 kIOMessageSystemHasPoweredOn = 0xe0000300u;
-
-struct IOLock {
-    std::mutex mutex;
-    bool freed = false;
-};
-
-struct IOSimpleLock {
-    std::mutex mutex;
-};
-
-inline IOLock *IOLockAlloc()
-{
-    return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-    lock->freed = true;
-    delete lock;
-}
-
-inline void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.lock();
-}
-
-inline void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.unlock();
-}
-
-inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock) __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.lock();
-    return 1;
-}
-
-inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
-    __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.unlock();
-}
+#define SWITCH_TEST_STACK_OS_OBJECTS 1
+#include "kits/SwitchTestStubs/SwitchTestMutexLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestOS.h"
+#include "kits/SwitchTestStubs/SwitchTestThreadCall.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
 
 inline void clock_interval_to_absolutetime_interval(uint32_t interval, uint32_t scale, uint64_t *result)
 {
@@ -106,152 +47,18 @@ inline void (*gOnRegisterService)(IOService *) = nullptr;
 inline std::mutex gThreadCallDoneMu;
 inline std::condition_variable gThreadCallDoneCv;
 inline unsigned gThreadCallCompletions = 0;
-}  // namespace watchdog_stub
 
-using thread_call_param_t = void *;
-using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
-using thread_call_priority_t = int;
-using thread_call_options_t = uint32_t;
-
-constexpr thread_call_priority_t THREAD_CALL_PRIORITY_KERNEL = 1;
-constexpr thread_call_options_t THREAD_CALL_OPTIONS_ONCE = 1u;
-
-struct thread_call {
-    thread_call_func_t func = nullptr;
-    thread_call_param_t param0 = nullptr;
-    thread_call_options_t options = 0;
-    std::mutex mu;
-    std::condition_variable cv;
-    bool pending = false;
-    bool running = false;
-    bool shutdown = false;
-    std::thread worker;
-};
-
-using thread_call_t = thread_call *;
-
-inline thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param0,
-                                                       thread_call_priority_t, thread_call_options_t options)
-{
-    auto *call = new thread_call;
-    call->func = func;
-    call->param0 = param0;
-    call->options = options;
-    call->worker = std::thread([call] {
-        std::unique_lock<std::mutex> lock(call->mu);
-        for (;;) {
-            call->cv.wait(lock, [call] {
-                return call->pending || call->shutdown;
-            });
-            if (call->shutdown && !call->pending)
-                return;
-            if (!call->pending)
-                continue;
-            call->pending = false;
-            call->running = true;
-            lock.unlock();
-            call->func(call->param0, nullptr);
-            lock.lock();
-            call->running = false;
-            call->cv.notify_all();
-            {
-                const std::lock_guard<std::mutex> doneGuard(watchdog_stub::gThreadCallDoneMu);
-                ++watchdog_stub::gThreadCallCompletions;
-            }
-            watchdog_stub::gThreadCallDoneCv.notify_all();
+inline const bool gInitHooks = [] {
+    switch_test_thread_call::gAfterRun = [] {
+        {
+            const std::lock_guard<std::mutex> doneGuard(gThreadCallDoneMu);
+            ++gThreadCallCompletions;
         }
-    });
-    return call;
-}
-
-inline boolean_t thread_call_enter(thread_call_t call)
-{
-    bool wasPending = false;
-    {
-        const std::lock_guard<std::mutex> guard(call->mu);
-        wasPending = call->pending;
-        call->pending = true;
-    }
-    call->cv.notify_all();
-    return wasPending ? 1 : 0;
-}
-
-inline boolean_t thread_call_cancel_wait(thread_call_t call)
-{
-    std::unique_lock<std::mutex> lock(call->mu);
-    const bool cancelled = call->pending;
-    call->pending = false;
-    call->cv.wait(lock, [call] {
-        return !call->running;
-    });
-    return cancelled ? 1 : 0;
-}
-
-inline boolean_t thread_call_free(thread_call_t call)
-{
-    {
-        const std::lock_guard<std::mutex> guard(call->mu);
-        call->shutdown = true;
-    }
-    call->cv.notify_all();
-    if (call->worker.joinable())
-        call->worker.join();
-    delete call;
-    return 1;
-}
-
-class OSObject {
-public:
-    virtual ~OSObject() = default;
-
-    void retain()
-    {
-        refs_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void release()
-    {
-        if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1 && heapOwned_)
-            delete this;
-    }
-
-    virtual void free()
-    {}
-
-    bool heapOwned_ = false;
-    std::atomic<int> refs_{1};
-};
-
-#define OSSafeReleaseNULL(ptr) \
-    do {                       \
-        if (ptr) {             \
-            (ptr)->release();  \
-            (ptr) = nullptr;   \
-        }                      \
-    } while (0)
-
-#define OSDynamicCast(cls, obj) (dynamic_cast<cls *>(obj))
-#define OSDeclareDefaultStructors(cls)
-#define OSDefineMetaClassAndStructors(cls, super)
-
-class OSNumber : public OSObject {};
-
-class OSString : public OSObject {};
-
-class OSData : public OSObject {};
-
-class OSDictionary : public OSObject {
-public:
-    virtual OSObject *getObject(const char *) const
-    {
-        return nullptr;
-    }
-
-    virtual unsigned getCount() const
-    {
-        return 0;
-    }
-};
+        gThreadCallDoneCv.notify_all();
+    };
+    return true;
+}();
+}  // namespace watchdog_stub
 
 class IOUserClient : public OSObject {};
 class IOService;

@@ -623,9 +623,46 @@ TEST_F(SorRegisters, AsyncStepStateMachinesYieldPendingUntilHardwareClears)
     EXPECT_EQ(sor.detachHeadStep(), TegraSor1::PollStatus::Done);
     EXPECT_EQ(sor.powerDownHardwareBegin(), TegraSor1::PollStatus::Done);
 }
+
+struct LastI2cWrite {
+    unsigned bus = 0;
+    uint8_t addr = 0;
+    uint8_t reg = 0;
+    uint8_t value = 0;
+    unsigned count = 0;
+} gLastI2cWrite;
+
+TEST_F(SorRegisters, PowerDownHardwareFinishesPendingStepAndDisableLdo8WritesPmic)
+{
+    auto &r = xusbModel().registers;
+    ASSERT_TRUE(sor.powerUpHardwareBegin(why, sizeof(why))) << why;
+    sor.powerUpHardwareFinish();
+    ASSERT_TRUE(sor.pixelClock(74250, why, sizeof(why))) << why;
+
+    r[kLaneSeq] = 1u << 28;
+    EXPECT_EQ(sor.powerDownHardwareBegin(), TegraSor1::PollStatus::Pending);
+    EXPECT_NE(r[kPllD2] & (1u << 30), 0u);
+    r[kLaneSeq] = 0;
+    sor.powerDownHardware();
+    EXPECT_EQ(r[kPllD2] & (1u << 30), 0u);
+    EXPECT_EQ(r[kCar + 0x280] & (1u << 23), 0u);
+
+    gLastI2cWrite = {};
+    sor.disableLdo8();
+    EXPECT_EQ(gLastI2cWrite.count, 1u);
+    EXPECT_EQ(gLastI2cWrite.bus, TegraSor1::kPmicBus);
+    EXPECT_EQ(gLastI2cWrite.addr, TegraSor1::kPmicAddr);
+    EXPECT_EQ(gLastI2cWrite.reg, TegraSor1::kLdo8Reg);
+    EXPECT_EQ(gLastI2cWrite.value, TegraSor1::kLdo8Off);
+}
 }
 
-extern "C" int tegra_i2c_write(unsigned, uint8_t, uint8_t, const void *, size_t)
+extern "C" int tegra_i2c_write(unsigned bus, uint8_t addr, uint8_t reg, const void *buf, size_t len)
 {
+    gLastI2cWrite.bus = bus;
+    gLastI2cWrite.addr = addr;
+    gLastI2cWrite.reg = reg;
+    gLastI2cWrite.value = (buf && len > 0) ? *static_cast<const uint8_t *>(buf) : 0;
+    ++gLastI2cWrite.count;
     return 0;
 }

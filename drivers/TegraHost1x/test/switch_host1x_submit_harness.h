@@ -229,49 +229,9 @@ extern "C" bool switch_vic_host1x_cancelled(uint32_t syncpt, uint32_t reached)
     return changed;
 }
 
-extern "C" uintptr_t ml_io_map(uintptr_t pa, uintptr_t)
-{
-    return reinterpret_cast<uintptr_t>(pa == kHost1xPA ? gHostRegisters : gMcRegisters);
-}
-
-extern "C" bool switch_car_clock_enabled(unsigned)
-{
-    return true;
-}
-
-extern "C" bool switch_car_reset_asserted(unsigned)
-{
-    return false;
-}
-
-extern "C" uint32_t switch_car_read(uint32_t)
-{
-    return SOURCE_PLLP | HOST1X_DIV_2_5;
-}
-
-extern "C" void switch_car_write(uint32_t, uint32_t)
-{}
-
-extern "C" void switch_car_clock_enable(unsigned)
-{}
-
-extern "C" void switch_car_reset_deassert(unsigned)
-{}
-
-// SwitchHost1xSmmu.cpp's: the register file has no SMMU behind it.
-bool switch_host1x_channels_confine(char *line, size_t size)
-{
-    snprintf(line, size, "no SMMU in the host test");
-    return false;
-}
-
-bool switch_host1x_channels_confine_channel(const switch_dma_buffer *, const switch_dma_buffer *)
-{
-    return true;
-}
-
-extern "C" void tegra_mc_hot_reset(uint32_t, uint32_t, bool)
-{}
+#define SWITCH_HOST1X_CUSTOM_DMA_ALLOC  1
+#define SWITCH_HOST1X_CUSTOM_EMC_SUBMIT 1
+#include "switch_host1x_test_platform.h"
 
 // Each channel's push buffer, then its arena.
 bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBits)
@@ -285,23 +245,6 @@ bool switch_dma_alloc(switch_dma_buffer *out, size_t size, uint64_t, IOOptionBit
     out->pa = (arena ? kArenaPA : kPushPA) + channel * 0x100000u;
     out->size = size;
     return true;
-}
-
-void switch_dma_free(switch_dma_buffer *buffer)
-{
-    if (buffer)
-        *buffer = {};
-}
-
-IOService *switch_interrupt_nub(uint32_t, bool)
-{
-    static IOService nub;
-    return &nub;
-}
-
-void switch_interrupt_describe(uint32_t, char *buffer, size_t size)
-{
-    snprintf(buffer, size, "host test");
 }
 
 bool switch_host1x_intr_init(IOWorkLoop *, volatile uint8_t *, uint32_t)
@@ -347,6 +290,9 @@ void switch_host1x_errors_start(IOWorkLoop *, volatile uint8_t *)
 {}
 
 void switch_host1x_errors_stop()
+{}
+
+void switch_host1x_errors_drain()
 {}
 
 void switch_host1x_errors_resume()

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "crypto_rom.h"
+#include "util.h"
 #include <stdint.h>
 
 static uint32_t rotr32(uint32_t x, unsigned n)
@@ -12,18 +13,8 @@ static uint32_t rotl32(uint32_t x, unsigned n)
     return (x << n) | (x >> (32u - n));
 }
 
-static uint32_t rd_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
-static void wr_be32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
+#define rd_be32 switch_a3_rd_be32
+#define wr_be32 switch_a3_wr_be32
 
 static const uint32_t sha256_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -161,97 +152,8 @@ int switch_a3_rom_kdf_sha256(const uint8_t *key, int key_len, const uint8_t *pre
     return 0;
 }
 
-static void sha1_calc(const uint8_t *const *parts, const size_t *lens, size_t count, uint8_t out[20])
+static void sha1_block(uint32_t h[5], const uint8_t blk[64])
 {
-    uint32_t h[5] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u};
-    uint8_t blk[64];
-    unsigned pos = 0;
-    uint64_t total_bits = 0;
-    for (size_t p = 0; p < count; ++p) {
-        total_bits += (uint64_t)lens[p] << 3;
-        for (size_t i = 0; i < lens[p]; ++i) {
-            blk[pos++] = parts[p][i];
-            if (pos == 64u) {
-                uint32_t w[80];
-                for (unsigned j = 0; j < 16; ++j)
-                    w[j] = rd_be32(blk + 4u * j);
-                for (unsigned j = 16; j < 80; ++j)
-                    w[j] = rotl32(w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16], 1);
-                uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-                for (unsigned j = 0; j < 80; ++j) {
-                    uint32_t f, k;
-                    if (j < 20) {
-                        f = (b & c) | (~b & d);
-                        k = 0x5a827999u;
-                    } else if (j < 40) {
-                        f = b ^ c ^ d;
-                        k = 0x6ed9eba1u;
-                    } else if (j < 60) {
-                        f = (b & c) | (b & d) | (c & d);
-                        k = 0x8f1bbcdcu;
-                    } else {
-                        f = b ^ c ^ d;
-                        k = 0xca62c1d6u;
-                    }
-                    const uint32_t t = rotl32(a, 5) + f + e + k + w[j];
-                    e = d;
-                    d = c;
-                    c = rotl32(b, 30);
-                    b = a;
-                    a = t;
-                }
-                h[0] += a;
-                h[1] += b;
-                h[2] += c;
-                h[3] += d;
-                h[4] += e;
-                pos = 0;
-            }
-        }
-    }
-    blk[pos++] = 0x80u;
-    if (pos > 56u) {
-        while (pos < 64u)
-            blk[pos++] = 0;
-        uint32_t w[80];
-        for (unsigned j = 0; j < 16; ++j)
-            w[j] = rd_be32(blk + 4u * j);
-        for (unsigned j = 16; j < 80; ++j)
-            w[j] = rotl32(w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16], 1);
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-        for (unsigned j = 0; j < 80; ++j) {
-            uint32_t f, k;
-            if (j < 20) {
-                f = (b & c) | (~b & d);
-                k = 0x5a827999u;
-            } else if (j < 40) {
-                f = b ^ c ^ d;
-                k = 0x6ed9eba1u;
-            } else if (j < 60) {
-                f = (b & c) | (b & d) | (c & d);
-                k = 0x8f1bbcdcu;
-            } else {
-                f = b ^ c ^ d;
-                k = 0xca62c1d6u;
-            }
-            const uint32_t t = rotl32(a, 5) + f + e + k + w[j];
-            e = d;
-            d = c;
-            c = rotl32(b, 30);
-            b = a;
-            a = t;
-        }
-        h[0] += a;
-        h[1] += b;
-        h[2] += c;
-        h[3] += d;
-        h[4] += e;
-        pos = 0;
-    }
-    while (pos < 56u)
-        blk[pos++] = 0;
-    wr_be32(blk + 56, (uint32_t)(total_bits >> 32));
-    wr_be32(blk + 60, (uint32_t)total_bits);
     uint32_t w[80];
     for (unsigned j = 0; j < 16; ++j)
         w[j] = rd_be32(blk + 4u * j);
@@ -285,6 +187,36 @@ static void sha1_calc(const uint8_t *const *parts, const size_t *lens, size_t co
     h[2] += c;
     h[3] += d;
     h[4] += e;
+}
+
+static void sha1_calc(const uint8_t *const *parts, const size_t *lens, size_t count, uint8_t out[20])
+{
+    uint32_t h[5] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u};
+    uint8_t blk[64];
+    unsigned pos = 0;
+    uint64_t total_bits = 0;
+    for (size_t p = 0; p < count; ++p) {
+        total_bits += (uint64_t)lens[p] << 3;
+        for (size_t i = 0; i < lens[p]; ++i) {
+            blk[pos++] = parts[p][i];
+            if (pos == 64u) {
+                sha1_block(h, blk);
+                pos = 0;
+            }
+        }
+    }
+    blk[pos++] = 0x80u;
+    if (pos > 56u) {
+        while (pos < 64u)
+            blk[pos++] = 0;
+        sha1_block(h, blk);
+        pos = 0;
+    }
+    while (pos < 56u)
+        blk[pos++] = 0;
+    wr_be32(blk + 56, (uint32_t)(total_bits >> 32));
+    wr_be32(blk + 60, (uint32_t)total_bits);
+    sha1_block(h, blk);
     for (unsigned i = 0; i < 5; ++i)
         wr_be32(out + 4u * i, h[i]);
 }
@@ -511,29 +443,14 @@ static void aes128_expand(const uint8_t key[16], uint8_t rk[176])
 
 static void aes128_enc(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16])
 {
+    static const uint8_t sr[16] = {0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11};
     uint8_t s[16];
     for (unsigned i = 0; i < 16; ++i)
         s[i] = in[i] ^ rk[i];
     for (unsigned r = 1; r <= 10; ++r) {
         uint8_t t[16];
         for (unsigned i = 0; i < 16; ++i)
-            s[i] = aes_sbox[s[i]];
-        t[0] = s[0];
-        t[1] = s[5];
-        t[2] = s[10];
-        t[3] = s[15];
-        t[4] = s[4];
-        t[5] = s[9];
-        t[6] = s[14];
-        t[7] = s[3];
-        t[8] = s[8];
-        t[9] = s[13];
-        t[10] = s[2];
-        t[11] = s[7];
-        t[12] = s[12];
-        t[13] = s[1];
-        t[14] = s[6];
-        t[15] = s[11];
+            t[i] = aes_sbox[s[sr[i]]];
         if (r < 10) {
             for (unsigned c = 0; c < 4; ++c) {
                 const uint8_t a0 = t[c * 4], a1 = t[c * 4 + 1], a2 = t[c * 4 + 2], a3 = t[c * 4 + 3];
@@ -544,53 +461,37 @@ static void aes128_enc(const uint8_t rk[176], const uint8_t in[16], uint8_t out[
                 s[c * 4 + 3] = a3 ^ x ^ xtime(a3 ^ a0);
             }
         } else {
-            for (unsigned i = 0; i < 16; ++i)
-                s[i] = t[i];
+            switch_a3_memcpy(s, t, 16);
         }
         for (unsigned i = 0; i < 16; ++i)
             s[i] ^= rk[r * 16 + i];
     }
-    for (unsigned i = 0; i < 16; ++i)
-        out[i] = s[i];
+    switch_a3_memcpy(out, s, 16);
 }
 
 static void aes128_dec(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16])
 {
+    static const uint8_t isr[16] = {0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3};
     uint8_t s[16];
     for (unsigned i = 0; i < 16; ++i)
         s[i] = in[i] ^ rk[160 + i];
     for (int r = 9; r >= 0; --r) {
         uint8_t t[16];
-        t[0] = s[0];
-        t[1] = s[13];
-        t[2] = s[10];
-        t[3] = s[7];
-        t[4] = s[4];
-        t[5] = s[1];
-        t[6] = s[14];
-        t[7] = s[11];
-        t[8] = s[8];
-        t[9] = s[5];
-        t[10] = s[2];
-        t[11] = s[15];
-        t[12] = s[12];
-        t[13] = s[9];
-        t[14] = s[6];
-        t[15] = s[3];
         for (unsigned i = 0; i < 16; ++i)
-            s[i] = aes_inv_sbox[t[i]] ^ rk[r * 16 + i];
+            t[i] = aes_inv_sbox[s[isr[i]]] ^ rk[r * 16 + i];
         if (r > 0) {
             for (unsigned c = 0; c < 4; ++c) {
-                const uint8_t a0 = s[c * 4], a1 = s[c * 4 + 1], a2 = s[c * 4 + 2], a3 = s[c * 4 + 3];
+                const uint8_t a0 = t[c * 4], a1 = t[c * 4 + 1], a2 = t[c * 4 + 2], a3 = t[c * 4 + 3];
                 s[c * 4] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
                 s[c * 4 + 1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
                 s[c * 4 + 2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
                 s[c * 4 + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
             }
+        } else {
+            switch_a3_memcpy(s, t, 16);
         }
     }
-    for (unsigned i = 0; i < 16; ++i)
-        out[i] = s[i];
+    switch_a3_memcpy(out, s, 16);
 }
 
 static void cmac_shift(const uint8_t in[16], uint8_t out[16])

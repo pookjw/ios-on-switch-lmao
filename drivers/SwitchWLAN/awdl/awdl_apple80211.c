@@ -194,6 +194,14 @@ static int switch_awdl_payload(const void *data, uint32_t length, uint32_t expec
     return version == 1 ? 0 : EINVAL;
 }
 
+static int switch_awdl_read_v1(const void *data, uint32_t length, void *dst, uint32_t expected)
+{
+    if (switch_awdl_payload(data, length, expected))
+        return EINVAL;
+    memcpy(dst, data, expected);
+    return 0;
+}
+
 static void fill_channel(struct a80211_channel *ch, struct awdl_chan c)
 {
     const uint8_t p = awdl_chan_primary(c);
@@ -326,15 +334,10 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
     if (set) {
         switch (type) {
         case A80211_IOC_AWDL_SYNC_ENABLED: {
-            if (switch_awdl_payload(data, in, sizeof(struct a80211_awdl_sync_enabled)))
-                return EINVAL;
             struct a80211_awdl_sync_enabled s;
-            memset(&s, 0, sizeof s);
-            memcpy(&s, data, in < sizeof s ? in : sizeof s);
-            if (s.enabled > 1)
+            if (switch_awdl_read_v1(data, in, &s, sizeof s) || s.enabled > 1)
                 return EINVAL;
-            const int on = s.enabled != 0;
-            const int e = switch_awdl_set_running(f, on, now);
+            const int e = switch_awdl_set_running(f, s.enabled != 0, now);
             if (e)
                 return e;
             f->sync_flags = s.flags;
@@ -357,64 +360,48 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
         }
 #endif
         case A80211_IOC_AWDL_STRATEGY: {
-            if (switch_awdl_payload(data, in, sizeof(struct a80211_awdl_strategy)))
-                return EINVAL;
             struct a80211_awdl_strategy s;
-            memset(&s, 0, sizeof s);
-            memcpy(&s, data, in < sizeof s ? in : sizeof s);
+            if (switch_awdl_read_v1(data, in, &s, sizeof s))
+                return EINVAL;
             f->strategy = s.strategy;
             f->strategy_param = s.param;
             return 0;
         }
         case A80211_IOC_AWDL_OPER_MODE: {
-            if (switch_awdl_payload(data, in, sizeof(struct a80211_awdl_oper_mode)))
-                return EINVAL;
             struct a80211_awdl_oper_mode m;
-            memset(&m, 0, sizeof m);
-            memcpy(&m, data, in < sizeof m ? in : sizeof m);
+            if (switch_awdl_read_v1(data, in, &m, sizeof m))
+                return EINVAL;
             f->oper_mode = m.mode;
             return 0;
         }
         case A80211_IOC_AWDL_SOCIAL_TIME_SLOTS: {
-            if (switch_awdl_payload(data, in, sizeof(struct a80211_awdl_social_time_slots)))
-                return EINVAL;
             struct a80211_awdl_social_time_slots s;
-            memset(&s, 0, sizeof s);
-            memcpy(&s, data, in < sizeof s ? in : sizeof s);
-            if (s.enabled > 1)
+            if (switch_awdl_read_v1(data, in, &s, sizeof s) || s.enabled > 1)
                 return EINVAL;
             f->social_time_slots = s.enabled;
             return 0;
         }
         case A80211_IOC_AWDL_PREFERRED_CHANNELS: {
-            if (switch_awdl_payload(data, in, sizeof(struct a80211_awdl_preferred_channels)))
-                return EINVAL;
             struct a80211_awdl_preferred_channels p;
-            memset(&p, 0, sizeof p);
-            memcpy(&p, data, in < sizeof p ? in : sizeof p);
+            if (switch_awdl_read_v1(data, in, &p, sizeof p))
+                return EINVAL;
             f->preferred = p.preferred;
             f->master_channel = p.master;
             f->secondary_preferred = p.secondary_preferred;
             return 0;
         }
         case A80211_IOC_USERSPACE_P2P_OPTIONS: {
-            if (switch_awdl_payload(data, in, sizeof(struct a80211_userspace_p2p_options)))
-                return EINVAL;
             struct a80211_userspace_p2p_options o;
-            memset(&o, 0, sizeof o);
-            memcpy(&o, data, in < sizeof o ? in : sizeof o);
+            if (switch_awdl_read_v1(data, in, &o, sizeof o))
+                return EINVAL;
             if (o.flags != f->userspace_p2p_flags)
                 flog(f, "AWDL: userspace P2P options %#llx", (unsigned long long)o.flags);
             f->userspace_p2p_flags = o.flags;
             return 0;
         }
         case A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION: {
-            if (switch_awdl_payload(data, in, sizeof(struct a80211_awdl_peer_traffic_registration)))
-                return EINVAL;
             struct a80211_awdl_peer_traffic_registration t;
-            memset(&t, 0, sizeof t);
-            memcpy(&t, data, in < sizeof t ? in : sizeof t);
-            if (t.active > 1 || t.unique_id_length > sizeof t.unique_id)
+            if (switch_awdl_read_v1(data, in, &t, sizeof t) || t.active > 1 || t.unique_id_length > sizeof t.unique_id)
                 return EINVAL;
             const uint32_t unique_bytes =
                 t.unique_id_length < sizeof t.unique_id ? t.unique_id_length : sizeof t.unique_id - 1;
@@ -474,7 +461,7 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
     } else {
         switch (type) {
         case A80211_IOC_AWDL_SYNC_ENABLED: {
-            const struct a80211_awdl_sync_enabled s = {1, f->sync_flags, switch_a80211_awdl_active(f)};
+            const struct a80211_awdl_sync_enabled s = {1, f->sync_flags, (uint32_t)switch_a80211_awdl_active(f)};
             return answer(data, len, capacity, &s, sizeof s);
         }
         case A80211_IOC_AWDL_STRATEGY: {
@@ -595,7 +582,7 @@ void switch_a80211_awdl_refresh(struct a80211_awdl *f)
 {
     if (!f->core)
         return;
-    const uint8_t ready = switch_a80211_awdl_active(f);
+    const uint8_t ready = (uint8_t)switch_a80211_awdl_active(f);
     if (ready == f->published_ready)
         return;
     f->published_ready = ready;

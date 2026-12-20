@@ -106,16 +106,27 @@
 {
     if (_heap)
         return [(id<MTLHeap>)_heap setPurgeableState:MTLPurgeableStateKeepCurrent];
+    if (_raw.import && _raw.import->id && _raw.import->owner &&
+        CFGetTypeID(_raw.import->owner) == IOSurfaceGetTypeID()) {
+        MTLPurgeableState oldState = MTLPurgeableStateNonVolatile;
+        if (gm20bSetIOSurfacePurgeable(static_cast<IOSurfaceRef>(const_cast<void *>(_raw.import->owner)), _raw.import,
+                                       state, oldState)) {
+            if (state != MTLPurgeableStateKeepCurrent)
+                _purgeable = state;
+            return oldState;
+        }
+    }
     if (gRM && !_raw.arena && !_raw.import && _raw.span.valid()) {
         const auto prev = gRM->raw->setBufferPurgeable(_raw, gm20b::Device::PurgeState(state), false);
-        if (state != MTLPurgeableStateKeepCurrent)
-            _purgeable = state;
+        gm20bSyncPurgeableFromRaw(_purgeable, state, _raw.purged, _raw.volatileState);
         return MTLPurgeableState(prev);
     }
-    const MTLPurgeableState old = _purgeable ? _purgeable : MTLPurgeableStateNonVolatile;
-    if (state != MTLPurgeableStateKeepCurrent)
-        _purgeable = state == MTLPurgeableStateEmpty ? MTLPurgeableStateVolatile : state;
-    return old;
+    return gm20bSetPurgeableFallback(_purgeable, state);
+}
+
+- (BOOL)isPurgeable
+{
+    return [self setPurgeableState:MTLPurgeableStateKeepCurrent] != MTLPurgeableStateNonVolatile;
 }
 
 - (id<MTLHeap>)heap
@@ -175,9 +186,9 @@
         return nil;
     }
     const bool linearArray = linear && d.textureType == MTLTextureType2DArray;
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = _device;
-    t->_descriptor = [d copy];
+    gm20bInitTextureDesc(t, d);
     t->_kind = SwitchMetalTextureBuffer;
     t->_buffer = self;
     t->_offset = offset;

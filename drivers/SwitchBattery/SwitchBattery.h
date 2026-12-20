@@ -54,6 +54,8 @@ int switch_battery_temperature(int *milli_c, unsigned long long *at);
 // charge-zone change; after the wake, a re-read restores the normal windows. Thread context, I2C up.
 void switch_battery_suspend(void);
 void switch_battery_resume(void);
+void switch_battery_shutdown(void);
+void switch_battery_flush_nvram(void);
 // After SC7, I2C up: the gauge's critical low-battery threshold raised this wake (its ALRT, PMC wake 27). Thread
 // context; false when the gauge does not answer (one line).
 bool switch_battery_wake_critical(void);

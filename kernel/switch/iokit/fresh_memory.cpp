@@ -50,7 +50,13 @@ IOMemoryDescriptor *switch_iokit_fresh_memory(uint64_t bytes, uint64_t run, swit
     if (run) {
         kr = switch_kmem_alloc_runs(kernel_map, &va, size, (vm_size_t)run, flags, VM_KERN_MEMORY_IOKIT);
     } else {
-        kr = kernel_memory_allocate(kernel_map, &va, size, 0, flags, VM_KERN_MEMORY_IOKIT);
+#if XNU_12377_121_6
+        constexpr vm_size_t kHint64Bytes = 64ULL << 10;
+        const vm_offset_t mask = size >= kHint64Bytes ? (kHint64Bytes - 1) : 0;
+#else
+        const vm_offset_t mask = 0;
+#endif
+        kr = kernel_memory_allocate(kernel_map, &va, size, mask, flags, VM_KERN_MEMORY_IOKIT);
     }
     if (kr != KERN_SUCCESS) {
         return nullptr;
@@ -79,4 +85,9 @@ IOMemoryDescriptor *switch_iokit_fresh_memory(uint64_t bytes, uint64_t run, swit
     }
     *cpu = reinterpret_cast<void *>(va);
     return memory;
+}
+
+bool switch_iokit_is_fresh_memory(const IOMemoryDescriptor *desc)
+{
+    return desc != nullptr && desc->getMetaClass() == SwitchFreshMemory::metaClass;
 }

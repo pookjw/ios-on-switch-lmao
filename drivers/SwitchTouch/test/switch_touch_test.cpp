@@ -615,7 +615,7 @@ tegra_apbdma_channel *tegra_apbdma_open(unsigned channel, IOWorkLoop *, tegra_ap
     return &gDma[channel];
 }
 
-void tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t words)
+bool tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa, uint32_t words)
 {
     const uint32_t size = words * 4;
     check(words && size <= TEGRA_APBDMA_MAX_BYTES, "DMA length in words, within one programming");
@@ -623,6 +623,7 @@ void tegra_apbdma_start_rx_words(tegra_apbdma_channel *ch, uint32_t apb, unsigne
     check(gDmaMemory.count(pa) == 1, "DMA into its buffer");
     *ch = {ch->number, ch->handler, ch->context, true, false, apb, req, pa, size, 0, ch->interrupts, ch->starts + 1};
     dmaRxChanged(3);
+    return true;
 }
 
 uint32_t tegra_apbdma_moved(const tegra_apbdma_channel *ch, bool *endPending)
@@ -740,11 +741,19 @@ extern "C" int tegra_gpio_output(unsigned gpio, int value)
 }
 
 static unsigned gPerfHints = 0;
+static unsigned gContactWakes = 0;
 
 extern "C" void switch_perf_hint(unsigned int)
 {
     ++gPerfHints;
 }
+
+extern "C" void switch_perf_contact(void)
+{
+    ++gContactWakes;
+}
+
+extern "C" uint64_t switch_touch_last_contact_change(void);
 
 // XNU's frame diagnostics (debug kernels): each report's stamp, whether a contact was down, and whether one went
 // down (1) or lifted (2) in it.
@@ -1961,6 +1970,13 @@ static void scenarioEvReadyBreaksMidBatch()
     check(gFtm4.intEnabled && gFtm4.sensing, "FTM4 recovered after EvReady");
 }
 
+static std::vector<bool> gAlsSupplyEvents;
+
+extern "C" void switch_als_supply(bool on)
+{
+    gAlsSupplyEvents.push_back(on);
+}
+
 static void scenarioDisplayPowerAndSuspendAsync()
 {
     bringUp();
@@ -1979,6 +1995,142 @@ static void scenarioDisplayPowerAndSuspendAsync()
     switch_touch_resume();
     driveBringUp();
     check(gResetLine == 1 && gFtm4.intEnabled && gFtm4.sensing, "resume brought panel back");
+}
+
+static void scenarioPowerDownWhileAlsUnnotified()
+{
+    bringUp();
+    // Power down cleanly first so alsNotified reaches 0.
+    switch_touch_display_power(false);
+    gRunUntil(gNow + 5000000);
+    check(gResetLine == 0 && (gPmic.regs[0x2f] & 0xc0) == 0, "initial power-down completed");
+    check(!gAlsSupplyEvents.empty() && !gAlsSupplyEvents.back(), "ALS notified off before second bring-up");
+    const size_t alsEventsBefore = gAlsSupplyEvents.size();
+
+    // Bring display back up, delaying thread calls so alsCall stays pending when PowerReadyWait sets alsSupplied=true.
+    gThreadCallDelayNs = 50000000ULL;
+    switch_touch_display_power(true);
+    IOTimerEventSource *timer = IOTimerEventSource::last;
+    check(timer != nullptr, "bring-up timer exists");
+    bool firedPowerReady = false;
+    for (unsigned step = 0; step < 200 && !firedPowerReady; ++step) {
+        const bool timerDue = timer->armed && timer->ms <= 20;
+        const bool hasQueued = !gQueue.empty();
+        if (!timerDue && !hasQueued)
+            break;
+        const uint64_t timerAt = timerDue ? gNow + static_cast<uint64_t>(timer->ms) * 1000000ULL : UINT64_MAX;
+        if (hasQueued && gQueue.begin()->first <= timerAt) {
+            gRunUntil(gQueue.begin()->first);
+        } else {
+            const bool isPowerReadyWait = gResetLine == 1 && timer->ms == 10;
+            gRunUntil(timerAt);
+            timer->armed = false;
+            timer->action(timer->owner, timer);
+            if (isPowerReadyWait)
+                firedPowerReady = true;
+        }
+    }
+    check(firedPowerReady, "reached PowerReadyWait where alsSupplied became true");
+    check(gAlsSupplyEvents.size() == alsEventsBefore, "alsCall has not notified ALS on yet (alsNotified == 0)");
+
+    // Let PowerReadyCount I2C complete (~1 ms), still well before the 50 ms delayed alsCall runs.
+    gRunUntil(gNow + 2000000ULL);
+    check(gAlsSupplyEvents.size() == alsEventsBefore, "alsNotified still 0 right before suspend");
+
+    // Suspend now: startPowerDown() must immediately drop TOUCH_RESET and LDO6 instead of deadlocking for 2 s.
+    const uint64_t suspendStart = gNow;
+    switch_touch_suspend();
+    const uint64_t suspendElapsed = gNow - suspendStart;
+    gThreadCallDelayNs = 0;
+    check(gResetLine == 0 && (gPmic.regs[0x2f] & 0xc0) == 0,
+          "suspend dropped TOUCH_RESET and LDO6 immediately when alsNotified == 0");
+    check(suspendElapsed < 100000000ULL,
+          format("suspend completed promptly without 2 s powerDownWaitAls timeout (took %" PRIu64 " ms)",
+                 suspendElapsed / 1000000ULL));
+    check(gAlsSupplyEvents.size() == alsEventsBefore, "canceled ALS-on notification never fired spurious ALS events");
+}
+
+// The contact stamp the CPU governor's rung and the display's touch rules read: a contact down, moved or lifted in a
+// parsed report, at its interrupt's time; a finger resting still and a stale motion leave it alone; sleep clears it.
+static void scenarioContactStamp()
+{
+    bringUp();
+    check(switch_touch_last_contact_change() == 0, "no contact yet");
+    constexpr uint64_t kPeriod = 8333333;
+    const uint64_t start = gNow + 1000000;
+    for (unsigned s = 0; s <= 30; ++s) {
+        gSchedule(start + s * kPeriod, [=] {
+            gFtm4.scan({contactEvent(s == 0 ? 3 : 5, 0, 400, 300)});
+        });
+    }
+    gRunUntil(start + 31 * kPeriod);
+    const uint64_t landed = switch_touch_last_contact_change();
+    check(landed >= start && landed < start + kPeriod,
+          format("stamped at the landing's interrupt (%" PRIu64 ")", landed));
+    check(gContactWakes == 1, format("a resting finger wakes the governor once, at its landing (%u)", gContactWakes));
+    const unsigned hints = gPerfHints;
+    check(hints >= 31, "the filter's 1785 MHz hint still comes with every interrupt");
+
+    const uint64_t moveAt = gNow + 1000000;
+    for (unsigned s = 0; s < 10; ++s) {
+        gSchedule(moveAt + s * kPeriod, [=] {
+            gFtm4.scan({contactEvent(5, 0, 400 + 24 * (s + 1), 300)});
+        });
+    }
+    gRunUntil(moveAt + 10 * kPeriod);
+    check(switch_touch_last_contact_change() >= moveAt + 5 * kPeriod, "a moving finger keeps the stamp current");
+    check(gContactWakes > 1, "and calls the governor as it moves");
+
+    const uint64_t liftAt = gNow + 1000000;
+    gSchedule(liftAt, [] {
+        gFtm4.scan({contactEvent(4, 0, 0, 0)});
+    });
+    gRunUntil(liftAt + kPeriod);
+    const uint64_t lifted = switch_touch_last_contact_change();
+    check(lifted >= liftAt && lifted < liftAt + kPeriod, "the lift is a change");
+
+    const unsigned wakes = gContactWakes;
+    const uint64_t staleAt = gNow + 1000000;
+    gSchedule(staleAt, [] {
+        gFtm4.scan({contactEvent(5, 0, 500, 300)});
+    });
+    gRunUntil(staleAt + kPeriod);
+    check(switch_touch_last_contact_change() == lifted && gContactWakes == wakes,
+          "motion of a contact that has left is no change");
+
+    switch_touch_suspend();
+    check(switch_touch_last_contact_change() == 0, "sleep clears it");
+}
+
+// A finger dragged past the filter's catch-up radius, then resting 3 s with a still finger's jitter as the FTM4 reports
+// it (switch_touch_corpus.h: 0 or 1 px a scan, at most 2 px span an axis, in every still contact after its first 50 ms).
+// The last stamp is the drag's: rest does not keep the CPU governor's rung open.
+static void scenarioRestAfterDrag()
+{
+    bringUp();
+    constexpr uint64_t kPeriod = 8333333;
+    constexpr int kJitter[] = {0, 1, 0, 1, 2, 1, 0, 1, 2, 2, 1, 0, 0, 1, 2, 1};
+    const uint64_t start = gNow + 1000000;
+    constexpr unsigned kDrag = 20;
+    for (unsigned s = 0; s <= kDrag; ++s) {
+        gSchedule(start + s * kPeriod, [=] {
+            gFtm4.scan({contactEvent(s == 0 ? 3 : 5, 0, 300 + 12 * s, 300 + 6 * s)});
+        });
+    }
+    constexpr unsigned kRest = 360;  // 3 s
+    const unsigned endX = 300 + 12 * kDrag, endY = 300 + 6 * kDrag;
+    for (unsigned s = 1; s <= kRest; ++s) {
+        gSchedule(start + (kDrag + s) * kPeriod, [=] {
+            const int jx = kJitter[s % 16], jy = kJitter[(s + 5) % 16];
+            gFtm4.scan({contactEvent(5, 0, endX + static_cast<unsigned>(jx), endY + static_cast<unsigned>(jy))});
+        });
+    }
+    gRunUntil(start + (kDrag + kRest + 1) * kPeriod);
+    const uint64_t last = switch_touch_last_contact_change();
+    const uint64_t restAt = start + (kDrag + 1) * kPeriod;
+    check(last < restAt + 2 * kPeriod,
+          format("the stamp stops with the drag: last change %" PRIu64 " ms into a 3 s rest",
+                 last > restAt ? (last - restAt) / 1000000 : 0));
 }
 
 // --- One process per scenario (the drivers keep boot-wide state) ------------------------------------------------------
@@ -2000,6 +2152,16 @@ static void run(void (*scenario)())
 TEST(SwitchTouch, Drag)
 {
     run(scenarioDrag);
+}
+
+TEST(SwitchTouch, ContactStamp)
+{
+    run(scenarioContactStamp);
+}
+
+TEST(SwitchTouch, RestAfterDrag)
+{
+    run(scenarioRestAfterDrag);
 }
 
 TEST(SwitchTouch, FiveFingersDma)
@@ -2147,4 +2309,9 @@ TEST(SwitchTouch, EvReadyBreaksMidBatch)
 TEST(SwitchTouch, DisplayPowerAndSuspendAsync)
 {
     run(scenarioDisplayPowerAndSuspendAsync);
+}
+
+TEST(SwitchTouch, PowerDownWhileAlsUnnotified)
+{
+    run(scenarioPowerDownWhileAlsUnnotified);
 }

@@ -12,6 +12,7 @@
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "XusbLanes.h"
 #include "XusbSuperSpeed.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr uint64_t kPadctlPA = 0x7009F000;
@@ -25,17 +26,10 @@ bool gUnusedPortUp;  // under gSsLock
 
 IOLock *ssLock()
 {
-    IOLock *lock = __atomic_load_n(&gSsLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(lock != nullptr, 1))
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
+    IOLock *lock = switch_lazy_lock(gSsLock);
+    if (__builtin_expect(!lock, 0))
         panic("SwitchUSB: no memory for SuperSpeed lane lock");
-    IOLock *none = nullptr;
-    if (__atomic_compare_exchange_n(&gSsLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return lock;
 }
 
 uint32_t r(uint32_t offset)

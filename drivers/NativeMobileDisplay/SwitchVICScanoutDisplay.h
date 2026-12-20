@@ -30,7 +30,6 @@ bool vicCopyQueued = false, vicScanout = false;
 static constexpr unsigned kScanoutRoutes = 4;
 static inline uint32_t scanoutRoutes[kScanoutRoutes] = {};  // VIC copies, CPU copies, frames not shown, engines
 static inline struct sysctl_oid scanoutRouteOids[kScanoutRoutes] = {};
-static inline bool scanoutRoutesRegistered = false;
 
 static int scanoutRouteSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
 {
@@ -43,27 +42,16 @@ static int scanoutRouteSysctl(struct sysctl_oid *, void *, int which, struct sys
 
 static void scanoutRoutesRegister()
 {
-    if (scanoutRoutesRegistered)
-        return;
     static const char *const names[kScanoutRoutes] = {"switch_scanout_vic", "switch_scanout_cpu",
                                                       "switch_scanout_unshown", "switch_scanout_vic_up"};
-    for (unsigned i = 0; i < kScanoutRoutes; ++i) {
-        switch_sysctl_oid(&scanoutRouteOids[i], &sysctl__kern_children, names[i],
-                          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, scanoutRouteSysctl, "I",
-                          "scanout frames since boot: copied by VIC, copied by the CPU, not shown; VIC up now");
-        scanoutRouteOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&scanoutRouteOids[i]);
-    }
-    scanoutRoutesRegistered = true;
+    switch_sysctl_register_batch(scanoutRouteOids, names, static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED),
+                                 scanoutRouteSysctl, "I",
+                                 "scanout frames since boot: copied by VIC, copied by the CPU, not shown; VIC up now");
 }
 
 static void scanoutRoutesUnregister()
 {
-    if (!scanoutRoutesRegistered)
-        return;
-    for (unsigned i = 0; i < kScanoutRoutes; ++i)
-        sysctl_unregister_oid(&scanoutRouteOids[i]);
-    scanoutRoutesRegistered = false;
+    switch_sysctl_unregister_batch(scanoutRouteOids);
 }
 
 static void noteScanoutRoute(unsigned route)

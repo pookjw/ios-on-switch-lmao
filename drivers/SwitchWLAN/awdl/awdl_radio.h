@@ -51,19 +51,6 @@ int switch_awdl_data_token(const uint8_t *frame, size_t len, uint16_t *token);
 void switch_awdl_core_tx_done(struct awdl_core *c, uint16_t token, enum switch_awdl_tx_outcome outcome, uint64_t tsf,
                               uint64_t now);
 
-#if DEVELOPMENT || DEBUG
-struct switch_awdl_data_probe {
-    uint8_t addr[6];
-    uint32_t rx_frames[4]; /* unicast data frames on channel 6, 44, 149, other */
-    uint32_t rx_retry, rx_dup, rx_delivered;
-    uint32_t tx_queued, tx_handed, tx_acked, tx_unacked, tx_expired, tx_cancelled, tx_failed, tx_requeued;
-    uint64_t max_wait_us, max_done_us;
-};
-
-/* The data counters of peer slot `index` since the previous call, then zeroed; 0 when it had no data traffic. */
-int switch_awdl_core_data_probe(struct awdl_core *c, unsigned index, struct switch_awdl_data_probe *out);
-#endif
-
 #ifdef __cplusplus
 }
 #endif

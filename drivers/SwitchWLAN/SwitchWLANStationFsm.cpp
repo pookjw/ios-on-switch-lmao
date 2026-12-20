@@ -4,13 +4,58 @@
 
 using namespace swlan::core;
 
-namespace {
+void SwitchWLAN::disassocAsync()
+{
+    uint8_t scb[12] = {};
+    swlan::put32(scb, kReasonLeaving);
+    ioctlAsync(0, WLC_DISASSOC, scb, sizeof(scb), 0);
+}
 
-struct ReadBssCtx {
-    void (*cb)(SwitchWLAN *self, bool ok, const swlan_bss &bss);
-};
+void SwitchWLAN::sendSecOpAsync(uint8_t op)
+{
+    switch_a3_sec_cfg cfg = {};
+    cfg.magic = SWITCH_A3_SEC_CFG_MAGIC;
+    cfg.version = SWITCH_A3_SEC_CFG_VERSION;
+    cfg.size = sizeof(cfg);
+    cfg.op = op;
+    setVarAsync(SWITCH_A3_SEC_IOVAR, &cfg, sizeof(cfg));
+}
 
-}  // namespace
+void SwitchWLAN::teardownLinkLocked(bool clearOffloads, bool sendDisassoc)
+{
+    if (sendDisassoc)
+        disassocAsync();
+    secured_ = false;
+    clearSecuritySessionAsync();
+    if (clearOffloads) {
+        keepAliveSetAsync(0);
+        arpOffloadClearAsync();
+        en0OffloadClearAsync();
+    }
+    __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
+    switch_bluetooth_awdl_changed();
+}
+
+void SwitchWLAN::applyJoinedBssStatus(const swlan_bss &bss, bool notifyLqm)
+{
+    const uint32_t phyMode = swlan_link_phy_mode(&peer_, bss.freq_mhz);
+    *current_ = bss;
+    memcpy(status_.bssid, bss.bssid, 6);
+    status_.freq_mhz = bss.freq_mhz;
+    status_.signal_dbm = bss.signal_dbm;
+    if (notifyLqm)
+        switch_wlan_net_lqm(bss.signal_dbm);
+    status_.bw_mhz = bss.bw_mhz;
+    status_.center = bss.center;
+    status_.phy_mode = phyMode;
+}
+
+void SwitchWLAN::readJoinedBssAsync(IoctlDoneFn done)
+{
+    uint8_t req[4];
+    swlan::put32(req, 1500);
+    ioctlAsync(0, WLC_GET_BSS_INFO, req, sizeof(req), 1500, done);
+}
 
 void SwitchWLAN::enterStationPause(void (*cb)(SwitchWLAN *self, int err))
 {
@@ -29,10 +74,14 @@ void SwitchWLAN::enterStationPause(void (*cb)(SwitchWLAN *self, int err))
             self->a3PausePending_ = false;
             auto done = self->a3PauseCb_;
             self->a3PauseCb_ = nullptr;
+            if (!done) {
+                if (!err)
+                    switch_wlan_a3_radio_station_resume();
+                return;
+            }
             if (!err)
                 ++self->a3PauseDepth_;
-            if (done)
-                done(self, err);
+            done(self, err);
         },
         this);
 }
@@ -445,9 +494,7 @@ void SwitchWLAN::joinAfterLookupScan()
         clearSecuritySessionAsync();
         keepAliveSetAsync(0);
         __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
-        uint8_t scb[12] = {};
-        swlan::put32(scb, kReasonLeaving);
-        ioctlAsync(0, WLC_DISASSOC, scb, sizeof(scb), 0);
+        disassocAsync();
         joinFsm_->phase = JoinFsm::Phase::kDisassocDrain;
         joinTimer_->setTimeoutMS(400);
         return;
@@ -532,31 +579,54 @@ void SwitchWLAN::joinSendSecIovars()
         if (!ok)
             s->joinFsm_->okIovars = false;
     };
-    uint8_t le[4];
-    swlan::put32(le, secured_ ? kAesEnabled : 0u);
-    setVarAsync("wsec", le, 4, trackOk);
-    swlan::put32(le, plan.wpaAuth);
-    setVarAsync("wpa_auth", le, 4, trackOk);
-    swlan::put32(le, 0);
-    setVarAsync("auth", le, 4, trackOk);
-    swlan::put32(le, plan.mfpMode);
-    setVarAsync("mfp", le, 4, [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
-        if (s->joinFsm_->phase != JoinFsm::Phase::kSecIovars)
-            return;
-        if (!s->joinFsm_->okIovars) {
-            s->joinFinish(SWLAN_RES_FAILED);
-            return;
-        }
-        if (ok) {
-            s->joinSendJoinCmd();
-            return;
-        }
-        uint8_t scb[12] = {};
-        swlan::put32(scb, kReasonLeaving);
-        s->ioctlAsync(0, WLC_DISASSOC, scb, sizeof(scb), 0);
-        s->joinFsm_->phase = JoinFsm::Phase::kMfpRetryDisassoc;
-        s->joinTimer_->setTimeoutMS(200);
-    });
+    setVarU32Async("wsec", secured_ ? kAesEnabled : 0u, trackOk);
+    setVarU32Async("wpa_auth", plan.wpaAuth, trackOk);
+    setVarU32Async("auth", 0u, trackOk);
+    setVarU32Async("mfp", plan.mfpMode,
+                   [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                       if (s->joinFsm_->phase != JoinFsm::Phase::kSecIovars)
+                           return;
+                       if (!s->joinFsm_->okIovars) {
+                           s->joinFinish(SWLAN_RES_FAILED);
+                           return;
+                       }
+                       if (ok) {
+                           s->joinSendJoinCmd();
+                           return;
+                       }
+                       s->disassocAsync();
+                       s->joinFsm_->phase = JoinFsm::Phase::kMfpRetryDisassoc;
+                       s->joinTimer_->setTimeoutMS(200);
+                   });
+}
+
+void SwitchWLAN::joinRetryMfpAsync()
+{
+    joinFsm_->phase = JoinFsm::Phase::kMfpRetrySet;
+    setVarU32Async("mfp", joinFsm_->plan.mfpMode,
+                   [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                       if (s->joinFsm_->phase != JoinFsm::Phase::kMfpRetrySet)
+                           return;
+                       if (!ok && s->joinFsm_->plan.mfpMode) {
+                           IOLog("SwitchWLAN: join '%s': mfp %u refused: %s\n", s->joinFsm_->ssidText,
+                                 s->joinFsm_->plan.mfpMode, s->why_);
+                           s->joinFinish(SWLAN_RES_UNSUPPORTED);
+                           return;
+                       }
+                       s->joinSendJoinCmd();
+                   });
+}
+
+void SwitchWLAN::joinStartFlowOpen()
+{
+    joinFsm_->phase = JoinFsm::Phase::kOpenFlow;
+    cmdIntAsync(WLC_SET_PM, 0);
+    if (mb_.flow() == swlan::Msgbuf::FLOW_CLOSED || mb_.flow() == swlan::Msgbuf::FLOW_REFUSED)
+        mb_.flowCreateSubmit(status_.bssid, mac_);
+    if (mb_.flow() == swlan::Msgbuf::FLOW_PENDING)
+        joinTimer_->setTimeoutMS(kFlowWaitMs);
+    else
+        joinAfterFlowOpen();
 }
 
 void SwitchWLAN::joinSendJoinCmd()
@@ -645,21 +715,7 @@ void SwitchWLAN::joinHandleEvent(const FwEvent &e)
     if (joinFsm_->phase == JoinFsm::Phase::kMfpRetryDisassoc) {
         if (e.type == E_LINK && !(e.flags & kLinkUp)) {
             joinTimer_->cancelTimeout();
-            uint8_t le[4];
-            swlan::put32(le, joinFsm_->plan.mfpMode);
-            joinFsm_->phase = JoinFsm::Phase::kMfpRetrySet;
-            setVarAsync("mfp", le, 4,
-                        [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
-                            if (s->joinFsm_->phase != JoinFsm::Phase::kMfpRetrySet)
-                                return;
-                            if (!ok && s->joinFsm_->plan.mfpMode) {
-                                IOLog("SwitchWLAN: join '%s': mfp %u refused: %s\n", s->joinFsm_->ssidText,
-                                      s->joinFsm_->plan.mfpMode, s->why_);
-                                s->joinFinish(SWLAN_RES_UNSUPPORTED);
-                                return;
-                            }
-                            s->joinSendJoinCmd();
-                        });
+            joinRetryMfpAsync();
         }
         return;
     }
@@ -734,15 +790,7 @@ void SwitchWLAN::joinHandleEvent(const FwEvent &e)
         joinOnAssociated();
     } else if (joinFsm_->associated && joinFsm_->link && joinFsm_->keyed && joinFsm_->announced &&
                joinFsm_->phase == JoinFsm::Phase::kWaitEvents) {
-        joinFsm_->phase = JoinFsm::Phase::kOpenFlow;
-        cmdIntAsync(WLC_SET_PM, 0);
-        if (mb_.flow() == swlan::Msgbuf::FLOW_CLOSED || mb_.flow() == swlan::Msgbuf::FLOW_REFUSED)
-            mb_.flowCreateSubmit(status_.bssid, mac_);
-        if (mb_.flow() == swlan::Msgbuf::FLOW_PENDING) {
-            joinTimer_->setTimeoutMS(kFlowWaitMs);
-        } else {
-            joinAfterFlowOpen();
-        }
+        joinStartFlowOpen();
     }
 }
 
@@ -750,16 +798,13 @@ void SwitchWLAN::joinOnAssociated()
 {
     joinFsm_->announced = true;
     joinFsm_->phase = JoinFsm::Phase::kReadJoinedBss;
-    uint8_t req[4];
-    swlan::put32(req, 1500);
-    ioctlAsync(0, WLC_GET_BSS_INFO, req, sizeof(req), 1500,
-               [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *reply, size_t n, uint64_t, uint64_t, void *) {
-                   if (s->joinFsm_->phase != JoinFsm::Phase::kReadJoinedBss)
-                       return;
-                   s->onReadJoinedBssDone(ok, reply, n, [](SwitchWLAN *w, bool parsed, const swlan_bss &bss) {
-                       w->joinAfterBssRead(parsed, bss);
-                   });
-               });
+    readJoinedBssAsync([](SwitchWLAN *s, bool ok, int16_t, const uint8_t *reply, size_t n, uint64_t, uint64_t, void *) {
+        if (s->joinFsm_->phase != JoinFsm::Phase::kReadJoinedBss)
+            return;
+        s->onReadJoinedBssDone(ok, reply, n, [](SwitchWLAN *w, bool parsed, const swlan_bss &bss) {
+            w->joinAfterBssRead(parsed, bss);
+        });
+    });
 }
 
 void SwitchWLAN::joinAfterBssRead(bool ok, const swlan_bss &readBss)
@@ -773,34 +818,18 @@ void SwitchWLAN::joinAfterBssRead(bool ok, const swlan_bss &readBss)
         }
         swlan_peer_parse(joined.ie, joined.ie_len, &peer_);
     }
-    const uint32_t phyMode = swlan_link_phy_mode(&peer_, joined.freq_mhz);
-    *current_ = joined;
-    memcpy(status_.bssid, joined.bssid, 6);
+    applyJoinedBssStatus(joined, false);
     memcpy(status_.ssid, joinFsm_->params.ssid, joinFsm_->params.ssidLength);
     status_.ssid_len = static_cast<uint8_t>(joinFsm_->params.ssidLength);
-    status_.freq_mhz = joined.freq_mhz;
-    status_.signal_dbm = joined.signal_dbm;
-    status_.bw_mhz = joined.bw_mhz;
-    status_.center = joined.center;
-    status_.phy_mode = phyMode;
     status_.tx_rate_kbps = status_.rx_rate_kbps = 0;
     status_.state = secured_ && !joinFsm_->keyed ? SWLAN_STA_KEYS : SWLAN_STA_ASSOC;
     if (events_ && events_->associated)
         events_->associated();
 
-    if (joinFsm_->keyed) {
-        joinFsm_->phase = JoinFsm::Phase::kOpenFlow;
-        cmdIntAsync(WLC_SET_PM, 0);
-        if (mb_.flow() == swlan::Msgbuf::FLOW_CLOSED || mb_.flow() == swlan::Msgbuf::FLOW_REFUSED)
-            mb_.flowCreateSubmit(status_.bssid, mac_);
-        if (mb_.flow() == swlan::Msgbuf::FLOW_PENDING) {
-            joinTimer_->setTimeoutMS(kFlowWaitMs);
-        } else {
-            joinAfterFlowOpen();
-        }
-    } else {
+    if (joinFsm_->keyed)
+        joinStartFlowOpen();
+    else
         joinFsm_->phase = JoinFsm::Phase::kWaitEvents;
-    }
 }
 
 void SwitchWLAN::joinAfterFlowOpen()
@@ -854,13 +883,7 @@ void SwitchWLAN::joinFinish(int result)
         return;
     }
     if (result != SWLAN_RES_OK) {
-        uint8_t scb[12] = {};
-        swlan::put32(scb, kReasonLeaving);
-        ioctlAsync(0, WLC_DISASSOC, scb, sizeof(scb), 0);
-        secured_ = false;
-        clearSecuritySessionAsync();
-        __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
-        switch_bluetooth_awdl_changed();
+        teardownLinkLocked(false, true);
         if (status_.state != SWLAN_STA_OFF)
             setStateLocked(SWLAN_STA_IDLE);
         else
@@ -918,24 +941,9 @@ void SwitchWLAN::onJoinTimer(OSObject *owner, IOTimerEventSource *)
         self->en0OffloadClearAsync();
         self->joinProceedAfterDisassoc();
         return;
-    case JoinFsm::Phase::kMfpRetryDisassoc: {
-        uint8_t le[4];
-        swlan::put32(le, self->joinFsm_->plan.mfpMode);
-        self->joinFsm_->phase = JoinFsm::Phase::kMfpRetrySet;
-        self->setVarAsync("mfp", le, 4,
-                          [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
-                              if (s->joinFsm_->phase != JoinFsm::Phase::kMfpRetrySet)
-                                  return;
-                              if (!ok && s->joinFsm_->plan.mfpMode) {
-                                  IOLog("SwitchWLAN: join '%s': mfp %u refused: %s\n", s->joinFsm_->ssidText,
-                                        s->joinFsm_->plan.mfpMode, s->why_);
-                                  s->joinFinish(SWLAN_RES_UNSUPPORTED);
-                                  return;
-                              }
-                              s->joinSendJoinCmd();
-                          });
+    case JoinFsm::Phase::kMfpRetryDisassoc:
+        self->joinRetryMfpAsync();
         return;
-    }
     case JoinFsm::Phase::kOpenFlow:
         self->joinAfterFlowOpen();
         return;
@@ -959,23 +967,13 @@ void SwitchWLAN::onJoinTimer(OSObject *owner, IOTimerEventSource *)
 
 void SwitchWLAN::clearSecuritySessionAsync()
 {
-    switch_a3_sec_cfg cfg = {};
-    cfg.magic = SWITCH_A3_SEC_CFG_MAGIC;
-    cfg.version = SWITCH_A3_SEC_CFG_VERSION;
-    cfg.size = sizeof(cfg);
-    cfg.op = SWITCH_A3_SEC_OP_CLEAR;
-    setVarAsync(SWITCH_A3_SEC_IOVAR, &cfg, sizeof(cfg));
+    sendSecOpAsync(SWITCH_A3_SEC_OP_CLEAR);
     supInfo_ = {};
 }
 
 void SwitchWLAN::clearPmksaAsync()
 {
-    switch_a3_sec_cfg cfg = {};
-    cfg.magic = SWITCH_A3_SEC_CFG_MAGIC;
-    cfg.version = SWITCH_A3_SEC_CFG_VERSION;
-    cfg.size = sizeof(cfg);
-    cfg.op = SWITCH_A3_SEC_OP_CLEAR_PMKSA;
-    setVarAsync(SWITCH_A3_SEC_IOVAR, &cfg, sizeof(cfg));
+    sendSecOpAsync(SWITCH_A3_SEC_OP_CLEAR_PMKSA);
 }
 
 void SwitchWLAN::startLeaveAsync()
@@ -984,16 +982,7 @@ void SwitchWLAN::startLeaveAsync()
     enterStationPause([](SwitchWLAN *s, int err) {
         if (!err && s->up_) {
             s->cancelStatsTimerLocked();
-            s->keepAliveSetAsync(0);
-            uint8_t scb[12] = {};
-            swlan::put32(scb, kReasonLeaving);
-            s->ioctlAsync(0, WLC_DISASSOC, scb, sizeof(scb), 0);
-            s->secured_ = false;
-            s->clearSecuritySessionAsync();
-            s->arpOffloadClearAsync();
-            s->en0OffloadClearAsync();
-            __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
-            switch_bluetooth_awdl_changed();
+            s->teardownLinkLocked(true, true);
             if (s->status_.state != SWLAN_STA_OFF)
                 s->setStateLocked(SWLAN_STA_IDLE);
             else
@@ -1016,17 +1005,7 @@ void SwitchWLAN::startPowerAsync(bool on)
                 s->abortScanAsync(false);
                 s->finishScan();
             }
-            s->keepAliveSetAsync(0);
-            uint8_t scb[12] = {};
-            swlan::put32(scb, kReasonLeaving);
-            if (!err)
-                s->ioctlAsync(0, WLC_DISASSOC, scb, sizeof(scb), 0);
-            s->secured_ = false;
-            s->clearSecuritySessionAsync();
-            s->arpOffloadClearAsync();
-            s->en0OffloadClearAsync();
-            __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
-            switch_bluetooth_awdl_changed();
+            s->teardownLinkLocked(true, !err);
             switch_wlan_a3_radio_power(false);
             if (!err)
                 s->leaveStationPause();
@@ -1064,13 +1043,17 @@ void SwitchWLAN::linkDown(const FwEvent &e)
           counts);
     cancelStatsTimerLocked();
     secured_ = false;
-    clearSecuritySessionAsync();
-    keepAliveSetAsync(0);
-    arpOffloadClearAsync();
-    en0OffloadClearAsync();
+    if (sleepPhase_ == SleepPhase::kArmWow || sleepPhase_ == SleepPhase::kArmWowD3) {
+        setStateLocked(SWLAN_STA_IDLE);
+        __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
+        switch_bluetooth_awdl_changed();
+        if (events_ && events_->link_lost)
+            events_->link_lost(static_cast<int>(e.reason));
+        parkFinish(false);
+        return;
+    }
+    teardownLinkLocked(true, false);
     setStateLocked(SWLAN_STA_IDLE);
-    __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
-    switch_bluetooth_awdl_changed();
     coexModeAsync();
     if (events_ && events_->link_lost)
         events_->link_lost(static_cast<int>(e.reason));
@@ -1079,34 +1062,23 @@ void SwitchWLAN::linkDown(const FwEvent &e)
 
 void SwitchWLAN::startRoamReadBss()
 {
-    uint8_t req[4];
-    swlan::put32(req, 1500);
-    ioctlAsync(0, WLC_GET_BSS_INFO, req, sizeof(req), 1500,
-               [](SwitchWLAN *s, bool ok, int16_t, const uint8_t *reply, size_t n, uint64_t, uint64_t, void *) {
-                   s->onReadJoinedBssDone(ok, reply, n, [](SwitchWLAN *w, bool parsed, const swlan_bss &roamed) {
-                       if (parsed && w->status_.state == SWLAN_STA_UP) {
-                           const uint32_t phyMode = swlan_link_phy_mode(&w->peer_, roamed.freq_mhz);
-                           *w->current_ = roamed;
-                           memcpy(w->status_.bssid, roamed.bssid, 6);
-                           w->status_.freq_mhz = roamed.freq_mhz;
-                           w->status_.signal_dbm = roamed.signal_dbm;
-                           switch_wlan_net_lqm(roamed.signal_dbm);
-                           w->status_.bw_mhz = roamed.bw_mhz;
-                           w->status_.center = roamed.center;
-                           w->status_.phy_mode = phyMode;
-                           ++w->telemetry_.roamCount;
-                           __atomic_store_n(&gSwitchWlanInfraFreq, roamed.freq_mhz, __ATOMIC_RELEASE);
-                           switch_bluetooth_awdl_changed();
-                           w->coexModeAsync();
-                           w->armStatsTimerLocked();
-                           IOLog("SwitchWLAN: roamed to %02x:%02x:%02x:%02x:%02x:%02x at %u MHz, %d dBm\n",
-                                 roamed.bssid[0], roamed.bssid[1], roamed.bssid[2], roamed.bssid[3], roamed.bssid[4],
-                                 roamed.bssid[5], roamed.freq_mhz, roamed.signal_dbm);
-                           if (w->events_ && w->events_->roamed)
-                               w->events_->roamed();
-                       }
-                       w->en0OffloadClearAsync();
-                       w->en0OffloadApplyAsync();
-                   });
-               });
+    readJoinedBssAsync([](SwitchWLAN *s, bool ok, int16_t, const uint8_t *reply, size_t n, uint64_t, uint64_t, void *) {
+        s->onReadJoinedBssDone(ok, reply, n, [](SwitchWLAN *w, bool parsed, const swlan_bss &roamed) {
+            if (parsed && w->status_.state == SWLAN_STA_UP) {
+                w->applyJoinedBssStatus(roamed, true);
+                ++w->telemetry_.roamCount;
+                __atomic_store_n(&gSwitchWlanInfraFreq, roamed.freq_mhz, __ATOMIC_RELEASE);
+                switch_bluetooth_awdl_changed();
+                w->coexModeAsync();
+                w->armStatsTimerLocked();
+                IOLog("SwitchWLAN: roamed to %02x:%02x:%02x:%02x:%02x:%02x at %u MHz, %d dBm\n", roamed.bssid[0],
+                      roamed.bssid[1], roamed.bssid[2], roamed.bssid[3], roamed.bssid[4], roamed.bssid[5],
+                      roamed.freq_mhz, roamed.signal_dbm);
+                if (w->events_ && w->events_->roamed)
+                    w->events_->roamed();
+            }
+            w->en0OffloadClearAsync();
+            w->en0OffloadApplyAsync();
+        });
+    });
 }

@@ -135,6 +135,10 @@ class KindTest(unittest.TestCase):
             '/usr/lib/libSwitchLocation.dylib': 'build/switch-location/libSwitchLocation.dylib',
             '/usr/lib/libSwitchActivation.dylib': 'build/switch-appleid/libSwitchActivation.dylib',
             '/usr/lib/libSwitchAppleID.dylib': 'build/switch-appleid/libSwitchAppleID.dylib',
+            '/usr/lib/libSwitchBionicShim.dylib': 'build/switch-fairplay/libSwitchBionicShim.dylib',
+            '/usr/lib/libSwitchCoreFP.dylib': 'build/switch-fairplay/libSwitchCoreFP.dylib',
+            '/usr/lib/libSwitchStoreServicesCore.dylib': 'build/switch-fairplay/libSwitchStoreServicesCore.dylib',
+            '/usr/libexec/sapd': 'build/switch-fairplay/sapd',
         }
         for kind in KINDS:
             for release in (False, True):

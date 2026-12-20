@@ -110,6 +110,8 @@ struct tgm_mem {
 	u32 npages;
 	switch_gpu_memory_view *big_views;
 	bool big_views_ready;
+	u64 smmu_iova = 0;
+	u32 smmu_npages = 0;
 };
 
 struct switch_gpu_mapping_entry {
@@ -150,11 +152,41 @@ struct Device {
 	void *ltc;
 } device;
 
+struct nvkm_instobj_batch {
+	unsigned pending;
+	void *deferred_frees;
+};
+
 unsigned flushes;
+unsigned batchBegins, batchEnds, batchFlushes;
+unsigned batchDepth;
+std::function<void()> onBatchFlush;
 
 void nvkm_ltc_flush(void *)
 {
 	++flushes;
+}
+
+void nvkm_instobj_batch_begin(Device *)
+{
+	++batchBegins;
+	++batchDepth;
+}
+
+nvkm_instobj_batch nvkm_instobj_batch_end(Device *)
+{
+	++batchEnds;
+	if (batchDepth)
+		--batchDepth;
+	return {1u, nullptr};
+}
+
+void nvkm_instobj_batch_flush(Device *, nvkm_instobj_batch batch)
+{
+	++batchFlushes;
+	if (onBatchFlush)
+		onBatchFlush();
+	(void)batch;
 }
 
 struct {
@@ -286,7 +318,6 @@ int nvif_vmm_raw_map(nvif_vmm *vm, u64 va, u64 bytes, u8 shift, void *args, size
 	return mapCount++ == failMap ? -5 : 0;
 }
 
-// A removal is synchronous; a sparse PTE (nvkm writes it through its unmap) goes where nothing was, as a map's PTEs do.
 int nvif_vmm_raw_unmap(nvif_vmm *vm, u64 va, u64 bytes, u8 shift, bool sparse)
 {
 	record(vm, 'u', va, bytes, shift);
@@ -294,14 +325,12 @@ int nvif_vmm_raw_unmap(nvif_vmm *vm, u64 va, u64 bytes, u8 shift, bool sparse)
 		std::lock_guard held(callsMutex);
 		calls.back().sparse = sparse;
 	}
-	EXPECT_EQ(ordered.active(owner()), sparse);
 	return 0;
 }
 
 void nvif_vmm_raw_put(nvif_vmm *vm, u64 va, u64 bytes, u8 shift)
 {
 	record(vm, 'p', va, bytes, shift);
-	EXPECT_FALSE(ordered.active(owner()));
 }
 
 void mmu_invalidate_all()

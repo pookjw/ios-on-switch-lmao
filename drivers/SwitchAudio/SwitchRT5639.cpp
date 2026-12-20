@@ -262,18 +262,15 @@ void SwitchRT5639::teardownAsync()
     callbacks = {};
 }
 
-bool SwitchRT5639::submitI2cRead(uint8_t reg)
+bool SwitchRT5639::submitI2cTransfer(size_t txlen, void *rx, size_t rxlen)
 {
     if (!i2cLock)
         return false;
-    i2cRxBuf[0] = 0;
-    i2cRxBuf[1] = 0;
-    i2cReq.reg_buf[0] = reg;
     i2cReq.addr = kAddr;
     i2cReq.tx = i2cReq.reg_buf;
-    i2cReq.txlen = 1;
-    i2cReq.rx = i2cRxBuf;
-    i2cReq.rxlen = sizeof(i2cRxBuf);
+    i2cReq.txlen = txlen;
+    i2cReq.rx = rx;
+    i2cReq.rxlen = rxlen;
     i2cReq.complete = &SwitchRT5639::i2cComplete;
     i2cReq.ctx = this;
     IOLockLock(i2cLock);
@@ -290,32 +287,20 @@ bool SwitchRT5639::submitI2cRead(uint8_t reg)
     return true;
 }
 
+bool SwitchRT5639::submitI2cRead(uint8_t reg)
+{
+    i2cRxBuf[0] = 0;
+    i2cRxBuf[1] = 0;
+    i2cReq.reg_buf[0] = reg;
+    return submitI2cTransfer(1, i2cRxBuf, sizeof(i2cRxBuf));
+}
+
 bool SwitchRT5639::submitI2cWrite(uint8_t reg, uint16_t value)
 {
-    if (!i2cLock)
-        return false;
     i2cReq.reg_buf[0] = reg;
     i2cReq.reg_buf[1] = static_cast<uint8_t>(value >> 8);
     i2cReq.reg_buf[2] = static_cast<uint8_t>(value);
-    i2cReq.addr = kAddr;
-    i2cReq.tx = i2cReq.reg_buf;
-    i2cReq.txlen = 3;
-    i2cReq.rx = nullptr;
-    i2cReq.rxlen = 0;
-    i2cReq.complete = &SwitchRT5639::i2cComplete;
-    i2cReq.ctx = this;
-    IOLockLock(i2cLock);
-    i2cInFlight = true;
-    i2cPending = false;
-    IOLockUnlock(i2cLock);
-    if (tegra_i2c_submit_async(kBus, &i2cReq) != TEGRA_I2C_OK) {
-        IOLockLock(i2cLock);
-        i2cInFlight = false;
-        IOLockWakeup(i2cLock, &i2cInFlight, false);
-        IOLockUnlock(i2cLock);
-        return false;
-    }
-    return true;
+    return submitI2cTransfer(3, nullptr, 0);
 }
 
 void SwitchRT5639::handleI2cEvent()

@@ -102,6 +102,15 @@ host_test(
 )
 
 host_test(
+    name = "switch_audio_power_test",
+    srcs = [
+        "switch_audio_power_test.cpp",
+        "//drivers/SwitchAudio:SwitchAudioPower.h",
+        "//kits/SwitchEngineGate:SwitchEngineGate.h",
+    ],
+)
+
+host_test(
     name = "switch_audio_source_test",
     srcs = [
         "switch_audio_source_test.cpp",
@@ -111,6 +120,7 @@ host_test(
     ],
     data = [
         "//drivers/SwitchAudio:SwitchAudio.cpp",
+        "//drivers/SwitchAudio:SwitchAudio.h",
         "//drivers/SwitchAudio:SwitchAudioAhub.h",
         "//drivers/SwitchAudio:SwitchAudioClocks.cpp",
         "//drivers/SwitchAudio:SwitchAudioCodec.cpp",
@@ -118,6 +128,7 @@ host_test(
         "//drivers/SwitchAudio:SwitchAudioMixer.cpp",
         "//drivers/SwitchAudio:SwitchAudioMvc.cpp",
         "//drivers/SwitchAudio:SwitchAudioOpe.cpp",
+        "//drivers/SwitchAudio:SwitchAudioPower.h",
         "//drivers/SwitchAudio:SwitchAudioRegisters.h",
         "//drivers/SwitchAudio:SwitchAudioSfc.cpp",
         "//drivers/SwitchAudio:SwitchAudioStream.cpp",

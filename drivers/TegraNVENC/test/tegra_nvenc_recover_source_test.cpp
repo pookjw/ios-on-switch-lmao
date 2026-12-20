@@ -33,8 +33,13 @@ TEST(NVENCRecoverWiring, ReadyIsPublishedAndQuiesceAsksWhetherTheEngineIsWedged)
 {
     EXPECT_THAT(Body(SourceText("../TegraNVENC.cpp"), "extern \"C\" bool tegra_nvenc_ready(void)"),
                 Not(HasSubstr("gWedged")));
-    EXPECT_THAT(Body(SourceText("../TegraNVENCUserClient.cpp"), "bool AppleAVE2UserClient::quiesce() const"),
-                HasSubstr("tegra_nvenc_wedged()"));
+    const std::string quiesce =
+        Body(SourceText("../TegraNVENCUserClient.cpp"), "bool AppleAVE2UserClient::quiesce() const");
+    EXPECT_THAT(quiesce, HasSubstr("switch_engine_quiesce_fence("));
+    EXPECT_THAT(quiesce, HasSubstr("tegra_nvenc_wedged"));
+    EXPECT_THAT(Body(SourceText("../../../kits/SwitchEngineIO/SwitchEngineBufferTable.h"),
+                     "inline bool switch_engine_quiesce_fence("),
+                HasSubstr("wedged()"));
 }
 
 TEST(NVENCRecoverWiring, RunAndSuspendDropLocksAndAbortUnarmedFences)
@@ -59,12 +64,19 @@ TEST(NVENCRecoverWiring, RunAndSuspendDropLocksAndAbortUnarmedFences)
     ASSERT_NE(drainComp, std::string::npos);
     ASSERT_NE(drainGate, std::string::npos);
     EXPECT_LT(drainComp, drainGate);
+    EXPECT_THAT(suspend, HasSubstr("thread_call_cancel_wait(gWatchdog);"));
+    EXPECT_THAT(suspend, HasSubstr("gFlight.abortActiveLocked(switch_host1x_fence_remove);"));
+    EXPECT_NE(suspend.find("switch_nvenc_completions_drain();", drainGate), std::string::npos);
 
     const std::string client = SourceText("../TegraNVENCUserClient.cpp");
     EXPECT_THAT(Body(client, "IOReturn AppleAVE2UserClient::externalMethod("), HasSubstr("isInactive()"));
     EXPECT_THAT(Body(client, "IOReturn AppleAVE2UserClient::registerNotificationPort("), HasSubstr("isInactive()"));
     const std::string alloc = Body(client, "IOReturn AppleAVE2UserClient::bufferAllocMethod(");
-    EXPECT_LT(alloc.find("IOLockUnlock(lock_);"), alloc.find("tegra_nvenc_buffer_alloc("));
+    EXPECT_THAT(alloc, HasSubstr("switch_engine_buffer_alloc_method<"));
+    EXPECT_THAT(alloc, HasSubstr("tegra_nvenc_buffer_alloc"));
+    const std::string sharedAlloc = Body(SourceText("../../../kits/SwitchEngineIO/SwitchEngineUserClient.h"),
+                                         "inline IOReturn switch_engine_buffer_alloc_method(");
+    EXPECT_LT(sharedAlloc.find("IOLockUnlock(lock);"), sharedAlloc.find("alloc(size, &block)"));
     const std::string wait = Body(client, "IOReturn AppleAVE2UserClient::waitMethod(");
     EXPECT_LT(wait.find("IOLockUnlock(lock_);"), wait.find("switch_dcache_invalidate_lines("));
     EXPECT_LT(wait.find("IOLockUnlock(lock_);"), wait.find("switch_nvenc_invalidate_output("));

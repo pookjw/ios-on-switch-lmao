@@ -1,17 +1,20 @@
-# The Wi-Fi data path on the host (r17-wlanperf): drivers/SwitchWLAN/SwitchWLANMsgbuf.cpp itself, its own translation
-# unit over switch_wlan_msgbuf_stubs.h, against switch_wlan_msgbuf_test.cpp's model of the BCM4356's msgbuf firmware
-# (rings in the DMA area, indices in the chip's RAM, the mailbox interrupt), one process per scenario: a download's
-# every frame intact with its buffer back, one doorbell and about one chip-RAM index read per batch, an upload of 4000
-# frames with no drop, the handshake path, the 512 KiB fallback; SwitchWLANLink.h's decoders; and en0's data path.
-#
+# Host unit tests for drivers/SwitchWLAN:
 #   bazel test //drivers/SwitchWLAN/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load(":defs.bzl", "IPSW_KINDS", "switch_wlan_header_test", "switch_wlan_kind_tests", "switch_wlan_shims")
 
 lint_files()
 
-host_shims(
+host_library(
+    name = "common_stubs",
+    hdrs = ["switch_wlan_common_stubs.h"],
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+switch_wlan_shims(
     name = "dma_kernel",
+    common = False,
     headers = [
         "IOKit/IOLib.h",
         "IOKit/IOBufferMemoryDescriptor.h",
@@ -41,97 +44,60 @@ host_test(
     ],
 )
 
-host_library(
+switch_wlan_kind_tests(
     name = "awdl_role_abi",
+    srcs = [
+        "switch_wlan_awdl_role_fixture.h",
+        "switch_wlan_awdl_role_test.cpp",
+    ],
     hdrs = [
         "//drivers/SwitchWLAN:awdl/awdl.h",
         "//drivers/SwitchWLAN:awdl/awdl_apple80211.h",
     ],
+    data = ["//drivers/SwitchWLAN:SwitchWLANAwdl.cpp"],
+    defines = ["DEVELOPMENT=1"],
+    test_prefix = "switch_wlan_awdl_role",
 )
 
-[
-    host_test(
-        name = "switch_wlan_awdl_role_{}_test".format(kind),
-        srcs = [
-            "switch_wlan_awdl_role_test.cpp",
-            "switch_wlan_awdl_role_fixture.h",
-        ],
-        data = ["//drivers/SwitchWLAN:SwitchWLANAwdl.cpp"],
-        defines = [
-            "DEVELOPMENT=1",
-            "SWITCH_IPSW_KIND_{}=1".format(kind),
-        ],
-        deps = [":awdl_role_abi"],
-    )
-    for kind in ("21H461", "24B119")
-]
-
-host_library(
+switch_wlan_header_test(
     name = "security",
     hdrs = [
         "//drivers/SwitchWLAN:SwitchWLANSecurity.h",
         "//drivers/SwitchWLAN/firmware/a3:sec_wire.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
+        "//kits/SwitchEndian:SwitchHex.h",
     ],
 )
 
-host_test(
-    name = "switch_wlan_security_test",
-    srcs = ["switch_wlan_security_test.cpp"],
-    deps = [":security"],
-)
-
-host_library(
+switch_wlan_header_test(
     name = "station_change",
     hdrs = ["//drivers/SwitchWLAN:SwitchWLANStationChange.h"],
 )
 
-host_test(
-    name = "switch_wlan_station_change_test",
-    srcs = ["switch_wlan_station_change_test.cpp"],
-    deps = [":station_change"],
-)
-
-host_library(
+switch_wlan_header_test(
     name = "recovery",
     hdrs = ["//drivers/SwitchWLAN:SwitchWLANRecovery.h"],
 )
 
-host_test(
-    name = "switch_wlan_recovery_test",
-    srcs = ["switch_wlan_recovery_test.cpp"],
-    deps = [":recovery"],
-)
-
-host_library(
+switch_wlan_header_test(
     name = "offload",
     hdrs = [
         "//drivers/SwitchWLAN:SwitchWLANOffload.h",
         "//drivers/SwitchWLAN:SwitchWLANStation.h",
         "//drivers/SwitchWLAN/firmware/a3:en0_offload_wire.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
     ],
 )
 
-host_test(
-    name = "switch_wlan_offload_test",
-    srcs = ["switch_wlan_offload_test.cpp"],
-    deps = [":offload"],
-)
-
-host_library(
+switch_wlan_header_test(
     name = "a3_image",
     hdrs = [
-        "//drivers/SwitchWLAN/firmware/a3:image.h",
         "//drivers/SwitchWLAN/firmware/a3:abi.h",
+        "//drivers/SwitchWLAN/firmware/a3:image.h",
     ],
 )
 
-host_test(
-    name = "switch_wlan_a3_image_test",
-    srcs = ["switch_wlan_a3_image_test.cpp"],
-    deps = [":a3_image"],
-)
-
-host_library(
+switch_wlan_header_test(
     name = "a3_wire",
     hdrs = [
         "//drivers/SwitchWLAN:SwitchWLANA3Wire.h",
@@ -139,19 +105,18 @@ host_library(
     ],
 )
 
-host_test(
-    name = "switch_wlan_a3_wire_test",
-    srcs = ["switch_wlan_a3_wire_test.cpp"],
-    deps = [":a3_wire"],
+switch_wlan_header_test(
+    name = "awdl_presence",
+    hdrs = ["//drivers/SwitchWLAN:SwitchWLANAwdlPresence.h"],
 )
 
-host_shims(
+switch_wlan_shims(
     name = "a3_kernel",
     headers = [
         "IOKit/IOLib.h",
         "kern/clock.h",
-        "kern/thread_call.h",
         "kern/thread.h",
+        "kern/thread_call.h",
     ],
     stubs = "switch_wlan_a3_radio_stubs.h",
 )
@@ -159,23 +124,24 @@ host_shims(
 host_library(
     name = "a3_radio",
     srcs = [
-        "//drivers/SwitchWLAN:SwitchWLANA3Radio.cpp",
+        "//drivers/SwitchWLAN:SwitchWLANA3Clock.cpp",
         "//drivers/SwitchWLAN:SwitchWLANA3Data.cpp",
         "//drivers/SwitchWLAN:SwitchWLANA3Lifecycle.cpp",
+        "//drivers/SwitchWLAN:SwitchWLANA3Radio.cpp",
         "//drivers/SwitchWLAN:SwitchWLANA3Schedule.cpp",
-        "//drivers/SwitchWLAN:SwitchWLANA3Clock.cpp",
     ],
     hdrs = [
-        "//drivers/SwitchWLAN:SwitchWLANA3Radio.h",
-        "//drivers/SwitchWLAN:SwitchWLANA3State.h",
         "//drivers/SwitchWLAN:SwitchWLANA3Clock.h",
         "//drivers/SwitchWLAN:SwitchWLANA3Diagnostic.h",
+        "//drivers/SwitchWLAN:SwitchWLANA3Radio.h",
+        "//drivers/SwitchWLAN:SwitchWLANA3State.h",
         "//drivers/SwitchWLAN:SwitchWLANAwdlRadio.h",
         "//drivers/SwitchWLAN/firmware/a3:abi.h",
         "//drivers/SwitchWLAN/firmware/a3:awdl_fullmac_wire.h",
         "//drivers/SwitchWLAN/firmware/a3:beacon.h",
         "//drivers/SwitchWLAN/firmware/a3:diagnostic.h",
         "//drivers/SwitchWLAN/firmware/a3:fault.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
     defines = ["DEVELOPMENT=1"],
     deps = [
@@ -188,9 +154,9 @@ host_library(
 host_test(
     name = "switch_wlan_a3_radio_test",
     srcs = [
+        "switch_wlan_a3_clock_cases.h",
         "switch_wlan_a3_radio_test.cpp",
         "switch_wlan_a3_schedule_cases.h",
-        "switch_wlan_a3_clock_cases.h",
     ],
     defines = ["DEVELOPMENT=1"],
     deps = [
@@ -199,7 +165,7 @@ host_test(
     ],
 )
 
-host_shims(
+switch_wlan_shims(
     name = "kernel",
     headers = [
         "IOKit/IOBufferMemoryDescriptor.h",
@@ -212,13 +178,15 @@ host_shims(
 host_library(
     name = "headers",
     hdrs = [
+        "//drivers/SwitchWLAN:SwitchWLANDma.h",
         "//drivers/SwitchWLAN:SwitchWLANLink.h",
         "//drivers/SwitchWLAN:SwitchWLANPrivate.h",
-        "//drivers/SwitchWLAN:SwitchWLANDma.h",
         "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
         "//kits/SwitchMMIO:SwitchMMIO.h",
         "//kits/SwitchMMIO:SwitchMMIOKernel.h",
         "//kits/SwitchRing:SwitchRing.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 
@@ -238,22 +206,11 @@ host_test(
     copts = ["-Wno-unused-parameter"],
     deps = [
         ":a3_wire",
-        ":recovery",
         ":headers",
         ":kernel",
+        ":recovery",
         ":switch_wlan_msgbuf",
     ],
-)
-
-host_library(
-    name = "awdl_presence",
-    hdrs = ["//drivers/SwitchWLAN:SwitchWLANAwdlPresence.h"],
-)
-
-host_test(
-    name = "switch_wlan_awdl_presence_test",
-    srcs = ["switch_wlan_awdl_presence_test.cpp"],
-    deps = [":awdl_presence"],
 )
 
 # awdl0's neighbour cache (SwitchWLANAwdlNeighbor.c) against a model of XNU's node presence, absence and nd6_free.
@@ -262,8 +219,9 @@ host_library(
     hdrs = ["switch_wlan_neighbor_model.h"],
 )
 
-host_shims(
+switch_wlan_shims(
     name = "neighbor_kernel",
+    common = False,
     headers = [
         "net/ethernet.h",
         "net/if.h",
@@ -292,10 +250,8 @@ host_library(
         "//drivers/SwitchWLAN:SwitchWLANAwdlNeighbor.c",
         "//drivers/SwitchWLAN:SwitchWLANAwdlNeighbor.h",
     ],
-    # Release form: the debug-only echo counters use the socket KPI, which the stand-ins leave out.
     copts = ["-UDEBUG"],
     defines = ["DEVELOPMENT=0"],
-    # The stand-ins replace <sys/socket.h> and friends: they stay out of the test's own (GoogleTest's) includes.
     implementation_deps = [":neighbor_kernel"],
 )
 
@@ -309,7 +265,7 @@ host_test(
 )
 
 # en0's data path (SwitchWLANNet.cpp) against models of the radio's transmit buffers and IONetworkingFamily's queues.
-host_shims(
+switch_wlan_shims(
     name = "net_kernel",
     headers = [
         "IOKit/IOLib.h",
@@ -338,7 +294,10 @@ host_library(
 
 host_library(
     name = "switch_wlan_net",
-    srcs = ["//drivers/SwitchWLAN:SwitchWLANNet.cpp"],
+    srcs = [
+        "//drivers/SwitchWLAN:SwitchWLANNet.cpp",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+    ],
     copts = ["-Wno-unused-parameter"],
     deps = [
         ":net_headers",
@@ -357,10 +316,9 @@ host_test(
     ],
 )
 
-# awdl0's receive path (SwitchWLANAwdlInput.h) from an A3 record through the AWDL core to the packet the stack reads,
-# against a model of XNU's mbuf_allocpacket and mbuf_copyback.
-host_shims(
+switch_wlan_shims(
     name = "awdl_input_kernel",
+    common = False,
     headers = [
         "libkern/libkern.h",
         "net/ethernet.h",
@@ -388,24 +346,12 @@ host_test(
     ],
 )
 
-# APPLE80211_IOC_ASSOCIATE as each IPSW kind's IO80211.framework lays it out (SwitchWLANAssoc.h), one test per kind.
-host_library(
+switch_wlan_kind_tests(
     name = "assoc",
     hdrs = ["//drivers/SwitchWLAN:SwitchWLANAssoc.h"],
 )
 
-[
-    host_test(
-        name = "switch_wlan_assoc_{}_test".format(kind),
-        srcs = ["switch_wlan_assoc_test.cpp"],
-        defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
-        deps = [":assoc"],
-    )
-    for kind in ("21H461", "24B119")
-]
-
-# APPLE80211_IOC_SCAN_RESULT as each IPSW kind's framework reads it (SwitchWLANScan.h), one test per kind.
-host_library(
+switch_wlan_kind_tests(
     name = "scan",
     hdrs = [
         "//drivers/SwitchWLAN:SwitchWLANScan.h",
@@ -413,17 +359,7 @@ host_library(
     ],
 )
 
-[
-    host_test(
-        name = "switch_wlan_scan_{}_test".format(kind),
-        srcs = ["switch_wlan_scan_test.cpp"],
-        defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
-        deps = [":scan"],
-    )
-    for kind in ("21H461", "24B119")
-]
-
-host_shims(
+switch_wlan_shims(
     name = "apple80211_kernel",
     headers = [
         "IOKit/IOLib.h",
@@ -434,8 +370,8 @@ host_shims(
         "net/if.h",
         "net/if_media.h",
         "net/kpi_interface.h",
-        "sys/kernel_types.h",
         "sys/kern_event.h",
+        "sys/kernel_types.h",
         "sys/proc.h",
         "sys/sockio.h",
         "sys/systm.h",
@@ -455,36 +391,41 @@ host_library(
         "//drivers/SwitchWLAN:SwitchWLANStation.h",
         "//drivers/SwitchWLAN:awdl/awdl.h",
         "//drivers/SwitchWLAN:awdl/awdl_apple80211.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 
 [
     host_library(
-        name = "switch_wlan_apple80211_{}".format(kind),
-        srcs = ["//drivers/SwitchWLAN:SwitchWLANApple80211.cpp"],
+        name = "switch_wlan_apple80211_%s" % kind,
+        srcs = [
+            "//drivers/SwitchWLAN:SwitchWLANApple80211.cpp",
+            "//kits/SwitchLock:SwitchLazyLock.h",
+        ],
         copts = ["-Wno-unused-parameter"],
-        defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
+        defines = ["SWITCH_IPSW_KIND_%s=1" % kind],
         deps = [
             ":apple80211_headers",
             ":apple80211_kernel",
         ],
     )
-    for kind in ("21H461", "24B119")
+    for kind in IPSW_KINDS
 ]
 
 [
     host_test(
-        name = "switch_wlan_apple80211_{}_test".format(kind),
+        name = "switch_wlan_apple80211_%s_test" % kind,
         srcs = ["switch_wlan_apple80211_test.cpp"],
         copts = ["-Wno-unused-parameter"],
-        defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
+        defines = ["SWITCH_IPSW_KIND_%s=1" % kind],
         deps = [
             ":apple80211_headers",
             ":apple80211_kernel",
-            ":switch_wlan_apple80211_{}".format(kind),
+            ":switch_wlan_apple80211_%s" % kind,
         ],
     )
-    for kind in ("21H461", "24B119")
+    for kind in IPSW_KINDS
 ]
 
 host_test(
@@ -506,9 +447,10 @@ host_test(
         "//drivers/SwitchWLAN:SwitchWLANMsgbuf.cpp",
         "//drivers/SwitchWLAN:SwitchWLANNet.cpp",
         "//drivers/SwitchWLAN:SwitchWLANOffloads.cpp",
+        "//drivers/SwitchWLAN:SwitchWLANStation.h",
         "//drivers/SwitchWLAN:SwitchWLANStationFsm.cpp",
         "//drivers/SwitchWLAN:SwitchWLANUserClient.cpp",
-        "//drivers/SwitchWLAN:SwitchWLANWorkSignal.cpp",
         "//drivers/SwitchWLAN:TegraPCIe.cpp",
+        "//kits/SwitchLock:SwitchWorkSignal.cpp",
     ],
 )

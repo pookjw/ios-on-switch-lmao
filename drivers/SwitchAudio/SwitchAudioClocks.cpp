@@ -308,7 +308,17 @@ bool SwitchAudio::apePartitionOff()
         switch_car_clock_disable(id);
     IODelay(10);
     stopPlla();
-    return switch_pmc_partition_off(kPartitionAudId);
+    if (switch_pmc_partition_off(kPartitionAudId))
+        return true;
+    for (const unsigned id : kApeClocks)
+        switch_car_clock_enable(id);
+    IODelay(10);
+    for (const unsigned id : kApeClocks)
+        switch_car_reset_deassert(id);
+    IODelay(10);
+    tegra_mc_hot_reset(kMcHotResetCtrl1, kMcHotResetApe, false);
+    IODelay(10);
+    return false;
 }
 
 int SwitchAudio::apeGateOn(void *engine)
@@ -337,7 +347,8 @@ int SwitchAudio::apeGateOff(void *engine, bool drain)
 
 bool SwitchAudio::acquireApe()
 {
-    if (__atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE))
+    const auto ps = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    if (__atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !switch_audio_can_acquire_ape(ps))
         return false;
     if (apeGate.use() != 0)
         return false;
@@ -418,14 +429,18 @@ IOReturn SwitchAudio::setRate(uint32_t rate)
     if (!requestLock || !gate || !control)
         return kIOReturnNotReady;
     const LockGuard lock(requestLock);
+    const auto ps = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    if (ps == SwitchAudioPowerState::kShuttingDown)
+        return kIOReturnNotReady;
     if (rate == __atomic_load_n(&clientRate, __ATOMIC_ACQUIRE))
         return kIOReturnSuccess;
     const switch_audio_clock *const wantLink = switch_audio_is_44k_family(rate) ? &kClocks[1] : &kClocks[0];
     const bool linkChanged = wantLink != __atomic_load_n(&clock, __ATOMIC_ACQUIRE);
-    if (tegra && !__atomic_load_n(&control->state, __ATOMIC_ACQUIRE) && linkChanged)
+    const bool awake = switch_audio_can_acquire_ape(ps);
+    if (tegra && awake && !__atomic_load_n(&control->state, __ATOMIC_ACQUIRE) && linkChanged)
         codecStep(kCodecIdleNow);
     ApeHold rateHold(this);
-    const bool apePinned = tegra && linkChanged && apeGate.powered() && rateHold.acquire();
+    const bool apePinned = tegra && awake && linkChanged && apeGate.powered() && rateHold.acquire();
     RateArgs args = {rate, apePinned, false};
     const IOReturn result = gate->runAction(&SwitchAudio::rateGated, &args);
     if (args.releaseStreamHold)

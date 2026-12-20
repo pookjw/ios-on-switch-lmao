@@ -23,18 +23,7 @@ static inline DisplayMemoryAsync displayMemoryAsync = {};
 
 static bool displayMemoryHeadSame(const switch_display_memory_head &a, const switch_display_memory_head &b)
 {
-    if (a.head != b.head || a.bandwidth_envelope != b.bandwidth_envelope || a.pixel_clock_hz != b.pixel_clock_hz ||
-        a.active_width != b.active_width || a.active_height != b.active_height || a.total_width != b.total_width ||
-        a.total_height != b.total_height || a.peak_bytes_per_second != b.peak_bytes_per_second)
-        return false;
-    for (unsigned i = 0; i != 3; ++i) {
-        const auto &x = a.windows[i], &y = b.windows[i];
-        if (x.active != y.active || x.peak_bytes_per_second != y.peak_bytes_per_second ||
-            x.required_buffering_bytes != y.required_buffering_bytes ||
-            x.latency_buffering_bytes != y.latency_buffering_bytes)
-            return false;
-    }
-    return true;
+    return switch_display::MemoryEnvelope::same(a, b);
 }
 
 static bool displayMemoryHeadCovers(const switch_display_memory_head &held, const switch_display_memory_head &need)
@@ -202,6 +191,18 @@ void displayMemoryWorkerRun()
     }
 }
 
+void enqueueDisplayMemoryLocked(const switch_display_memory_head &head, bool &schedule)
+{
+    displayMemoryAsync.desired = head;
+    displayMemoryAsync.desiredValid = true;
+    displayMemoryAsync.refusedValid = false;
+    if (!displayMemoryAsync.scheduled) {
+        displayMemoryAsync.scheduled = true;
+        retain();
+        schedule = true;
+    }
+}
+
 int reserveDisplayMemory(const switch_display_memory_head *head)
 {
     if (!head)
@@ -220,27 +221,12 @@ int reserveDisplayMemory(const switch_display_memory_head *head)
         } else if (displayMemoryAsync.refusedValid && displayMemoryHeadSame(displayMemoryAsync.refused, *head)) {
             result = displayMemoryAsync.lastError ? displayMemoryAsync.lastError : -1;
         } else {
-            displayMemoryAsync.desired = *head;
-            displayMemoryAsync.desiredValid = true;
-            displayMemoryAsync.refusedValid = false;
-            if (!displayMemoryAsync.scheduled) {
-                displayMemoryAsync.scheduled = true;
-                retain();
-                schedule = true;
-            }
+            enqueueDisplayMemoryLocked(*head, schedule);
             result = -11;
         }
     } else {
-        if (!displayMemoryAsync.committedValid || !displayMemoryHeadSame(displayMemoryAsync.committed, *head)) {
-            displayMemoryAsync.desired = *head;
-            displayMemoryAsync.desiredValid = true;
-            displayMemoryAsync.refusedValid = false;
-            if (!displayMemoryAsync.scheduled) {
-                displayMemoryAsync.scheduled = true;
-                retain();
-                schedule = true;
-            }
-        }
+        if (!displayMemoryAsync.committedValid || !displayMemoryHeadSame(displayMemoryAsync.committed, *head))
+            enqueueDisplayMemoryLocked(*head, schedule);
         result = 0;
     }
     IOSimpleLockUnlock(displayMemoryAsync.lock);
@@ -248,8 +234,52 @@ int reserveDisplayMemory(const switch_display_memory_head *head)
         release();
     return result;
 }
+bool displayMemoryAsyncNeedsRetry() const
+{
+    if (!displayMemoryAsync.lock)
+        return false;
+    IOSimpleLockLock(displayMemoryAsync.lock);
+    const bool retry = !displayMemoryAsync.committedValid && displayMemoryAsync.refusedValid &&
+                       !displayMemoryAsync.desiredValid && !displayMemoryAsync.scheduled &&
+                       !displayMemoryAsync.stopping && !displayMemoryAsync.suspending;
+    IOSimpleLockUnlock(displayMemoryAsync.lock);
+    return retry;
+}
+
+int reserveDisplayMemorySync(const switch_display_memory_head *head)
+{
+    if (!head)
+        return -22;
+    if (!startDisplayMemoryWorker())
+        return -12;
+    IOSimpleLockLock(displayMemoryAsync.lock);
+    const bool blocked = displayMemoryAsync.stopping || displayMemoryAsync.suspending;
+    IOSimpleLockUnlock(displayMemoryAsync.lock);
+    if (blocked)
+        return -16;
+    const int error = (switch_emc_display_memory_reserve)(head);
+    IOSimpleLockLock(displayMemoryAsync.lock);
+    if (!error) {
+        displayMemoryAsync.committed = *head;
+        displayMemoryAsync.committedValid = true;
+        displayMemoryAsync.refusedValid = false;
+        displayMemoryAsync.desiredValid = false;
+        displayMemoryAsync.lastError = 0;
+    } else {
+        displayMemoryAsync.refused = *head;
+        displayMemoryAsync.refusedValid = true;
+        displayMemoryAsync.lastError = error;
+    }
+    IOSimpleLockUnlock(displayMemoryAsync.lock);
+    return error;
+}
 #else
 int reserveDisplayMemory(const switch_display_memory_head *head)
+{
+    return (switch_emc_display_memory_reserve)(head);
+}
+
+int reserveDisplayMemorySync(const switch_display_memory_head *head)
 {
     return (switch_emc_display_memory_reserve)(head);
 }
@@ -314,12 +344,21 @@ uint64_t planeAdmissionDemand(const native_planes::Image &image)
     return image.yuv ? switch_display::add(bytes, bytes) : bytes;
 }
 
-// Window A's first latch, and its first again after SC7: the MC plan for window A alone, so the boot chain's latency
-// allowance and PTSA do not stay until the first overlay. An overlay's own admission, arming or retirement owns the plan.
+// Window A's memory plan at scanout setup, first latch and SC7 resume, so the boot chain's latency allowance and PTSA
+// do not stay until the first overlay. An overlay's own admission, arming or retirement owns the plan.
 void applyUiMemoryPlan()
 {
-    if (!displayMemory.ready() || displayMemory.holding() || !planeWindowIdle())
+    if (!memoryAdmissionReady() || !planeWindowIdle())
         return;
+    if (displayMemory.holding()) {
+#if defined(KERNEL) || defined(SWITCH_DISPLAY_ASYNC_EMC)
+        if (displayMemoryAsyncNeedsRetry()) {
+            const switch_display_memory_head head = displayMemory.reservation();
+            (void)reserveDisplayMemory(&head);
+        }
+#endif
+        return;
+    }
     int error = 0;
     if (displayMemory.applyUiAlone([this, &error](const switch_display_memory_head *head) {
             error = reserveDisplayMemory(head);
@@ -404,7 +443,7 @@ bool planeWindowsMemory(const PlaneSet &set, switch_display_memory_window memory
     return true;
 }
 
-bool planeReserveBandwidth(const PlaneSet &p)
+bool planeReserveBandwidth(const PlaneSet &p, bool sync = false)
 {
     if (!p.on() && p.landscape == landscapeOn())
         return true;
@@ -430,8 +469,8 @@ bool planeReserveBandwidth(const PlaneSet &p)
         ++count;
     }
     const uint64_t bytes = switch_display::transitionPeak(ui, windows[0], count, windows[1], count);
-    return displayMemory.armWindows(memory, bytes, [this](const switch_display_memory_head *head) {
-        return reserveDisplayMemory(head);
+    return displayMemory.armWindows(memory, bytes, [this, sync](const switch_display_memory_head *head) {
+        return sync ? reserveDisplayMemorySync(head) : reserveDisplayMemory(head);
     }) && displayBandwidth.raise(bytes, bandwidthRecorded);
 }
 

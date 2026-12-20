@@ -12,7 +12,7 @@
 #include "SwitchWLANStation.h"
 #include "SwitchWLANA3.h"
 #if DEVELOPMENT || DEBUG
-#include <pexpert/pexpert.h>
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "firmware/a3/image.h"
 #endif
 
@@ -99,23 +99,24 @@ bool Chip::attach(TegraPcie *pcie, uint32_t bar0PA, uint32_t bar2PA, char *why, 
     return true;
 }
 
-uint32_t Chip::read(uint32_t address)
+void Chip::selectWindow(uint32_t address)
 {
     const uint32_t window = address & ~0xFFFu;
     if (window != window_) {
         pcie_->epConfigWrite(kBar0Window, window);
         window_ = window;
     }
+}
+
+uint32_t Chip::read(uint32_t address)
+{
+    selectWindow(address);
     return bar0_.r32(address & 0xFFF);
 }
 
 void Chip::write(uint32_t address, uint32_t value)
 {
-    const uint32_t window = address & ~0xFFFu;
-    if (window != window_) {
-        pcie_->epConfigWrite(kBar0Window, window);
-        window_ = window;
-    }
+    selectWindow(address);
     bar0_.w32(address & 0xFFF, value);
 }
 
@@ -286,7 +287,7 @@ StepStatus Chip::startBoot(const uint8_t *image, size_t imageLength, const uint8
     bootNvramLength_ = nvramLength;
     bootBackend_ = 3;
 #if DEVELOPMENT || DEBUG
-    PE_parse_boot_argn("switch-wlan-backend", &bootBackend_, sizeof bootBackend_);
+    bootBackend_ = static_cast<int>(switch_boot_u32("switch-wlan-backend", 3u));
 #endif
     if (bootBackend_ && id_ == 0x4356 && rev_ == 3 && romSize_ == 0xa0000 && ramSize_ == 0xc0000) {
         size_t length = 0;
@@ -350,6 +351,17 @@ StepStatus Chip::launchImage(const uint8_t *image, size_t imageLength, const uin
     return StepStatus::kWaitMs;
 }
 
+StepStatus Chip::failBootStep(char *why, size_t whyLength, uint32_t &waitMs)
+{
+    if (bootTryingA3_) {
+        IOLog("SwitchWLAN: A3 backend boot failed (%s); restoring stock firmware\n", why);
+        cancelBoot();
+        return launchImage(bootStockImage_, bootStockLength_, bootNvram_, bootNvramLength_, why, whyLength, waitMs);
+    }
+    cancelBoot();
+    return StepStatus::kFailed;
+}
+
 StepStatus Chip::stepBoot(char *why, size_t whyLength, uint32_t &waitMs)
 {
     const uint32_t shared = tcm_.r32(bootTop_);
@@ -390,23 +402,11 @@ StepStatus Chip::stepBoot(char *why, size_t whyLength, uint32_t &waitMs)
 #endif
         snprintf(why, whyLength, "firmware silent after %u ms (RAM %u KiB at %#x, ARM ioctl %08x reset %08x)",
                  kBootTimeoutMs, ramSize_ / 1024, ramBase_, read(arm->wrap + kAiIoctl), read(arm->wrap + kAiResetCtl));
-        if (bootTryingA3_) {
-            IOLog("SwitchWLAN: A3 backend boot failed (%s); restoring stock firmware\n", why);
-            cancelBoot();
-            return launchImage(bootStockImage_, bootStockLength_, bootNvram_, bootNvramLength_, why, whyLength, waitMs);
-        }
-        cancelBoot();
-        return StepStatus::kFailed;
+        return failBootStep(why, whyLength, waitMs);
     }
     if (!containsRam(shared, 76)) {
         snprintf(why, whyLength, "shared area at %#x, outside RAM", shared);
-        if (bootTryingA3_) {
-            IOLog("SwitchWLAN: A3 backend boot failed (%s); restoring stock firmware\n", why);
-            cancelBoot();
-            return launchImage(bootStockImage_, bootStockLength_, bootNvram_, bootNvramLength_, why, whyLength, waitMs);
-        }
-        cancelBoot();
-        return StepStatus::kFailed;
+        return failBootStep(why, whyLength, waitMs);
     }
     shared_ = shared;
     sharedFlags_ = tcm_.r32(shared);
@@ -415,13 +415,7 @@ StepStatus Chip::stepBoot(char *why, size_t whyLength, uint32_t &waitMs)
     if (version < kSharedVersionMin || version > kSharedVersionMax || (sharedFlags_ & kSharedDmaIndex)) {
         snprintf(why, whyLength, "shared area v%u flags %#x: only v5 with indices in RAM is handled", version,
                  sharedFlags_);
-        if (bootTryingA3_) {
-            IOLog("SwitchWLAN: A3 backend boot failed (%s); restoring stock firmware\n", why);
-            cancelBoot();
-            return launchImage(bootStockImage_, bootStockLength_, bootNvram_, bootNvramLength_, why, whyLength, waitMs);
-        }
-        cancelBoot();
-        return StepStatus::kFailed;
+        return failBootStep(why, whyLength, waitMs);
     }
     IOLog("SwitchWLAN: firmware up in %llu ms (shared v%u at %#x, flags %#x, RAM %u KiB)\n", elapsedMs, version, shared,
           sharedFlags_, ramSize_ / 1024);
@@ -567,26 +561,21 @@ extern "C" int switch_wlan_mac(uint8_t wifi[6], uint8_t bt[6])
     constexpr vm_offset_t kCarPA = 0x60006000, kFusePA = 0x7000F800;
     constexpr uint32_t kClkEnbH = 0x014, kMiscClkEnb = 0x048, kHFuse = 1u << 7, kFuseVisible = 1u << 28;
     constexpr uint32_t kFuseLot0 = 0x208;
-    volatile uint8_t *car = __atomic_load_n(&gCar, __ATOMIC_ACQUIRE);
-    if (!car) {
-        volatile uint8_t *mapped = switch_mmio_map(kCarPA, 0x4000);
-        if (mapped) {
-            volatile uint8_t *expected = nullptr;
-            car = __atomic_compare_exchange_n(&gCar, &expected, mapped, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
-                      ? mapped
-                      : expected;
+    auto mapOnce = [](volatile uint8_t *&slot, vm_offset_t pa)->volatile uint8_t *
+    {
+        volatile uint8_t *p = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+        if (!p) {
+            if (volatile uint8_t *mapped = switch_mmio_map(pa, 0x4000)) {
+                volatile uint8_t *expected = nullptr;
+                p = __atomic_compare_exchange_n(&slot, &expected, mapped, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                        ? mapped
+                        : expected;
+            }
         }
-    }
-    volatile uint8_t *fuse = __atomic_load_n(&gFuse, __ATOMIC_ACQUIRE);
-    if (!fuse) {
-        volatile uint8_t *mapped = switch_mmio_map(kFusePA, 0x4000);
-        if (mapped) {
-            volatile uint8_t *expected = nullptr;
-            fuse = __atomic_compare_exchange_n(&gFuse, &expected, mapped, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
-                       ? mapped
-                       : expected;
-        }
-    }
+        return p;
+    };
+    volatile uint8_t *car = mapOnce(gCar, kCarPA);
+    volatile uint8_t *fuse = mapOnce(gFuse, kFusePA);
     if (!car || !fuse)
         return -1;
     if (!(switch_mmio_read32(car, kClkEnbH) & kHFuse) || !(switch_mmio_read32(car, kMiscClkEnb) & kFuseVisible))

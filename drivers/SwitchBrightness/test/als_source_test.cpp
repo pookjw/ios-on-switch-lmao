@@ -324,3 +324,37 @@ TEST(SwitchALSSource, AsyncNonBlockingRemediationAndLifecycleHygiene)
     EXPECT_THAT(Body(backlight, "void SwitchBacklight::stop(IOService *provider)"), HasSubstr("clearBacklight(this);"));
     EXPECT_THAT(Body(backlight, "void SwitchBacklight::free()"), HasSubstr("clearBacklight(this);"));
 }
+
+TEST(SwitchALSSource, BacklightAndAlsSynchronousSuspendShutdownDrain)
+{
+    const std::string backlight = SourceText("../SwitchBacklight.cpp");
+    const std::string powerWorker = Body(backlight, "void SwitchBacklight::powerWorker(");
+    EXPECT_THAT(powerWorker, HasSubstr("self->stopping"));
+    EXPECT_THAT(powerWorker, HasSubstr("self->shuttingDown"));
+    EXPECT_THAT(powerWorker, HasSubstr("self->suspended"));
+
+    const std::string suspend = Body(backlight, "void SwitchBacklight::suspend()");
+    const size_t suspendLoop = suspend.find("loop->runAction(");
+    const size_t suspendDrain = suspend.find("drainPowerWorker()");
+    ASSERT_NE(suspendLoop, std::string::npos);
+    ASSERT_NE(suspendDrain, std::string::npos);
+    EXPECT_LT(suspendLoop, suspendDrain);
+    EXPECT_THAT(suspend, HasSubstr("self->suspended, true"));
+
+    const std::string shutdown = Body(backlight, "bool SwitchBacklight::shutdown()");
+    const size_t shutdownLoop = shutdown.find("loop->runAction(");
+    const size_t shutdownDrain = shutdown.find("drainPowerWorker()");
+    ASSERT_NE(shutdownLoop, std::string::npos);
+    ASSERT_NE(shutdownDrain, std::string::npos);
+    EXPECT_LT(shutdownLoop, shutdownDrain);
+    EXPECT_THAT(shutdown, HasSubstr("self->shuttingDown, true"));
+
+    const std::string als = SourceText("../SwitchALS.cpp");
+    const std::string quiesce = Body(als, "void SwitchALS::quiesceCondition(");
+    EXPECT_THAT(quiesce, HasSubstr("loop->runAction("));
+    EXPECT_THAT(quiesce, HasSubstr("thread_call_cancel_wait(initCall)"));
+    EXPECT_THAT(quiesce, HasSubstr("thread_call_cancel_wait(diagCall)"));
+    EXPECT_THAT(quiesce, HasSubstr("IOLockSleepDeadline("));
+    EXPECT_THAT(Body(als, "void setSuspended(bool on)"), HasSubstr("quiesceCondition(kCondSuspended, true)"));
+    EXPECT_THAT(Body(als, "void setSupply(bool on)"), HasSubstr("quiesceCondition(kCondSupply, false)"));
+}

@@ -3,10 +3,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
-#include "../SwitchDisplayComposition.h"
-#include "../SwitchDisplayMemoryEnvelope.h"
-#include "../SwitchLandscapeWindows.h"
 #include "../../SwitchPower/SwitchDisplayBandwidth.h"
+#include "display_overlay_test_base.h"
 
 namespace {
 
@@ -40,40 +38,29 @@ __attribute__((no_thread_safety_analysis)) void IOSimpleLockUnlock(IOSimpleLock 
 }
 
 using thread_call_param_t = void *;
-using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
-
-struct thread_call {
-    thread_call_func_t func;
-    thread_call_param_t param;
-    bool pending;
-};
-
+using thread_call_func_t = display_test::ThreadCallStub::Func;
+using thread_call = display_test::ThreadCallStub;
 using thread_call_t = thread_call *;
 constexpr int THREAD_CALL_PRIORITY_KERNEL = 2, THREAD_CALL_OPTIONS_ONCE = 1;
 
-thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param, int, int)
+thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param, int pri, int opt)
 {
-    return new thread_call{func, param, false};
+    return thread_call::allocate(func, param, pri, opt);
 }
 
 bool thread_call_enter(thread_call_t call)
 {
-    const bool was = call->pending;
-    call->pending = true;
-    return was;
+    return thread_call::enter(call);
 }
 
 bool thread_call_cancel_wait(thread_call_t call)
 {
-    const bool was = call->pending;
-    call->pending = false;
-    return was;
+    return thread_call::cancelWait(call);
 }
 
 bool thread_call_free(thread_call_t call)
 {
-    delete call;
-    return true;
+    return thread_call::destroy(call);
 }
 
 std::vector<switch_display_memory_head> gEmcCalls;
@@ -94,48 +81,22 @@ int switch_emc_display_memory_reserve(const switch_display_memory_head *request)
     return gEmcError;
 }
 
-struct Loop {
-    IOReturn runAction(IOReturn (*action)(OSObject *, void *, void *, void *, void *), OSObject *owner)
-    {
-        return action(owner, nullptr, nullptr, nullptr, nullptr);
-    }
-};
+using Loop = display_test::WorkLoopStub;
 
-struct Display : OSObject {
+struct Display : OSObject, display_test::BandwidthDisplayBase {
+    bool kickDeferred = false;
+    unsigned kicks = 0;
+    Loop loop;
+
     Display()
     {
-        switch_display_memory_head mode{};
-        mode.pixel_clock_hz = 78000000;
-        mode.active_width = 720;
-        mode.active_height = 1280;
-        mode.total_width = 1000;
-        mode.total_height = 1300;
-        EXPECT_TRUE(displayMemory.configure(mode, 720, 1280, false));
+        EXPECT_TRUE(displayMemory.configure(display_test::switchPanelMode(), 720, 1280, false));
     }
 
     ~Display()
     {
         stopDisplayMemoryWorker();
     }
-
-    bool planeRecovering = false;
-    bool entryPlaneSet[4] = {};
-    using PlaneSet = switch_display::Composition;
-    PlaneSet active = {};
-
-    struct Latch {
-        bool pending = false;
-        int active = 0, armed = -1, superseded = -1;
-
-        bool requested() const
-        {
-            return pending;
-        }
-    } planeLatch;
-
-    bool planeHeldSet = false, gpuScanout = false, overlaysIdle = true, kickDeferred = false;
-    unsigned kicks = 0;
-    Loop loop;
 
     Loop *getWorkLoop()
     {
@@ -158,37 +119,9 @@ struct Display : OSObject {
         ++kicks;
     }
 
-    bool planeWindowIdle() const
-    {
-        return overlaysIdle;
-    }
-
-    void getDisplayDimensions(uint32_t *width, uint32_t *height)
-    {
-        *width = 720;
-        *height = 1280;
-    }
-
     const void *firstUntaken() const
     {
         return nullptr;
-    }
-
-    const PlaneSet &planeSetOf(int) const
-    {
-        return active;
-    }
-
-    using Window = switch_landscape::Window;
-
-    static Window planeWindowOf(const PlaneSet &set, unsigned index)
-    {
-        return switch_landscape::windowsOf(set.landscape).overlay[index];
-    }
-
-    bool landscapeOn() const
-    {
-        return active.landscape;
     }
 
 #include "../SwitchDisplayBandwidthDisplay.h"
@@ -196,14 +129,7 @@ struct Display : OSObject {
 
 Display::PlaneSet overlaySet()
 {
-    native_planes::Layer layer;
-    layer.kind = native_planes::kKindBgra;
-    layer.surface.width = 1440;
-    layer.surface.height = 2560;
-    layer.surface.stride[0] = 1440 * 4;
-    layer.surface.allocation = layer.surface.descriptorBytes = 1440ULL * 2560 * 4;
-    layer.src = {0, 0, 1440, 2560};
-    layer.dst = {0, 0, 720, 1280};
+    const native_planes::Layer layer = display_test::makeBgraLayer(1440, 2560);
     Display::PlaneSet set = {};
     set.window[0].on = true;
     set.window[0].slot = 1;
@@ -288,6 +214,31 @@ TEST_F(AsyncDisplayBandwidth, UiPlanQueuesAsynchronouslyWithoutBlocking)
     EXPECT_EQ(gRetains, 0u);
 }
 
+TEST_F(AsyncDisplayBandwidth, RefusedAsyncUiPlanRetriesOnNextApply)
+{
+    Display display;
+    gEmcError = -16;
+    display.applyUiMemoryPlan();
+    EXPECT_TRUE(display.displayMemory.holding());
+    ASSERT_TRUE(Display::displayMemoryAsync.call->pending);
+
+    runWorker();
+    ASSERT_EQ(gEmcCalls.size(), 1u);
+    EXPECT_EQ(gRetains, 0u);
+
+    gEmcError = 0;
+    display.applyUiMemoryPlan();
+    ASSERT_TRUE(Display::displayMemoryAsync.call->pending);
+
+    runWorker();
+    ASSERT_EQ(gEmcCalls.size(), 2u);
+    EXPECT_EQ(gEmcCalls[1].bandwidth_envelope, 0u);
+    EXPECT_EQ(gRetains, 0u);
+
+    display.applyUiMemoryPlan();
+    EXPECT_FALSE(Display::displayMemoryAsync.call->pending);
+}
+
 TEST_F(AsyncDisplayBandwidth, SuspendAndStopCancelPendingWorkerCleanly)
 {
     Display display;
@@ -308,6 +259,27 @@ TEST_F(AsyncDisplayBandwidth, SuspendAndStopCancelPendingWorkerCleanly)
     EXPECT_EQ(gRetains, 0u);
     EXPECT_EQ(Display::displayMemoryAsync.call, nullptr);
     EXPECT_EQ(Display::displayMemoryAsync.lock, nullptr);
+}
+
+TEST_F(AsyncDisplayBandwidth, SyncReserveAfterResumeCommitsImmediatelyWithoutEagain)
+{
+    Display display;
+    const Display::PlaneSet set = overlaySet();
+
+    EXPECT_FALSE(display.planeReserveBandwidth(set));
+    runWorker();
+    ASSERT_EQ(gEmcCalls.size(), 1u);
+    display.quiesceDisplayMemoryWorkerForSuspend();
+    display.resumeDisplayMemoryWorkerAfterResume();
+
+    EXPECT_TRUE(display.planeReserveBandwidth(set, true));
+    EXPECT_EQ(gEmcCalls.size(), 2u);
+    EXPECT_EQ(gEmcCalls[1].bandwidth_envelope, 1u);
+    EXPECT_FALSE(Display::displayMemoryAsync.call->pending);
+    EXPECT_EQ(gRetains, 0u);
+
+    EXPECT_TRUE(display.planeReserveBandwidth(set));
+    EXPECT_EQ(gEmcCalls.size(), 2u);
 }
 
 }  // namespace

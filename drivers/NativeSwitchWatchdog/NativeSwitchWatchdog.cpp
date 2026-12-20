@@ -419,6 +419,9 @@ IOReturn NativeSwitchWatchdog::crashedGated(OSObject *owner, void *pid, void *si
     auto *self = static_cast<NativeSwitchWatchdog *>(owner);
     if (self->stopped_ || self->off_)
         return kIOReturnSuccess;
+    const int sig = static_cast<int>(reinterpret_cast<intptr_t>(signal));
+    if (IOPMRootDomainGetWillShutdown() && (sig == 15 || sig == 9))
+        return kIOReturnSuccess;
     self->off_ = true;
     IOSimpleLock *lock = self->checkinLock();
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
@@ -428,7 +431,7 @@ IOReturn NativeSwitchWatchdog::crashedGated(OSObject *owner, void *pid, void *si
     if (self->timer_)
         self->timer_->cancelTimeout();
     IOLog("SwitchWatchdog: watchdogd[%d] crashed (signal %d): no panic for it; userspace watchdog off for this boot\n",
-          static_cast<int>(reinterpret_cast<intptr_t>(pid)), static_cast<int>(reinterpret_cast<intptr_t>(signal)));
+          static_cast<int>(reinterpret_cast<intptr_t>(pid)), sig);
     return kIOReturnSuccess;
 }
 

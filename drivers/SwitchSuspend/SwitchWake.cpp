@@ -377,6 +377,20 @@ extern "C" void switch_wake_event(unsigned source)
     switch_backlight_expect_wake(source);
 }
 
+namespace {
+bool takeBtReconnect(bool fresh, bool dark)
+{
+    uint64_t until = __atomic_load_n(&gReconnectUntil, __ATOMIC_ACQUIRE);
+    if (!until)
+        return false;
+    uint64_t next = until;
+    const bool taken = switch_bt_reconnect_take(&next, switch_now_ns(), fresh, dark);
+    if (!next)
+        (void)__atomic_compare_exchange_n(&gReconnectUntil, &until, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return taken;
+}
+}  // namespace
+
 extern "C" void switch_wake_bt_acl(const uint8_t *acl, size_t length)
 {
     uint16_t handle = 0;
@@ -407,13 +421,7 @@ extern "C" void switch_wake_bt_acl(const uint8_t *acl, size_t length)
                              handle, report, held);
     }
     uint8_t click = step.click;
-    uint64_t until = __atomic_load_n(&gReconnectUntil, __ATOMIC_ACQUIRE);
-    bool reconnect = false;
-    if (until) {
-        reconnect = switch_bt_reconnect_take(&until, switch_now_ns(), step.fresh, dark);
-        if (!until)
-            __atomic_store_n(&gReconnectUntil, 0, __ATOMIC_RELEASE);
-    }
+    const bool reconnect = takeBtReconnect(step.fresh, dark);
     if (reconnect && !(click & SWITCH_BT_HOME)) {
         switch_power_journal("Bluetooth controller %#x reconnected after a Bluetooth wake: console Home", handle);
         click |= SWITCH_BT_HOME;
@@ -424,6 +432,16 @@ extern "C" void switch_wake_bt_acl(const uint8_t *acl, size_t length)
         switch_wake_event(SWITCH_WAKE_BT_HOME);  // nothing when lit
     if (click)
         switch_buttons_bt_click(click);
+}
+
+extern "C" void switch_wake_bt_gamepad_connect(uint16_t handle)
+{
+    if (switch_display_is_on() || !takeBtReconnect(true, true))
+        return;
+    switch_power_journal("Bluetooth gamepad %#x connected after a Bluetooth wake: console Home", handle);
+    switch_suspend_release_wake_hold();
+    switch_wake_event(SWITCH_WAKE_BT_HOME);
+    switch_buttons_bt_click(SWITCH_BT_HOME);
 }
 
 extern "C" unsigned switch_wake_bt_controllers(uint16_t *handles, unsigned max)

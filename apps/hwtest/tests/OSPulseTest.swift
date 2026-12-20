@@ -30,9 +30,21 @@ struct OSPulseTest: HWTest {
 
         let ioURL = Disk.file("os_pulse_io.bin")
         defer { try? FileManager.default.removeItem(at: ioURL) }
-        try Self.prepareTempFile(ioURL, size: 4 << 20)
+        try Disk.prepareFile(ioURL, size: 4 << 20, seed: 19)
 
-        let scene = await context.onStage(fullScreen: true) { PulseLoadScene($0) }
+        let scene = await context.onStage(fullScreen: true) { stage -> ProbedLinkDriver in
+            let screen = stage.screenBounds
+            let stripes = BackdropStripes(frame: screen.insetBy(dx: -64, dy: 0))
+            stage.addSubview(stripes)
+            let blur = UIVisualEffectView(effect: UIVisualEffect.glassOrBlur())
+            blur.frame = screen.insetBy(dx: 48, dy: 48)
+            blur.layer.cornerRadius = 24
+            blur.clipsToBounds = true
+            stage.addSubview(blur)
+            return ProbedLinkDriver(stage: stage) { _, frame in
+                stripes.transform = CGAffineTransform(translationX: CGFloat(frame % 32) * 2 - 32, y: 0)
+            }
+        }
         await MainActor.run { scene.start() }
         try await Task.sleep(nanoseconds: 200_000_000)
 
@@ -49,17 +61,6 @@ struct OSPulseTest: HWTest {
         await context.clearStage()
 
         return Self.judge(idle: idle, load: load, uiIntervals: uiIntervals, counts: loadCounts)
-    }
-
-    static func prepareTempFile(_ url: URL, size: Int) throws {
-        let block = Disk.block(1 << 20, seed: 19)
-        let fd = try Disk.open(url, write: true)
-        defer { close(fd) }
-        for offset in stride(from: 0, to: size, by: 1 << 20) {
-            let chunk = min(1 << 20, size - offset)
-            _ = block.withUnsafeBytes { pwrite(fd, $0.baseAddress, chunk, off_t(offset)) }
-        }
-        fsync(fd)
     }
 
     static func measureWindow(seconds: Double) async -> PulseWindow {
@@ -264,11 +265,7 @@ private final class PulseLoadController: @unchecked Sendable {
         var ops = 0
         while isRunning() {
             guard let commands = gpu.queue.makeCommandBuffer() else { break }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(target, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
             if let enc = commands.makeRenderCommandEncoder(descriptor: pass) {
                 enc.setRenderPipelineState(pipeline)
                 for i in 0 ..< 4 {
@@ -311,58 +308,5 @@ private final class PulseLoadController: @unchecked Sendable {
         lock.lock()
         ioOps = ops
         lock.unlock()
-    }
-}
-
-@MainActor
-private final class PulseLoadScene: NSObject {
-    private let stripes: UIView
-    private let probe: FrameProbe
-    private var link: CADisplayLink?
-    private var frame = 0
-
-    init(_ stage: UIView) {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        let screen = stage.window?.windowScene?.screen.bounds ?? scene?.screen.bounds ?? stage.bounds
-        stripes = BackdropStripes(frame: screen.insetBy(dx: -64, dy: 0))
-        stage.addSubview(stripes)
-        let effect: UIVisualEffect
-        if #available(iOS 26.0, *) {
-            effect = UIGlassEffect(style: .regular)
-        } else {
-            effect = UIBlurEffect(style: .regular)
-        }
-        let blur = UIVisualEffectView(effect: effect)
-        blur.frame = screen.insetBy(dx: 48, dy: 48)
-        blur.layer.cornerRadius = 24
-        blur.clipsToBounds = true
-        stage.addSubview(blur)
-        probe = FrameProbe(frame: CGRect(x: screen.width - 58, y: 10, width: 48, height: 48))
-        stage.layer.addSublayer(probe.layer)
-        super.init()
-    }
-
-    func start() {
-        probe.start()
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        link.add(to: .main, forMode: .common)
-        self.link = link
-    }
-
-    func stop() async {
-        link?.invalidate()
-        link = nil
-        await probe.stop()
-    }
-
-    func presentIntervals(from start: Double, to end: Double) -> [Double] {
-        let times = probe.presented(from: start, to: end).filter { $0 > 0 }.sorted()
-        return zip(times.dropFirst(), times).map { ($0 - $1) * 1000 }
-    }
-
-    @objc private func tick(_ link: CADisplayLink) {
-        frame += 1
-        stripes.transform = CGAffineTransform(translationX: CGFloat(frame % 32) * 2 - 32, y: 0)
     }
 }

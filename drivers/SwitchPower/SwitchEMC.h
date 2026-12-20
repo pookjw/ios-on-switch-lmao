@@ -15,6 +15,8 @@ void switch_emc_start(void);
 // switch_perf_hint's hints (SwitchPower.h), any context: BOOT_DONE starts governing (thread context), the rest raise
 // the EMC to its top rate at once and keep it there for a while.
 void switch_emc_hint(unsigned int hint);
+// Storage DMA bursts: raises EMC to its top rate ahead of large SD transfers. One relaxed load while held; never blocks.
+void switch_emc_io_burst(void);
 // The CPU governor's tick (SwitchPerfGovernor.cpp, interrupts masked, one CPU at a time), ending a window in which the
 // CPUs were busy for `busy` (timebase ticks, summed over them): wakes the EMC's work loop once when the hold on its top
 // rate (frames, CPU work, hints) has ended, or at once when the window was work and the EMC is not held at its top rate.

@@ -101,6 +101,11 @@ int bt_accept_as_central(uint8_t *params, uint32_t length, uint32_t *cod)
     return switch_bt_accept_as_central(&requests, params, length, cod);
 }
 
+int bt_take_accepted_gamepad(const uint8_t *addr)
+{
+    return switch_bt_take_accepted_gamepad(&requests, addr);
+}
+
 int bt_cod_is_gamepad(uint32_t cod)
 {
     return switch_bt_cod_is_gamepad(cod);

@@ -51,7 +51,7 @@ static inline bool switch_vm_lazy_cow_submap_entry_qualifies(bool is_sub_map, vm
         translated_allow_exec || wired || !has_valid_object) {
         return false;
     }
-    if (prot != VM_PROT_READ) {
+    if (prot != VM_PROT_READ && prot != (VM_PROT_READ | VM_PROT_WRITE)) {
         return false;
     }
     if ((max_prot & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) {

@@ -6,7 +6,9 @@
 #include <string>
 #include <vector>
 
+#include <switch/bolt_arena.h>
 #include <switch/pmap_hint.h>
+#include <switch/pmap_l2_block.h>
 #include "bazel/testing/source_text.h"
 
 using switch_ios::test::Between;
@@ -362,6 +364,52 @@ TEST(SwitchPmapHint, UnfoldFullAndSubrangeAndSetNgLifecycle)
     EXPECT_NE(h.ptes[0] & SWITCH_PMAP_PTE_NG_BIT, 0ULL);
 }
 
+TEST(SwitchPmapHint, InstallInvalidatesTheEmptySlotsBeforeMakingThem)
+{
+    const uint64_t kVa = 0x280010000ULL;
+    const uint64_t kBase = 0x90040000ULL | kAttrRoNxNonGlobal | SWITCH_PMAP_HINT_BIT;
+
+    BbmHarness h;
+    h.resetLog(true);
+    ASSERT_TRUE(switch_pmap_hint_install_block(h.ptes, kVa, kBase, &BbmHarness::kOps, &h));
+    EXPECT_FALSE(h.conflict_detected);
+    EXPECT_EQ(h.phases, kExpectedBbmPhases);
+    EXPECT_EQ(h.tlbi_count, 1u);
+    EXPECT_EQ(h.last_tlbi_va, kVa);
+    EXPECT_EQ(h.make_writes, SWITCH_PMAP_HINT_HW_PTES);
+    EXPECT_TRUE(switch_pmap_hint_block_valid_hinted(h.ptes, nullptr));
+    for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
+        EXPECT_EQ(h.ptes[i], kBase + ((uint64_t)i << SWITCH_PMAP_HINT_HW_SHIFT));
+    }
+
+    BbmHarness occupied;
+    occupied.resetLog(true);
+    occupied.ptes[5] = 0x90045000ULL | kAttrRoNxNonGlobal;
+    EXPECT_FALSE(switch_pmap_hint_install_block(occupied.ptes, kVa, kBase, &BbmHarness::kOps, &occupied));
+    EXPECT_TRUE(occupied.phases.empty());
+    EXPECT_EQ(occupied.ptes[0], SWITCH_PMAP_PTE_EMPTY);
+
+    BbmHarness bad;
+    bad.resetLog(true);
+    EXPECT_FALSE(switch_pmap_hint_install_block(bad.ptes, kVa, kBase & ~SWITCH_PMAP_HINT_BIT, &BbmHarness::kOps, &bad));
+    EXPECT_FALSE(switch_pmap_hint_install_block(bad.ptes, kVa, kBase + 0x4000ULL, &BbmHarness::kOps, &bad));
+    EXPECT_TRUE(bad.phases.empty());
+}
+
+TEST(SwitchPmapHintSource, HintedInstallGoesThroughTheTransitionInBothTrees)
+{
+    for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {
+        SCOPED_TRACE(tree);
+        const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
+        const std::string install = Between(
+            pmapC, "(void)pmap; (void)va; (void)pa; (void)prot; (void)attr; (void)wired;", "#endif /* !XNU_MONITOR */");
+        ASSERT_FALSE(install.empty());
+        EXPECT_NE(install.find("switch_pmap_hint_install_block("), std::string::npos);
+        EXPECT_EQ(install.find("os_atomic_store("), std::string::npos);
+        EXPECT_EQ(install.find("write_pte"), std::string::npos);
+    }
+}
+
 TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
 {
     for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {
@@ -397,7 +445,31 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
         EXPECT_NE(pmapC.find("switch_pmap_hint_promote_locked("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_hint_set_ng_locked("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_pv_unfold_hints("), std::string::npos);
+        EXPECT_NE(pmapC.find("switch_pmap_pv_unfold_hints_ex("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_hint_preempt_safe("), std::string::npos);
+
+        // Regression guards: PV unfold never pins/destroys pmaps or drops inflight_disconnect;
+        // arm_fast_fault_internal never re-promotes live hinted blocks; arm_clear_fast_fault asserts !HINT.
+        EXPECT_EQ(pmapC.find("switch_pmap_try_ref"), std::string::npos);
+        EXPECT_EQ(pmapC.find("switch_pmap_drop_ref"), std::string::npos);
+        const std::string unfoldEx = Between(pmapC, "switch_pmap_pv_unfold_hints_ex(",
+                                             "\nstatic MARK_AS_PMAP_TEXT void\nswitch_pmap_pv_unfold_hints(");
+        EXPECT_FALSE(unfoldEx.empty());
+        EXPECT_EQ(unfoldEx.find("inflight_disconnect"), std::string::npos);
+        EXPECT_EQ(unfoldEx.find("pmap_destroy_internal"), std::string::npos);
+        const std::string fastFault = Between(pmapC, "arm_fast_fault_internal(", "\nkern_return_t\narm_fast_fault(");
+        EXPECT_FALSE(fastFault.empty());
+        EXPECT_EQ(fastFault.find("switch_pmap_hint_promote_locked"), std::string::npos);
+        EXPECT_NE(fastFault.find("switch_pmap_pv_fast_fault_needs_unfold_locked("), std::string::npos);
+        const std::string clearFf =
+            Between(pmapC, "arm_clear_fast_fault(", "\nMARK_AS_PMAP_TEXT kern_return_t\narm_fast_fault_internal(");
+        EXPECT_FALSE(clearFf.empty());
+        EXPECT_NE(clearFf.find("assert((spte & ARM_PTE_HINT) == 0ULL);"), std::string::npos);
+        const std::string discBatch =
+            Between(pmapC, "pmap_disconnect_batch(", "\nunsigned int\npmap_cache_attributes(");
+        EXPECT_FALSE(discBatch.empty());
+        EXPECT_NE(discBatch.find("switch_pmap_pv_unfold_hints_ex(pai, SWITCH_PV_UNFOLD_ALL, 0, true)"),
+                  std::string::npos);
 
         EXPECT_NE(vmRes.find("switch_contig64_queue"), std::string::npos);
         EXPECT_NE(vmRes.find("switch_vm_contig64_ctx_enter("), std::string::npos);
@@ -426,6 +498,315 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
     // Tier 2: GPU pool BOs >= 64 KiB aligned to 64 KiB.
     const std::string bo = SourceText("../../drivers/TegraGM20B/TegraGM20BUserClientBo.cpp");
     EXPECT_NE(bo.find("kHintBytes = 64ULL << 10"), std::string::npos);
+
+    // Phase 3 B2 + D2a: iOS 27 (xnu-12377) L2 2 MiB nested blocks, BOLT wiring, and user-RAM ARM_PTE_HINT.
+    const std::string pmap27 = SourceText("../xnu-12377.121.6/osfmk/arm/pmap/pmap.c");
+    const std::string geom27 = SourceText("../xnu-12377.121.6/osfmk/arm/pmap/pmap_pt_geometry.h");
+    const std::string sr27 = SourceText("../xnu-12377.121.6/osfmk/vm/vm_shared_region.c");
+    const std::string res27 = SourceText("../xnu-12377.121.6/osfmk/vm/vm_resident.c");
+    const std::string pmap17 = SourceText("../xnu-10063.141.1/osfmk/arm/pmap/pmap.c");
+    const std::string freshMem = SourceText("../switch/iokit/fresh_memory.cpp");
+
+    EXPECT_NE(pmap27.find("#include <switch/pmap_l2_block.h>"), std::string::npos);
+    EXPECT_NE(pmap27.find("pmap_enter_nested_l2_block("), std::string::npos);
+    EXPECT_NE(pmap27.find("ARM_TTE_BLOCK_NG"), std::string::npos);
+    EXPECT_NE(pmap27.find("switch_pmap_l2_block_is_mapped("), std::string::npos);
+    EXPECT_NE(pmap27.find("switch_pmap_l2_block_remove_locked("), std::string::npos);
+    EXPECT_NE(pmap27.find("switch_pmap_l2_block_set_ng_locked("), std::string::npos);
+    EXPECT_NE(pmap27.find("(pmap->type == PMAP_TYPE_USER && !(prot & VM_PROT_EXECUTE))"), std::string::npos);
+    EXPECT_NE(geom27.find("if (cur_level == PMAP_TT_L2_LEVEL &&\n"
+                          "\t\t\t    (pmap->type == PMAP_TYPE_NESTED || pmap->nested_pmap != NULL)) {\n"
+                          "\t\t\t\treturn TT_ENTRY_NULL;"),
+              std::string::npos);
+
+    EXPECT_NE(sr27.find("#include <switch/bolt_arena.h>"), std::string::npos);
+    EXPECT_NE(sr27.find("switch_shared_region_wire_bolt_arenas("), std::string::npos);
+    EXPECT_NE(sr27.find("switch_shared_region_map_bolt_arenas("), std::string::npos);
+    EXPECT_NE(sr27.find("pmap_enter_nested_l2_block("), std::string::npos);
+    EXPECT_NE(sr27.find("SWITCH_BOLT_WIRED_CAP_BYTES"), std::string::npos);
+    EXPECT_NE(sr27.find("switch_bolt_find_rx_mapping("), std::string::npos);
+    EXPECT_NE(sr27.find("switch_bolt_plan_arena_ranges("), std::string::npos);
+    const std::string srBolt = Between(sr27, "switch_bolt_wire_chunk(", "vm_shared_region_map_file(\n");
+    EXPECT_FALSE(srBolt.empty());
+    EXPECT_EQ(srBolt.find("Z_NOFAIL"), std::string::npos);
+    EXPECT_NE(srBolt.find("switch_bolt_plan_overlaps("), std::string::npos);
+
+    EXPECT_NE(res27.find("switch_contig64_pop_block(blk)"), std::string::npos);
+    EXPECT_NE(freshMem.find("kHint64Bytes"), std::string::npos);
+
+    // Deadlock guard in pmap_page_protect_options_with_flush_range on both trees; iOS 17 stays isolated from user-RAM promotion.
+    for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {
+        const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
+        const std::string pageProt =
+            Between(pmapC, "pmap_page_protect_options_with_flush_range(", "\nvoid\npmap_page_protect_options(");
+        EXPECT_NE(pageProt.find("if (__improbable(flush_range != NULL && switch_hint_managed_test(phys)))"),
+                  std::string::npos)
+            << tree;
+
+        // cpm_allocate() returns pages with vmp_busy set; every wired shared-cache object must clear vmp_busy
+        // through switch_shared_region_populate_wired_object() or vmtc_revalidate_lookup() / vm_fault spin forever.
+        const std::string srC = SourceText(std::string(tree) + "/osfmk/vm/vm_shared_region.c");
+        const std::string populateFn = Between(srC, "switch_shared_region_populate_wired_object(", "\nstatic bool\n");
+        EXPECT_FALSE(populateFn.empty()) << tree;
+        EXPECT_NE(populateFn.find("vm_page_insert_wired("), std::string::npos) << tree;
+        EXPECT_NE(populateFn.find("assert(!m->vmp_wanted);"), std::string::npos) << tree;
+        EXPECT_NE(populateFn.find("m->vmp_busy = FALSE;"), std::string::npos) << tree;
+        const size_t firstInsert = srC.find("vm_page_insert_wired(");
+        EXPECT_NE(firstInsert, std::string::npos) << tree;
+        EXPECT_EQ(srC.find("vm_page_insert_wired(", firstInsert + 1), std::string::npos) << tree;
+    }
+    EXPECT_NE(pmap17.find("(pmap->type == PMAP_TYPE_USER && !pa_valid(pa) && !(prot & VM_PROT_EXECUTE))"),
+              std::string::npos);
+}
+
+struct L2BbmHarness {
+    uint64_t tte = 0;
+    bool tlb_populated = false;
+    bool seen_break_barrier = false;
+    bool seen_tlbi = false;
+    bool seen_tlbi_barrier = false;
+    bool seen_make_barrier = false;
+    bool conflict_detected = false;
+    uint32_t tlbi_count = 0;
+    uint64_t last_tlbi_va = 0;
+    std::vector<switch_pmap_hint_phase_t> phases;
+    switch_pmap_hint_phase_t cur_phase = SWITCH_PMAP_HINT_PHASE_IDLE;
+
+    void reset(bool populated = true)
+    {
+        tlb_populated = populated;
+        seen_break_barrier = false;
+        seen_tlbi = false;
+        seen_tlbi_barrier = false;
+        seen_make_barrier = false;
+        conflict_detected = false;
+        tlbi_count = 0;
+        last_tlbi_va = 0;
+        phases.clear();
+        cur_phase = SWITCH_PMAP_HINT_PHASE_IDLE;
+    }
+
+    static void WriteTte(void *ctx, uint64_t *tte_p, uint64_t val)
+    {
+        auto *h = static_cast<L2BbmHarness *>(ctx);
+        if (h->cur_phase == SWITCH_PMAP_HINT_PHASE_MAKING && h->tlb_populated) {
+            h->conflict_detected = true;
+        }
+        *tte_p = val;
+    }
+
+    static void DsbIshst(void *ctx)
+    {
+        auto *h = static_cast<L2BbmHarness *>(ctx);
+        if (h->cur_phase == SWITCH_PMAP_HINT_PHASE_BARRIER_BREAK) {
+            h->seen_break_barrier = true;
+        } else if (h->cur_phase == SWITCH_PMAP_HINT_PHASE_BARRIER_MAKE) {
+            h->seen_make_barrier = true;
+        }
+    }
+
+    static void Tlbi(void *ctx, uint64_t block_va)
+    {
+        auto *h = static_cast<L2BbmHarness *>(ctx);
+        if (!h->seen_break_barrier || h->tte != SWITCH_PMAP_TTE_EMPTY) {
+            h->conflict_detected = true;
+        }
+        h->seen_tlbi = true;
+        h->tlbi_count++;
+        h->last_tlbi_va = block_va;
+    }
+
+    static void DsbIshIsb(void *ctx)
+    {
+        auto *h = static_cast<L2BbmHarness *>(ctx);
+        if (!h->seen_tlbi) {
+            h->conflict_detected = true;
+        }
+        h->seen_tlbi_barrier = true;
+        h->tlb_populated = false;
+    }
+
+    static void OnPhase(void *ctx, switch_pmap_hint_phase_t phase)
+    {
+        auto *h = static_cast<L2BbmHarness *>(ctx);
+        h->cur_phase = phase;
+        h->phases.push_back(phase);
+    }
+
+    static const switch_pmap_l2_bbm_ops_t &Ops()
+    {
+        static const switch_pmap_l2_bbm_ops_t ops = {
+            .write_tte = WriteTte,
+            .dsb_ishst = DsbIshst,
+            .tlbi_l2_block = Tlbi,
+            .dsb_ish_isb = DsbIshIsb,
+            .on_phase = OnPhase,
+        };
+        return ops;
+    }
+};
+
+constexpr uint64_t kL2RxBlockAttrs = SWITCH_PMAP_TTE_TYPE_BLOCK | (0x3ULL << 6) | (0x3ULL << 8) |
+                                     SWITCH_PMAP_TTE_BLOCK_AF_BIT | SWITCH_PMAP_TTE_BLOCK_PNX_BIT;
+
+TEST(SwitchPmapL2Block, InstallRemoveSetNgAndDemoteFollowStrictBbm)
+{
+    L2BbmHarness h;
+    constexpr uint64_t kVa = 0x182000000ULL;
+    constexpr uint64_t kPa = 0x90000000ULL;
+    const uint64_t blockTte = kPa | kL2RxBlockAttrs;
+
+    EXPECT_FALSE(switch_pmap_l2_block_install(&h.tte, kVa + 4096ULL, blockTte, &L2BbmHarness::Ops(), &h));
+    EXPECT_FALSE(
+        switch_pmap_l2_block_install(&h.tte, kVa, (kPa + 4096ULL) | kL2RxBlockAttrs, &L2BbmHarness::Ops(), &h));
+    EXPECT_FALSE(switch_pmap_l2_block_install(&h.tte, kVa, kPa | SWITCH_PMAP_TTE_TYPE_TABLE, &L2BbmHarness::Ops(), &h));
+
+    h.reset(false);
+    ASSERT_TRUE(switch_pmap_l2_block_install(&h.tte, kVa, blockTte, &L2BbmHarness::Ops(), &h));
+    EXPECT_FALSE(h.conflict_detected);
+    EXPECT_EQ(h.tte, blockTte);
+    EXPECT_TRUE(switch_pmap_l2_block_is_valid(h.tte));
+    EXPECT_EQ(switch_pmap_l2_block_pa(h.tte), kPa);
+    EXPECT_EQ(h.tlbi_count, 1u);
+    EXPECT_EQ(h.last_tlbi_va, kVa);
+    EXPECT_FALSE(switch_pmap_l2_block_install(&h.tte, kVa, blockTte, &L2BbmHarness::Ops(), &h));
+
+    h.reset(true);
+    ASSERT_TRUE(switch_pmap_l2_block_set_ng(&h.tte, kVa + 0x1234ULL, &L2BbmHarness::Ops(), &h));
+    EXPECT_FALSE(h.conflict_detected);
+    EXPECT_EQ(h.tte, blockTte | SWITCH_PMAP_TTE_BLOCK_NG_BIT);
+    EXPECT_EQ(h.last_tlbi_va, kVa);
+    h.reset(true);
+    EXPECT_FALSE(switch_pmap_l2_block_set_ng(&h.tte, kVa, &L2BbmHarness::Ops(), &h));
+    EXPECT_EQ(h.tlbi_count, 0u);
+
+    std::array<uint64_t, SWITCH_PMAP_L2_HW_PTES> l3 = {};
+    constexpr uint64_t kTableTte = 0x81234000ULL | SWITCH_PMAP_TTE_TYPE_TABLE;
+    h.reset(true);
+    ASSERT_TRUE(
+        switch_pmap_l2_block_demote(&h.tte, kVa, kTableTte, l3.data(), kAttrRoRxGlobal, &L2BbmHarness::Ops(), &h));
+    EXPECT_FALSE(h.conflict_detected);
+    EXPECT_EQ(h.tte, kTableTte);
+    for (uint32_t i = 0; i < SWITCH_PMAP_L2_HW_PTES; ++i) {
+        EXPECT_EQ(l3[i] & SWITCH_PMAP_PTE_PA_MASK, kPa + (static_cast<uint64_t>(i) << 12));
+        EXPECT_NE(l3[i] & SWITCH_PMAP_PTE_NG_BIT, 0ULL);
+        EXPECT_EQ(l3[i] & SWITCH_PMAP_HINT_BIT, 0ULL);
+    }
+
+    h.tte = blockTte | SWITCH_PMAP_TTE_BLOCK_NG_BIT;
+    h.reset(true);
+    ASSERT_TRUE(switch_pmap_l2_block_remove(&h.tte, kVa + 0x8000ULL, &L2BbmHarness::Ops(), &h));
+    EXPECT_FALSE(h.conflict_detected);
+    EXPECT_EQ(h.tte, SWITCH_PMAP_TTE_EMPTY);
+    EXPECT_EQ(h.last_tlbi_va, kVa);
+    EXPECT_FALSE(switch_pmap_l2_block_remove(&h.tte, kVa, &L2BbmHarness::Ops(), &h));
+}
+
+TEST(SwitchBoltArena, TableValidationAcceptsValidAndRejectsCorrupt)
+{
+    switch_bolt_arena_table tbl = {};
+    tbl.magic = SWITCH_BOLT_ARENA_MAGIC;
+    tbl.version = SWITCH_BOLT_ARENA_VERSION;
+    tbl.count = 2;
+    tbl.hdr_unslid_va = 0x1800bb000ULL;
+    tbl.entries[0] = {0x182000000ULL, SWITCH_BOLT_L2_BLOCK_BYTES, SWITCH_BOLT_ARENA_FLAG_L2_2M, 42, 1u << 20};
+    tbl.entries[1] = {0x184100000ULL, SWITCH_BOLT_HINT64_BYTES * 4, SWITCH_BOLT_ARENA_FLAG_HINT64, 15, 200u << 10};
+    EXPECT_TRUE(switch_bolt_arena_table_valid(&tbl, 0x1800bb000ULL));
+    EXPECT_FALSE(switch_bolt_arena_table_valid(&tbl, 0x1800bc000ULL));
+
+    auto bad = tbl;
+    bad.magic ^= 1ULL;
+    EXPECT_FALSE(switch_bolt_arena_table_valid(&bad, 0x1800bb000ULL));
+
+    bad = tbl;
+    bad.entries[0].unslid_va += 0x10000ULL;
+    EXPECT_FALSE(switch_bolt_arena_table_valid(&bad, 0x1800bb000ULL));
+
+    bad = tbl;
+    bad.entries[1].unslid_va = 0x182100000ULL;
+    EXPECT_FALSE(switch_bolt_arena_table_valid(&bad, 0x1800bb000ULL));
+
+    bad = tbl;
+    bad.entries[1].hot_bytes = bad.entries[1].size + 4;
+    EXPECT_FALSE(switch_bolt_arena_table_valid(&bad, 0x1800bb000ULL));
+
+    bad = tbl;
+    bad.count = SWITCH_BOLT_ARENA_MAX + 1u;
+    EXPECT_FALSE(switch_bolt_arena_table_valid(&bad, 0x1800bb000ULL));
+}
+
+TEST(SwitchBoltArena, CoveringPlanPreservesL2AcrossSlidesAndClampsToRxMapping)
+{
+    constexpr uint64_t kL2 = SWITCH_BOLT_L2_BLOCK_BYTES;
+    constexpr uint64_t kH64 = SWITCH_BOLT_HINT64_BYTES;
+
+    {
+        const uint64_t rx_lo = 0x2c0000000ULL;
+        const uint64_t rx_hi = 0x2f0000000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(0x2cf200000ULL, 0x2cf400000ULL, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, 0x2cf200000ULL);
+        EXPECT_EQ(r.l2_end, 0x2cf400000ULL);
+        EXPECT_EQ(r.prefix_hint_start, r.prefix_hint_end);
+        EXPECT_EQ(r.suffix_hint_start, r.suffix_hint_end);
+    }
+
+    for (const uint64_t slide : {0x4000ULL, 0x54000ULL, 0x100000ULL, 0x1fc000ULL}) {
+        const uint64_t rx_lo = 0x2c0000000ULL + slide;
+        const uint64_t rx_hi = 0x2f0000000ULL + slide;
+        const uint64_t start = 0x2cf200000ULL + slide;
+        const uint64_t end = start + kL2;
+        const auto r = switch_bolt_plan_arena_ranges(start, end, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, 0x2cf200000ULL);
+        EXPECT_EQ(r.l2_end, 0x2cf600000ULL);
+        EXPECT_GE(r.l2_start, rx_lo);
+        EXPECT_LE(r.l2_end, rx_hi);
+        EXPECT_LE(r.l2_start, start);
+        EXPECT_GE(r.l2_end, end);
+        EXPECT_EQ(r.prefix_hint_start, r.prefix_hint_end);
+        EXPECT_EQ(r.suffix_hint_start, r.suffix_hint_end);
+    }
+
+    {
+        const uint64_t rx_lo = 0x180010000ULL;
+        const uint64_t rx_hi = 0x180430000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(0x180010000ULL, 0x180430000ULL, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, 0x180200000ULL);
+        EXPECT_EQ(r.l2_end, 0x180400000ULL);
+        EXPECT_EQ(r.prefix_hint_start, 0x180010000ULL);
+        EXPECT_EQ(r.prefix_hint_end, 0x180200000ULL);
+        EXPECT_EQ(r.suffix_hint_start, 0x180400000ULL);
+        EXPECT_EQ(r.suffix_hint_end, 0x180430000ULL);
+    }
+
+    {
+        const uint64_t rx_lo = 0x180004000ULL;
+        const uint64_t rx_hi = 0x1801fc000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(0x180014000ULL, 0x180114000ULL, rx_lo, rx_hi, true);
+        EXPECT_EQ(r.l2_start, r.l2_end);
+        EXPECT_EQ(r.prefix_hint_start, 0x180010000ULL);
+        EXPECT_EQ(r.prefix_hint_end, 0x180120000ULL);
+        EXPECT_GE(r.prefix_hint_start, rx_lo);
+        EXPECT_LE(r.prefix_hint_end, rx_hi);
+        EXPECT_EQ(r.suffix_hint_start, r.suffix_hint_end);
+    }
+
+    {
+        const uint64_t rx_lo = 0x2c0004000ULL;
+        const uint64_t rx_hi = 0x2d0004000ULL;
+        const uint64_t start = 0x2c1004000ULL;
+        const auto r = switch_bolt_plan_arena_ranges(start, start + kH64, rx_lo, rx_hi, false);
+        EXPECT_EQ(r.l2_start, r.l2_end);
+        EXPECT_EQ(r.prefix_hint_start, 0x2c1000000ULL);
+        EXPECT_EQ(r.prefix_hint_end, 0x2c1020000ULL);
+    }
+
+    {
+        const auto empty =
+            switch_bolt_plan_arena_ranges(0x200000000ULL, 0x200200000ULL, 0x200010000ULL, 0x200400000ULL, true);
+        EXPECT_EQ(empty.l2_start, empty.l2_end);
+        EXPECT_EQ(empty.prefix_hint_start, empty.prefix_hint_end);
+        EXPECT_EQ(empty.suffix_hint_start, empty.suffix_hint_end);
+    }
 }
 
 }  // namespace

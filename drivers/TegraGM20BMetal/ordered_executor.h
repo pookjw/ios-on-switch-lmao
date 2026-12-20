@@ -6,6 +6,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <string>
 
 extern "C" void *objc_autoreleasePoolPush(void);
 extern "C" void objc_autoreleasePoolPop(void *pool);
@@ -29,9 +30,10 @@ public:
     OrderedExecutor &operator=(const OrderedExecutor &) = delete;
 
     // False: no thread could be made (pthread_create's error in `err`), and nothing may be enqueued
-    bool start(int &err)
+    bool start(int &err, const char *name = "com.brunostjohn.switch.gm20b.handlers")
     {
         auto state = std::make_shared<State>();
+        state->name = name ? name : "com.brunostjohn.switch.gm20b.handlers";
         auto *arg = new std::shared_ptr<State>(state);
         pthread_attr_t attr;
         followers().initAttr(&attr);
@@ -79,6 +81,7 @@ private:
     struct State {
         HandoffQueue<std::function<void()>> queue;
         std::atomic<uint32_t> pending{0};
+        std::string name;
     };
 
     static void *run(void *arg)
@@ -86,7 +89,7 @@ private:
         std::unique_ptr<std::shared_ptr<State>> holder(static_cast<std::shared_ptr<State> *>(arg));
         std::shared_ptr<State> state = std::move(*holder);
         holder.reset();
-        pthread_setname_np("com.brunostjohn.switch.gm20b.handlers");
+        pthread_setname_np(state->name.c_str());
         if (!followers().isFixed())
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         followers().join();

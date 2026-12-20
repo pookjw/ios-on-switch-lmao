@@ -54,20 +54,90 @@ struct ReplyHeader {
 static_assert(sizeof(ReplyHeader) == 48, "the reply file's header");
 constexpr uint32_t kReplyMagic = 0x3143534e;
 
+bool machHeaderUuid(const mach_header_64 *header, size_t maxBytes, uint8_t uuid[16])
+{
+    if (!header || maxBytes < sizeof(mach_header_64) || header->magic != MH_MAGIC_64)
+        return false;
+    if (header->sizeofcmds > maxBytes - sizeof(mach_header_64))
+        return false;
+    const uint8_t *command = reinterpret_cast<const uint8_t *>(header + 1);
+    const uint8_t *const end = command + header->sizeofcmds;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (size_t(end - command) < sizeof(load_command))
+            return false;
+        const auto *lc = reinterpret_cast<const load_command *>(command);
+        if (lc->cmdsize < sizeof(load_command) || lc->cmdsize > size_t(end - command))
+            return false;
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(uuid_command)) {
+            memcpy(uuid, reinterpret_cast<const uuid_command *>(command)->uuid, 16);
+            return std::any_of(uuid, uuid + 16, [](uint8_t b) {
+                return b != 0;
+            });
+        }
+        command += lc->cmdsize;
+    }
+    return false;
+}
+
 bool compilerUuid(const void *symbol, uint8_t uuid[16])
 {
     Dl_info info = {};
     if (!dladdr(symbol, &info) || !info.dli_fbase)
         return false;
     const auto *header = static_cast<const mach_header_64 *>(info.dli_fbase);
-    const auto *command = reinterpret_cast<const uint8_t *>(header + 1);
-    for (uint32_t i = 0; i < header->ncmds; i++, command += reinterpret_cast<const load_command *>(command)->cmdsize)
-        if (reinterpret_cast<const load_command *>(command)->cmd == LC_UUID) {
-            memcpy(uuid, reinterpret_cast<const uuid_command *>(command)->uuid, 16);
-            return std::any_of(uuid, uuid + 16, [](uint8_t b) {
-                return b != 0;
-            });
-        }
+    if (header->magic != MH_MAGIC_64)
+        return false;
+    return machHeaderUuid(header, sizeof(mach_header_64) + size_t(header->sizeofcmds), uuid);
+}
+
+// Read LC_UUID of `imagePath` from the process's already-mapped dyld shared cache without dlopen()ing it.
+bool sharedCacheImageUuid(const char *imagePath, uint8_t uuid[16])
+{
+    using GetCacheRange = const void *(*)(size_t *);
+    const auto getCacheRange = reinterpret_cast<GetCacheRange>(dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range"));
+    if (!getCacheRange)
+        return false;
+    size_t cacheLen = 0;
+    const auto *cache = static_cast<const uint8_t *>(getCacheRange(&cacheLen));
+    if (!cache || cacheLen < 0x1D0 || memcmp(cache, "dyld_v1", 7) != 0)
+        return false;
+    uint32_t mappingOffset = 0;
+    memcpy(&mappingOffset, cache + 0x10, sizeof mappingOffset);
+    if (mappingOffset > cacheLen - 8)
+        return false;
+    uint64_t firstAddress = 0;
+    memcpy(&firstAddress, cache + mappingOffset, sizeof firstAddress);
+    const uintptr_t slide = uintptr_t(cache) - uintptr_t(firstAddress);
+    uint32_t imagesOffset = 0, imagesCount = 0;
+    if (mappingOffset > 0x1C0) {
+        memcpy(&imagesOffset, cache + 0x1C0, sizeof imagesOffset);
+        memcpy(&imagesCount, cache + 0x1C4, sizeof imagesCount);
+    }
+    if (!imagesCount) {
+        memcpy(&imagesOffset, cache + 0x18, sizeof imagesOffset);
+        memcpy(&imagesCount, cache + 0x1C, sizeof imagesCount);
+    }
+    if (!imagesCount || imagesOffset > cacheLen || uint64_t(imagesCount) * 32 > cacheLen - imagesOffset)
+        return false;
+    const size_t wantLen = strlen(imagePath);
+    for (uint32_t i = 0; i < imagesCount; ++i) {
+        const uint8_t *info = cache + imagesOffset + size_t(i) * 32;
+        uint64_t address = 0;
+        uint32_t pathOffset = 0;
+        memcpy(&address, info, sizeof address);
+        memcpy(&pathOffset, info + 24, sizeof pathOffset);
+        if (pathOffset >= cacheLen)
+            continue;
+        const char *path = reinterpret_cast<const char *>(cache + pathOffset);
+        const size_t avail = cacheLen - pathOffset;
+        if (strnlen(path, avail) != wantLen || memcmp(path, imagePath, wantLen) != 0)
+            continue;
+        const uintptr_t mhAddr = uintptr_t(address) + slide;
+        const uintptr_t baseAddr = uintptr_t(cache);
+        if (mhAddr < baseAddr || mhAddr - baseAddr > cacheLen)
+            return false;
+        return machHeaderUuid(reinterpret_cast<const mach_header_64 *>(mhAddr), cacheLen - (mhAddr - baseAddr), uuid);
+    }
     return false;
 }
 
@@ -206,6 +276,9 @@ struct CodeGen::State {
     LargeStackWorker worker;
     dispatch_queue_t replyQueue = nullptr;
     std::atomic<bool> loaded{false};
+    std::atomic<bool> uuidChecked{false};
+    bool hasPreloadedUuid = false;
+    uint8_t preloadedUuid[16] = {};
     std::string refusal;
     Create create = nullptr;
     Build build = nullptr;
@@ -219,8 +292,28 @@ struct CodeGen::State {
                           });
     }
 
+    bool resolveUuid(uint8_t out[16]);
     bool load(std::string &why);
 };
+
+bool CodeGen::State::resolveUuid(uint8_t out[16])
+{
+    if (loaded.load(std::memory_order_acquire) && build) {
+        memcpy(out, uuid, sizeof uuid);
+        return true;
+    }
+    if (!uuidChecked.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(loadLock);
+        if (!uuidChecked.load(std::memory_order_relaxed)) {
+            hasPreloadedUuid = sharedCacheImageUuid(SWITCH_METAL_COMPILER, preloadedUuid);
+            uuidChecked.store(true, std::memory_order_release);
+        }
+    }
+    if (!hasPreloadedUuid)
+        return false;
+    memcpy(out, preloadedUuid, sizeof preloadedUuid);
+    return true;
+}
 
 bool CodeGen::State::load(std::string &why)
 {
@@ -232,7 +325,7 @@ bool CodeGen::State::load(std::string &why)
 #if SWITCH_DEBUG
     const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #endif
-    void *library = dlopen(SWITCH_METAL_COMPILER, RTLD_NOW | RTLD_LOCAL);
+    void *library = dlopen(SWITCH_METAL_COMPILER, RTLD_LAZY | RTLD_LOCAL);
     create = library ? reinterpret_cast<Create>(dlsym(library, "MTLCodeGenServiceCreate")) : nullptr;
     Build found = library ? reinterpret_cast<Build>(dlsym(library, "MTLCodeGenServiceBuildRequest")) : nullptr;
     if (!create || !found || !compilerUuid(reinterpret_cast<const void *>(found), uuid)) {
@@ -272,11 +365,21 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
                                     : r.codeGen;
     if (request.empty())
         return why = "a library request the front end cannot read", TegraGM20BCompileUnavailable;
+    uint8_t preUuid[16] = {};
+    const bool hadPreUuid = s.resolveUuid(preUuid);
+    gm20b::MadeLibrary kept;
+    if (hadPreUuid) {
+        const std::string preName = replyName(preUuid, r.codeGenType, request);
+        if (readReply(s.paths.replies, preName, kept) || readReply(s.paths.seed, preName, kept)) {
+            entry = gm20b::encodeLibraryEntry(p.content, &kept, "");
+            return TegraGM20BCompileMade;
+        }
+    }
     if (!s.load(why))
         return TegraGM20BCompileUnavailable;
     const std::string name = replyName(s.uuid, r.codeGenType, request);
-    gm20b::MadeLibrary kept;
-    if (readReply(s.paths.replies, name, kept) || readReply(s.paths.seed, name, kept)) {
+    if ((!hadPreUuid || memcmp(preUuid, s.uuid, sizeof s.uuid) != 0) &&
+        (readReply(s.paths.replies, name, kept) || readReply(s.paths.seed, name, kept))) {
         entry = gm20b::encodeLibraryEntry(p.content, &kept, "");
         return TegraGM20BCompileMade;
     }

@@ -30,13 +30,20 @@ struct nvkm_instmem {
 		u32 depth;
 		u8 flushed;
 		u8 pending;
+		void *deferred_frees;
 	} switch_batch[8];
 };
 
+struct nvkm_instobj_batch {
+	unsigned pending;
+	void *deferred_frees;
+};
+
 void nvkm_instobj_batch_begin(struct nvkm_device *);
-unsigned nvkm_instobj_batch_end(struct nvkm_device *);
+struct nvkm_instobj_batch nvkm_instobj_batch_end(struct nvkm_device *);
 void nvkm_instobj_batch_sync(struct nvkm_device *);
-void nvkm_instobj_batch_flush(struct nvkm_device *, unsigned pending);
+void nvkm_instobj_batch_flush(struct nvkm_device *, struct nvkm_instobj_batch);
+void nvkm_instobj_batch_release(struct nvkm_instobj_batch);
 unsigned nvkm_instobj_batch_pause(struct nvkm_device *);
 void nvkm_instobj_batch_resume(struct nvkm_device *, unsigned depth);
 void nvkm_instobj_batch_mark_dirty(struct nvkm_device *);

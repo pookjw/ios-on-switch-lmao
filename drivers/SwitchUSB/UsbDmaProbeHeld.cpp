@@ -4,6 +4,7 @@
 // Maps and unmaps arrive from any work loop on any CPU, and the mapper's own-address path takes no lock, so neither
 // does this: a slot is claimed and freed by compare-and-swap on its state.
 #include "UsbDmaProbe.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #include <IOKit/IOLib.h>
@@ -47,17 +48,7 @@ uint32_t gUntracked, gUnknownUnmaps;
 
 IOSimpleLock *slotsLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gSlotsLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(lock != nullptr, 1))
-        return lock;
-    IOSimpleLock *fresh = IOSimpleLockAlloc();
-    if (!fresh)
-        return __atomic_load_n(&gSlotsLock, __ATOMIC_ACQUIRE);
-    IOSimpleLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gSlotsLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOSimpleLockFree(fresh);
-    return expected;
+    return switch_lazy_simple_lock(gSlotsLock);
 }
 
 uint32_t cacheMode(IOMemoryDescriptor *memory)

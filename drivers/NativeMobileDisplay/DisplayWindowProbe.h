@@ -170,51 +170,40 @@ inline Surface bgra(uint32_t width, uint32_t height, uint8_t yLog2)
     return s;
 }
 
+inline void transformCoord(Content content, uint32_t x, uint32_t y, uint32_t landW, uint32_t landH, uint32_t cropX,
+                           uint32_t cropY, uint32_t &bx, uint32_t &by)
+{
+    bx = x;
+    by = y;
+    if (content == Content::Turned) {
+        bx = landW - 1 - y;
+        by = x;
+    } else if (content == Content::TurnedV) {
+        bx = y;
+        by = landH - 1 - x;
+    } else if (content == Content::TurnedPlain) {
+        bx = y;
+        by = x;
+    } else if (content == Content::TurnedHV) {
+        bx = landW - 1 - y;
+        by = landH - 1 - x;
+    } else if (content == Content::Cropped) {
+        bx = cropX + x;
+        by = cropY + y;
+    }
+}
+
 // The base picture's luma pixel (bx, by) that surface pixel (x, y) shows. A turned surface's pixel (x, y) is panel line
 // y, pixel x: landscape column width - 1 - y, row x (H_DIRECTION), or column y, row height - 1 - x (V_DIRECTION).
 inline void sourceOf(const Surface &s, uint32_t x, uint32_t y, uint32_t &bx, uint32_t &by)
 {
-    bx = x;
-    by = y;
-    if (s.content == Content::Turned) {
-        bx = kLandscapeWidth - 1 - y;
-        by = x;
-    } else if (s.content == Content::TurnedV) {
-        bx = y;
-        by = kLandscapeHeight - 1 - x;
-    } else if (s.content == Content::TurnedPlain) {
-        bx = y;
-        by = x;
-    } else if (s.content == Content::TurnedHV) {
-        bx = kLandscapeWidth - 1 - y;
-        by = kLandscapeHeight - 1 - x;
-    } else if (s.content == Content::Cropped) {
-        bx = s.cropX + x;
-        by = s.cropY + y;
-    }
+    transformCoord(s.content, x, y, kLandscapeWidth, kLandscapeHeight, s.cropX, s.cropY, bx, by);
 }
 
 // The same for a 4:2:0 chroma sample: a turn keeps 2x2 cells whole because the landscape sides are even.
 inline void chromaSourceOf(const Surface &s, uint32_t cx, uint32_t cy, uint32_t &bx, uint32_t &by)
 {
-    bx = cx;
-    by = cy;
-    if (s.content == Content::Turned) {
-        bx = kLandscapeWidth / 2 - 1 - cy;
-        by = cx;
-    } else if (s.content == Content::TurnedV) {
-        bx = cy;
-        by = kLandscapeHeight / 2 - 1 - cx;
-    } else if (s.content == Content::TurnedPlain) {
-        bx = cy;
-        by = cx;
-    } else if (s.content == Content::TurnedHV) {
-        bx = kLandscapeWidth / 2 - 1 - cy;
-        by = kLandscapeHeight / 2 - 1 - cx;
-    } else if (s.content == Content::Cropped) {
-        bx = s.cropX / 2 + cx;
-        by = s.cropY / 2 + cy;
-    }
+    transformCoord(s.content, cx, cy, kLandscapeWidth / 2, kLandscapeHeight / 2, s.cropX / 2, s.cropY / 2, bx, by);
 }
 
 template <typename ByteAt> void fillPlane(uint8_t *plane, const Surface &s, uint32_t rows, ByteAt byteAt)
@@ -302,29 +291,23 @@ inline Window rowWindow(const Surface &s, uint32_t x = 0, uint32_t y = 0)
     return w;
 }
 
-// Landscape NV12 `s` column-scanned onto the panel at 1:1: PRESCALED V is the source width, H its height in bytes;
+// Landscape `s` column-scanned onto the panel at 1:1: PRESCALED V is the source width, H its height in bytes;
 // H_DIRECTION starts at the line's last byte, V_DIRECTION at the last line (L4T window.c: (x + w) * Bpp - 1, y + h - 1).
 inline Window columnWindow(const Surface &s, bool hDirection, bool vDirection = false)
 {
     Window w = rowWindow(s);
-    w.options = native_planes::kWinEnable | native_planes::kCscEnable | native_column_scan::kScanColumn |
+    const uint32_t bpp = s.nv12 ? 1 : 4;
+    w.options = native_planes::kWinEnable | (s.nv12 ? native_planes::kCscEnable : 0) | native_column_scan::kScanColumn |
                 (hDirection ? native_column_scan::kHDirection : 0) | (vDirection ? native_column_scan::kVDirection : 0);
-    w.prescaled = s.width << 16 | s.height;
-    w.hOffset = hDirection ? s.width - 1 : 0;
+    w.prescaled = s.width << 16 | s.height * bpp;
+    w.hOffset = hDirection ? s.width * bpp - 1 : 0;
     w.vOffset = vDirection ? s.height - 1 : 0;
     return w;
 }
 
-// Landscape BGRA `s` column-scanned onto the panel at 1:1 by window B: as columnWindow, H counting 4 bytes a pixel.
 inline Window columnWindowBgra(const Surface &s, bool hDirection, bool vDirection = false)
 {
-    Window w = rowWindow(s);
-    w.options = native_planes::kWinEnable | native_column_scan::kScanColumn |
-                (hDirection ? native_column_scan::kHDirection : 0) | (vDirection ? native_column_scan::kVDirection : 0);
-    w.prescaled = s.width << 16 | s.height * 4;
-    w.hOffset = hDirection ? s.width * 4 - 1 : 0;
-    w.vOffset = vDirection ? s.height - 1 : 0;
-    return w;
+    return columnWindow(s, hDirection, vDirection);
 }
 
 // `s` row-scanned from its last byte (h) and its last row (v): transform words 1 to 3's directions.

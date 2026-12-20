@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
+#include "../../kits/SwitchEngineIO/SwitchEngineQueueBase.h"
 
 struct SwitchHost1xResult;
 struct switch_gpu_bridge;
@@ -13,9 +14,17 @@ struct SwitchNVDECCompletion {
     void *context = nullptr;
 };
 
-struct SwitchNVDECQueue {
-    static constexpr uint32_t kSlots = 8;
+struct SwitchNVDECJob {
+    uint64_t sequence = 0;
+    uint64_t submittedUs = 0;
+    switch_gpu_bridge *bridge = nullptr;
+    switch_gpu_event_waits *semantics = nullptr;
+    SwitchHost1xResult *outcome = nullptr;
+    SwitchNVDECCompletion completion = {};
+    uint32_t semanticState = 0;
+};
 
+struct SwitchNVDECQueue : SwitchEngineQueueBase<SwitchNVDECJob, 16> {
     enum : uint32_t {
         kSlotEmpty = 0,
         kSlotPending = 1,
@@ -23,38 +32,9 @@ struct SwitchNVDECQueue {
         kSlotFailed = 3,
     };
 
-    struct Job {
-        uint64_t sequence = 0;
-        uint64_t submittedUs = 0;
-        switch_gpu_bridge *bridge = nullptr;
-        switch_gpu_event_waits *semantics = nullptr;
-        SwitchHost1xResult *outcome = nullptr;
-        SwitchNVDECCompletion completion = {};
-        uint32_t semanticState = kSlotEmpty;
-    };
-
-    Job jobs[kSlots] = {};
-    uint64_t submitted = 0, completed = 0;
-    uint32_t head = 0, count = 0;
-
-    uint32_t tail() const
-    {
-        return (head + count) % kSlots;
-    }
-
-    bool full() const
-    {
-        return count == kSlots;
-    }
-
     uint64_t next() const
     {
         return submitted + 1;
-    }
-
-    static bool reached(uint32_t value, uint32_t threshold)
-    {
-        return static_cast<int32_t>(value - threshold) >= 0;
     }
 
     // Reserves the tail slot with sequence == 0; caller publishes sequence after arming stages.
@@ -103,25 +83,6 @@ struct SwitchNVDECQueue {
         jobs[head].completion = {};
         head = (head + 1) % kSlots;
         --count;
-        return true;
-    }
-
-    bool rebase(uint32_t hardware)
-    {
-        const uint32_t advance = hardware - static_cast<uint32_t>(submitted);
-        if (count || advance > INT32_MAX || submitted > UINT64_MAX - advance)
-            return false;
-        submitted += advance;
-        completed = submitted;
-        return true;
-    }
-
-    bool legacySequence(uint32_t threshold, uint64_t *sequence) const
-    {
-        const uint32_t behind = static_cast<uint32_t>(submitted) - threshold;
-        if (!sequence || behind > INT32_MAX || behind > submitted)
-            return false;
-        *sequence = submitted - behind;
         return true;
     }
 };

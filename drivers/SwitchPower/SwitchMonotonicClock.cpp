@@ -20,6 +20,7 @@
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 namespace {
 constexpr unsigned kRtcClock = 4;  // TEGRA210_CLK_RTC: CAR L bit 4
@@ -129,12 +130,10 @@ extern "C" bool switch_monotonic_clock_start(int64_t rtc_secs, uint64_t rtc_stam
     const uint64_t firstMach = mach_absolute_time();
     IOSimpleLockUnlockEnableInterrupt(lock, state);
     const uint64_t firstUsec = (static_cast<uint64_t>(initial.seconds) * 1000 + initial.millis) * 1000;
-    uint64_t machNsec = 0;
-    uint64_t sinceRtcNsec = 0;
-    absolutetime_to_nanoseconds(firstMach, &machNsec);
-    if (rtc_secs >= 0 && firstMach > rtc_stamp)
-        absolutetime_to_nanoseconds(firstMach - rtc_stamp, &sinceRtcNsec);
-    gBaseUsec = switch_monotonic_base_usec(rtc_secs, firstUsec, sinceRtcNsec / 1000, machNsec / 1000);
+    const uint64_t machUsec = switch_abs_to_us(firstMach);
+    const uint64_t sinceRtcUsec =
+        (rtc_secs >= 0 && firstMach > rtc_stamp) ? switch_abs_to_us(firstMach - rtc_stamp) : 0;
+    gBaseUsec = switch_monotonic_base_usec(rtc_secs, firstUsec, sinceRtcUsec, machUsec);
     gLatch = lock;
     __atomic_store_n(&gRtc, rtc, __ATOMIC_RELEASE);
 

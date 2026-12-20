@@ -18,6 +18,7 @@ void SwitchDisplayPort::beginCecRelease()
 {
     if (stage == Stage::ReleasingCec)
         return;
+    probePending = modePending = trainNextPending = irqPending = false;
     cecRestartPending = false;
     cecReleasePending = true;
     stepTimer->cancelTimeout();
@@ -28,6 +29,7 @@ void SwitchDisplayPort::beginCecRelease()
         auxRetrying = false;
     }
     stage = Stage::ReleasingCec;
+    wakeModeWaiters(true);
     cecTimer->setTimeoutMS(kCecReleaseTimeoutMs);
     scheduleAux();
 }

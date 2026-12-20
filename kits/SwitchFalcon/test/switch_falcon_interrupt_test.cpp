@@ -153,26 +153,6 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
     *reinterpret_cast<uint32_t *>(address) = value;
 }
 
-uint16_t switch_mmio_model_read16(uintptr_t address)
-{
-    return static_cast<uint16_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write16(uintptr_t address, uint16_t value)
-{
-    switch_mmio_model_write32(address, value);
-}
-
-uint8_t switch_mmio_model_read8(uintptr_t address)
-{
-    return static_cast<uint8_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write8(uintptr_t address, uint8_t value)
-{
-    switch_mmio_model_write32(address, value);
-}
-
 uintptr_t ml_io_map(uintptr_t phys_addr, uintptr_t)
 {
     return phys_addr;

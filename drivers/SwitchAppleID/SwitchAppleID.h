@@ -4,15 +4,8 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 
-enum SwitchAppleIDRole : unsigned {
-    kSwitchAppleIDRoleNone = 0,
-    kSwitchAppleIDRoleKeychain = 1u << 0,
-    kSwitchAppleIDRoleBagShim = 1u << 1,
-    kSwitchAppleIDRoleFairPlay = 1u << 2,
-};
-
-unsigned switch_appleid_roles_for_process(const char *progname);
 CFDictionaryRef switch_appleid_downgrade_keychain_attributes(CFDictionaryRef attributes);
+CFDictionaryRef switch_appleid_software_key_attributes(CFDictionaryRef attributes);
 NSArray *switch_appleid_absinthe_requests(void);
 BOOL switch_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeychainManager, NSError **error);
 BOOL switch_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class failingBagValueClass, NSError **error);

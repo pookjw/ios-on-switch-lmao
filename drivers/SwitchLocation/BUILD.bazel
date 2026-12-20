@@ -14,12 +14,17 @@ ios_binary(
     name = "SwitchLocation",
     srcs = ["SwitchLocation.mm"],
     out = "build/switch-location/libSwitchLocation.dylib",
-    hdrs = ["SwitchLocation.h"],
+    hdrs = [
+        "SwitchLocation.h",
+        "//kits/SwitchObjC:SwitchObjCABI.h",
+        "//kits/SwitchObjC:SwitchObjCHook.h",
+    ],
     copts = [
         "-O2",
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-I.",
         "-fobjc-arc",
         "-lc++",
         "-dynamiclib",

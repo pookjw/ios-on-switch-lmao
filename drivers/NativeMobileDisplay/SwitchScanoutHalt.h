@@ -21,7 +21,7 @@ bool beginWaitScanoutHalted(uint64_t &asked, uint64_t &deadline)
         return true;
     uint64_t period = vsyncInterval;
     if (!period)
-        nanoseconds_to_absolutetime(16666667ULL, &period);
+        period = switch_abs_from_ns(16666667ULL);
     asked = mach_absolute_time();
     deadline = asked + 2 * period;
     __atomic_store_n(&scanoutQuiescing, true, __ATOMIC_RELEASE);
@@ -32,20 +32,15 @@ bool beginWaitScanoutHalted(uint64_t &asked, uint64_t &deadline)
 // SC7, off the display work-loop gate: blocks until FRAME_END reports STOP active or deadline expires.
 bool waitScanoutHaltedOffGate(uint64_t deadline)
 {
-    using Self = decltype(this);
     IOWorkLoop *loop = getWorkLoop();
     const auto checkHalted = [&]() -> bool {
         bool done = false;
-        if (loop) {
-            loop->runAction(
-                [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
-                    *static_cast<bool *>(out) = static_cast<Self>(owner)->scanoutHalted();
-                    return kIOReturnSuccess;
-                },
-                this, &done);
-        } else {
+        if (loop)
+            switch_run_on_workloop(loop, this, [&] {
+                done = scanoutHalted();
+            });
+        else
             done = scanoutHalted();
-        }
         return done;
     };
     for (;;) {

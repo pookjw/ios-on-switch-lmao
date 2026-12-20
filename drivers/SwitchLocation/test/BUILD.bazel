@@ -41,4 +41,5 @@ host_test(
         "-framework",
         "Foundation",
     ],
+    deps = ["//kits/SwitchObjC:headers"],
 )

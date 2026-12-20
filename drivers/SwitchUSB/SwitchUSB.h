@@ -70,9 +70,9 @@ extern const unsigned long long switch_prelink_cut_null;
 
 // SwitchXUDC.cpp, from the role manager: USB2 pad 0 to or from the host.
 void switchxudc_set_host_owns_port(bool host);
-// Whether a host's VBUS is on the port (SwitchPDPolicy.h switch_pd_usb_device_vbus); the XUDC's VBUS override follows
-// it while it is on the bus.
-void switchxudc_set_vbus(bool present, bool lane_ready);
+// Whether a host's VBUS is on the port (SwitchPDPolicy.h switch_pd_usb_device_vbus); the XUDC's VBUS override and
+// IOUSBDeviceController's cable/power state follow it independently of UPHY SuperSpeed calibration.
+void switchxudc_set_vbus(bool present);
 
 #ifdef __cplusplus
 }

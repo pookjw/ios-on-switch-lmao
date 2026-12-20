@@ -32,6 +32,7 @@ extern "C" {
 #include "SwitchWLANNet.h"
 #include "SwitchWLANStation.h"
 #include "SwitchWLANUserClient.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "firmware/a3/awdl_fullmac_wire.h"
 #if DEVELOPMENT || DEBUG
 #include "SwitchWLANA3Diagnostic.h"
@@ -40,6 +41,7 @@ extern "C" {
 #include "awdl/awdl_apple80211.h"
 #include "awdl/awdl_bcm.h"
 #include "awdl/awdl_radio.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 #define SIOCSA80211 0x802869c8UL
 #define SIOCGA80211 0xc02869c9UL
@@ -215,17 +217,7 @@ IOLock *gRefuseLock;
 
 IOLock *refuseLock()
 {
-    IOLock *lock = __atomic_load_n(&gRefuseLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gRefuseLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return switch_lazy_lock(gRefuseLock);
 }
 
 void refuseOnce(const char *reason)
@@ -267,16 +259,9 @@ const uint8_t *airAddress(const uint8_t *address = gMac)
     return gCaps->self_mac;
 }
 
-uint64_t hostNs()
-{
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
-}
-
 uint64_t nowTsf()
 {
-    const uint64_t ns = hostNs();
+    const uint64_t ns = switch_now_ns();
     if (gCaps && gCaps->has_tsf_clock)
         return switch_awdl_radio_clock_valid(&gRadioClock, ns) ? awdl_tsf_clock_now(&gRadioClock.affine, ns) : 0;
     if (!gClock.valid)
@@ -284,14 +269,35 @@ uint64_t nowTsf()
     return awdl_tsf_clock_now(&gClock, ns);
 }
 
+void cancelArmedTimer()
+{
+    if (gArmedTimerHostNs != UINT64_MAX) {
+        gArmedTimerHostNs = UINT64_MAX;
+        swlan_awdl_cancel_timer();
+    }
+}
+
+void resetActivation(bool clearFullmacGen = false)
+{
+    gActivationCommitted = false;
+    gCommittedSinceNs = 0;
+    if (clearFullmacGen)
+        gFullmacGeneration = gFullmacAppliedGen = 0;
+}
+
+mbuf_t takeInputQueue()
+{
+    mbuf_t input = gInputHead;
+    gInputHead = gInputTail = nullptr;
+    gInputCount = 0;
+    return input;
+}
+
 void armTimer(uint64_t tsf)
 {
     const bool radioClock = gCaps && gCaps->has_tsf_clock;
-    if (radioClock && !switch_awdl_radio_clock_valid(&gRadioClock, hostNs())) {
-        if (gArmedTimerHostNs != UINT64_MAX) {
-            gArmedTimerHostNs = UINT64_MAX;
-            swlan_awdl_cancel_timer();
-        }
+    if (radioClock && !switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns())) {
+        cancelArmedTimer();
         return;
     }
     uint64_t host =
@@ -302,10 +308,7 @@ void armTimer(uint64_t tsf)
             host = clockDeadline;
     }
     if (host == UINT64_MAX) {
-        if (gArmedTimerHostNs != UINT64_MAX) {
-            gArmedTimerHostNs = UINT64_MAX;
-            swlan_awdl_cancel_timer();
-        }
+        cancelArmedTimer();
         return;
     }
     const bool fullmac = gCaps && gCaps->has_fullmac_awdl;
@@ -426,8 +429,7 @@ void stopSoftRx()
 void suspendRadio()
 {
     queueFullmac(SWITCH_A3_AWDL_OP_STOP);
-    gActivationCommitted = false;
-    gCommittedSinceNs = 0;
+    resetActivation();
     if (gFacade.core)
         switch_a80211_awdl_suspend(&gFacade);
     if (gCore)
@@ -486,7 +488,7 @@ void refreshRadio()
         }
         if (state.error && !radioPending(state.error)) {
             if (!gRadioError) {
-                if (gCommittedSinceNs && hostNs() - gCommittedSinceNs >= 10000000000ULL)
+                if (gCommittedSinceNs && switch_now_ns() - gCommittedSinceNs >= 10000000000ULL)
                     gRadioFaultStreak = 0;
                 ++gRadioFaultStreak;
             }
@@ -500,9 +502,7 @@ void refreshRadio()
             const uint32_t oldEpoch = gRadioClock.epoch;
             if (oldEpoch && state.clock.epoch != oldEpoch) {
                 if (gCaps->has_fullmac_awdl) {
-                    gActivationCommitted = false;
-                    gCommittedSinceNs = 0;
-                    gFullmacGeneration = gFullmacAppliedGen = 0;
+                    resetActivation(true);
                     switch_awdl_radio_clock_clear(&gRadioClock);
                 } else {
                     suspendRadio();
@@ -511,7 +511,7 @@ void refreshRadio()
                 }
             }
             switch_awdl_radio_clock_update(&gRadioClock, state.clock.tsf_us, state.clock.host_ns,
-                                           state.clock.uncertainty_ns, state.clock.epoch, hostNs());
+                                           state.clock.uncertainty_ns, state.clock.epoch, switch_now_ns());
         }
         const uint16_t oldInfra = radioInfraFreq();
         const uint16_t oldSocial = gRadioState.social_channels_valid ? gRadioState.social_channels : 0;
@@ -534,14 +534,12 @@ void refreshRadio()
             }
         }
     }
-    const bool clockValid = !gCaps->has_tsf_clock || switch_awdl_radio_clock_valid(&gRadioClock, hostNs());
+    const bool clockValid = !gCaps->has_tsf_clock || switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns());
     const bool resources = !gAddressChanging && !gRadioLost && !gRadioError && got && !state.error &&
                            state.generation && radioChannelsReady() &&
                            (!gCaps->requires_radio_ready || (gRxStarted && state.ready && state.applied_generation));
     if (!resources || !awdl_core_running(gCore)) {
-        gActivationCommitted = false;
-        gCommittedSinceNs = 0;
-        gFullmacGeneration = gFullmacAppliedGen = 0;
+        resetActivation(true);
     } else if (clockValid) {
         const bool resync = !gActivationCommitted || gFullmacGeneration != state.generation ||
                             gFullmacAppliedGen != state.applied_generation;
@@ -551,7 +549,7 @@ void refreshRadio()
             queueFullmac(SWITCH_A3_AWDL_OP_CONFIGURE);
         }
         if (!gActivationCommitted)
-            gCommittedSinceNs = hostNs();
+            gCommittedSinceNs = switch_now_ns();
         gActivationCommitted = true;
     }
     switch_awdl_core_radio_ready(gCore, resources && clockValid);
@@ -573,13 +571,12 @@ void rearm(bool refreshed)
         refreshRadio();
     if (gCore && awdl_core_running(gCore)) {
         const bool radioClock = gCaps && gCaps->has_tsf_clock;
-        if (radioClock && gFacade.enabled && switch_awdl_radio_clock_try_renew(&gRadioClock, hostNs()))
+        if (radioClock && gFacade.enabled && switch_awdl_radio_clock_try_renew(&gRadioClock, switch_now_ns()))
             requestClock();
         const uint64_t now = nowTsf();
         armTimer(!now && radioClock ? UINT64_MAX : awdl_core_timer(gCore, now));
-    } else if (gArmedTimerHostNs != UINT64_MAX) {
-        gArmedTimerHostNs = UINT64_MAX;
-        swlan_awdl_cancel_timer();
+    } else {
+        cancelArmedTimer();
     }
     updateFullmacDataReady();
     switch_a80211_awdl_refresh(&gFacade);
@@ -695,7 +692,7 @@ void hostSchedule(void *, const struct awdl_chan seq[AWDL_SEQ_SLOTS], uint64_t a
 
 void retryPeerPresence()
 {
-    if (gRetryPresenceAfter && hostNs() >= gRetryPresenceAfter) {
+    if (gRetryPresenceAfter && switch_now_ns() >= gRetryPresenceAfter) {
         gRetryPresenceAfter = 0;
         schedulePeerWork();
     }
@@ -856,7 +853,7 @@ void finishRestore()
     refreshRadio();
     if (!gAddressChanging && !gRadioLost && !gRadioError && gFacade.enabled && gRadioOpen == 1) {
         if (!radioChannelsReady() ||
-            (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, hostNs()))) {
+            (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns()))) {
             requestClock();
         } else {
             gRestorePending = false;
@@ -1018,9 +1015,7 @@ void drain()
     ifnet_t ifp = nullptr;
     bool retained = false;
     radioLocked([&] {
-        input = gInputHead;
-        gInputHead = gInputTail = nullptr;
-        gInputCount = 0;
+        input = takeInputQueue();
         ifp = gIf;
         retained = input && ifp && !ifnet_reference(ifp);
     });
@@ -1132,7 +1127,7 @@ void deferredPeerWork()
             }
         }
         if (failed)
-            gRetryPresenceAfter = hostNs() + 1000000000ULL;
+            gRetryPresenceAfter = switch_now_ns() + 1000000000ULL;
         else if (gPeerWork)
             needMore = true;
         else
@@ -1148,7 +1143,7 @@ bool statsLine()
 {
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     static uint64_t last;
-    const uint64_t ns = hostNs();
+    const uint64_t ns = switch_now_ns();
     if (ns - last < 60000000000ULL || !gCore)
         return false;
     last = ns;
@@ -1208,17 +1203,15 @@ void radioRx(void *, const uint8_t *frame, size_t length, const struct swlan_rx_
         length -= 4;
     }
     const bool stamped = gCaps && gCaps->has_tsf_clock;
-    const bool fastAdmitted = stamped && gActivationCommitted && gRxStarted && gRadioState.ready && meta && meta->tsf &&
-                              meta->generation == gRadioState.generation &&
-                              meta->clock_epoch == gRadioState.clock.epoch &&
-                              meta->applied_generation == gRadioState.applied_generation;
+    auto stampedReady = [&]() {
+        return gActivationCommitted && gRxStarted && gRadioState.ready && meta && meta->tsf &&
+               meta->generation == gRadioState.generation && meta->clock_epoch == gRadioState.clock.epoch &&
+               meta->applied_generation == gRadioState.applied_generation;
+    };
+    const bool fastAdmitted = stamped && stampedReady();
     if (!fastAdmitted)
         refreshRadio();
-    const bool admitted = fastAdmitted || (stamped ? gActivationCommitted && gRxStarted && gRadioState.ready && meta &&
-                                                         meta->tsf && meta->generation == gRadioState.generation &&
-                                                         meta->clock_epoch == gRadioState.clock.epoch &&
-                                                         meta->applied_generation == gRadioState.applied_generation
-                                                   : gCore && switch_awdl_core_ready(gCore));
+    const bool admitted = fastAdmitted || (stamped ? stampedReady() : gCore && switch_awdl_core_ready(gCore));
     if (gCore && admitted) {
         const bool action = length >= 24 && (frame[0] & 0xfc) == 0xd0;
         const uint32_t parsed = action ? awdl_core_stats(gCore)->af_rx : 0;
@@ -1415,7 +1408,7 @@ int opStart(void *)
     if (gRadioError)
         return gRadioError < 0 ? -gRadioError : gRadioError;
     if (!radioChannelsReady() ||
-        (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, hostNs()))) {
+        (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns()))) {
         gRestorePending = true;
         requestClock();
         return EINPROGRESS;
@@ -1472,16 +1465,12 @@ int opActive(void *)
 
 void opStop(void *)
 {
-    gActivationCommitted = false;
-    gCommittedSinceNs = 0;
+    resetActivation();
     gRestorePending = false;
     gRadioError = 0;
     gRadioFaultStreak = 0;
     queueFullmac(SWITCH_A3_AWDL_OP_STOP);
-    if (gArmedTimerHostNs != UINT64_MAX) {
-        gArmedTimerHostNs = UINT64_MAX;
-        swlan_awdl_cancel_timer();
-    }
+    cancelArmedTimer();
     stopSoftRx();
     markAwdlTxPurge(gIf);
     updateFullmacDataReady();
@@ -1622,19 +1611,22 @@ void finishBatchTx(ifnet_t ifp, AwdlIfTxState *tx, const BatchTxCtx &c, unsigned
     }
 }
 
-void ifStart(ifnet_t ifp)
+void freeHeld(AwdlIfTxState *tx)
 {
-    auto *tx = static_cast<AwdlIfTxState *>(ifnet_softc(ifp));
-    if (tx && __atomic_exchange_n(&tx->purge, false, __ATOMIC_ACQ_REL) && tx->held) {
+    if (tx && tx->held) {
         mbuf_freem_list(tx->held);
         tx->held = nullptr;
     }
+}
+
+void ifStart(ifnet_t ifp)
+{
+    auto *tx = static_cast<AwdlIfTxState *>(ifnet_softc(ifp));
+    if (tx && __atomic_exchange_n(&tx->purge, false, __ATOMIC_ACQ_REL))
+        freeHeld(tx);
     if (__atomic_load_n(&gHasFullmacData, __ATOMIC_ACQUIRE)) {
         if (ifp != __atomic_load_n(&gIf, __ATOMIC_ACQUIRE)) {
-            if (tx && tx->held) {
-                mbuf_freem_list(tx->held);
-                tx->held = nullptr;
-            }
+            freeHeld(tx);
             return;
         }
         if (!__atomic_load_n(&gFullmacDataReady, __ATOMIC_ACQUIRE)) {
@@ -1646,8 +1638,7 @@ void ifStart(ifnet_t ifp)
                         ++heldErrs;
                     }
                     ifnet_stat_increment_out(ifp, 0, 0, heldErrs);
-                    mbuf_freem_list(tx->held);
-                    tx->held = nullptr;
+                    freeHeld(tx);
                 }
                 mbuf_t m = nullptr;
                 unsigned purged = 0;
@@ -1829,9 +1820,7 @@ errno_t changeAddress(ifnet_t ifp, const uint8_t *mac)
                         switch_awdl_core_radio_ready(gCore, 0);
                         awdl_core_set_addr(gCore, airAddress(mac));
                     }
-                    oldInput = gInputHead;
-                    gInputHead = gInputTail = nullptr;
-                    gInputCount = 0;
+                    oldInput = takeInputQueue();
                     updateFullmacDataReady();
                     switch_a80211_awdl_refresh(&gFacade);
                 }
@@ -2018,14 +2007,14 @@ void publishService()
         return;
     }
 #endif
-    if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(unit), 32)) {
-        s->setProperty("IOInterfaceUnit", n);
-        n->release();
-    }
-    if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) {
-        s->setProperty("IOInterfaceType", n);
-        n->release();
-    }
+    auto setU32 = [&](const char *key, uint32_t value) {
+        if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(value), 32)) {
+            s->setProperty(key, n);
+            n->release();
+        }
+    };
+    setU32("IOInterfaceUnit", unit);
+    setU32("IOInterfaceType", IFT_ETHER);
     if (OSData *macData = OSData::withBytes(mac, 6)) {
         s->setProperty("IOMACAddress", macData);
         macData->release();
@@ -2058,6 +2047,50 @@ void publishService()
     s->release();
 }
 
+bool attachAwdlIfnet(struct ifnet_init_eparams &p, const char *logName, uint32_t mtu, uint16_t ifFlags,
+                     uint64_t baudrate, const uint8_t *lladdr, ifnet_t &outIfp)
+{
+    p.ver = IFNET_INIT_CURRENT_VERSION;
+    p.len = sizeof p;
+    p.name = "awdl";
+    p.family = IFNET_FAMILY_ETHERNET;
+    p.subfamily = IFNET_SUBFAMILY_WIFI;
+    p.type = IFT_ETHER;
+    p.demux = ether_demux;
+    p.add_proto = ether_add_proto;
+    p.del_proto = ether_del_proto;
+    p.check_multi = ether_check_multi;
+    p.framer = ether_frameout;
+    p.event = ifEventStub;
+    p.detach = ifDetached;
+    static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    p.broadcast_addr = bcast;
+    p.broadcast_len = 6;
+    ifnet_t ifp = nullptr;
+    errno_t e = ifnet_allocate_extended(&p, &ifp);
+    if (e || !ifp) {
+        IOLog("SwitchWLAN: AWDL: %s allocation failed (%d)\n", logName, e);
+        return false;
+    }
+    ifnet_set_mtu(ifp, mtu);
+    ifnet_set_flags(ifp, ifFlags, 0xffff);
+    if (baudrate)
+        ifnet_set_baudrate(ifp, baudrate);
+    ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
+    ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
+    ifnet_set_eflags(ifp, IFEF_AWDL, IFEF_AWDL);
+    e = ifnet_attach(ifp, nullptr);
+    if (e) {
+        IOLog("SwitchWLAN: AWDL: %s attach failed (%d)\n", logName, e);
+        ifnet_release(ifp);
+        return false;
+    }
+    ifnet_set_lladdr(ifp, lladdr, 6);
+    bpf_attach(ifp, DLT_EN10MB, ETHER_HDR_LEN, nullptr, nullptr);
+    outIfp = ifp;
+    return true;
+}
+
 void createInterface()
 {
     unsigned unit = 0;
@@ -2079,56 +2112,21 @@ void createInterface()
         return;
     }
     struct ifnet_init_eparams p = {};
-    p.ver = IFNET_INIT_CURRENT_VERSION;
-    p.len = sizeof p;
     p.flags = IFNET_INIT_NX_NOAUTO;
-    p.name = "awdl";
     p.unit = unit;
-    p.family = IFNET_FAMILY_ETHERNET;
-    p.subfamily = IFNET_SUBFAMILY_WIFI;
-    p.type = IFT_ETHER;
     p.sndq_maxlen = 256;
     p.start = ifStart;
-    p.demux = ether_demux;
-    p.add_proto = ether_add_proto;
-    p.del_proto = ether_del_proto;
-    p.check_multi = ether_check_multi;
-    p.framer = ether_frameout;
     p.ioctl = ifIoctl;
-    p.event = ifEventStub;
-    p.detach = ifDetached;
     p.softc = txState;
-    static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-    p.broadcast_addr = bcast;
-    p.broadcast_len = 6;
     ifnet_t ifp = nullptr;
-    errno_t e = ifnet_allocate_extended(&p, &ifp);
-    if (e || !ifp) {
-        IOFree(txState, sizeof(*txState));
-        IOLog("SwitchWLAN: AWDL: %s allocation failed (%d)\n", name, e);
-        radioLocked([&] {
-            gCreating = false;
-        });
-        return;
-    }
-    ifnet_set_mtu(ifp, soft ? 1500 : SWITCH_AWDL_MTU);
-    ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
-    ifnet_set_baudrate(ifp, 300000000ULL);
-    ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
-    ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-    ifnet_set_eflags(ifp, IFEF_AWDL, IFEF_AWDL);
-    e = ifnet_attach(ifp, nullptr);
-    if (e) {
-        IOLog("SwitchWLAN: AWDL: %s attach failed (%d)\n", name, e);
-        ifnet_release(ifp);
+    if (!attachAwdlIfnet(p, name, soft ? 1500u : SWITCH_AWDL_MTU, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST,
+                         300000000ULL, mac, ifp)) {
         IOFree(txState, sizeof(*txState));
         radioLocked([&] {
             gCreating = false;
         });
         return;
     }
-    ifnet_set_lladdr(ifp, mac, 6);
-    bpf_attach(ifp, DLT_EN10MB, ETHER_HDR_LEN, nullptr, nullptr);
     ifnet_set_flags(ifp, IFF_RUNNING, IFF_RUNNING);
     radioLocked([&] {
         __atomic_store_n(&gIf, ifp, __ATOMIC_RELEASE);
@@ -2181,45 +2179,12 @@ void createDownInterface()
         return;
     }
     struct ifnet_init_eparams p = {};
-    p.ver = IFNET_INIT_CURRENT_VERSION;
-    p.len = sizeof p;
     p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
-    p.name = "awdl";
-    p.unit = 0;
-    p.family = IFNET_FAMILY_ETHERNET;
-    p.subfamily = IFNET_SUBFAMILY_WIFI;
-    p.type = IFT_ETHER;
     p.output = downOutput;
-    p.demux = ether_demux;
-    p.add_proto = ether_add_proto;
-    p.del_proto = ether_del_proto;
-    p.check_multi = ether_check_multi;
-    p.framer = ether_frameout;
     p.ioctl = downIoctl;
-    p.event = ifEventStub;
-    p.detach = ifDetached;
-    static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-    p.broadcast_addr = bcast;
-    p.broadcast_len = 6;
     ifnet_t ifp = nullptr;
-    e = ifnet_allocate_extended(&p, &ifp);
-    if (e || !ifp) {
-        IOLog("SwitchWLAN: AWDL: awdl0 allocation failed (%d)\n", e);
+    if (!attachAwdlIfnet(p, "awdl0", d.mtu, d.if_flags, 0, d.lladdr, ifp))
         return;
-    }
-    ifnet_set_mtu(ifp, d.mtu);
-    ifnet_set_flags(ifp, d.if_flags, 0xffff);
-    ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
-    ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-    ifnet_set_eflags(ifp, IFEF_AWDL, IFEF_AWDL);
-    e = ifnet_attach(ifp, nullptr);
-    if (e) {
-        IOLog("SwitchWLAN: AWDL: awdl0 attach failed (%d)\n", e);
-        ifnet_release(ifp);
-        return;
-    }
-    ifnet_set_lladdr(ifp, d.lladdr, 6);
-    bpf_attach(ifp, DLT_EN10MB, ETHER_HDR_LEN, nullptr, nullptr);
     IOLog("SwitchWLAN: AWDL: awdl0 present and down (%02x:%02x:%02x:%02x:%02x:%02x): this radio cannot run AWDL\n",
           d.lladdr[0], d.lladdr[1], d.lladdr[2], d.lladdr[3], d.lladdr[4], d.lladdr[5]);
 }
@@ -2491,9 +2456,7 @@ extern "C" int switch_wlan_awdl_vif_delete(const void *payload, size_t length)
             clearPeerInput(slot);
             slot.presence = {};
         }
-        oldInput = gInputHead;
-        gInputHead = gInputTail = nullptr;
-        gInputCount = 0;
+        oldInput = takeInputQueue();
         gPeerWork = false;
         gRetryPresenceAfter = 0;
         s = gService;

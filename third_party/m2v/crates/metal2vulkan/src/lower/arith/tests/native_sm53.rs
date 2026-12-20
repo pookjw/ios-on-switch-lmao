@@ -573,17 +573,23 @@ fn native_sm53_conversion_serializes_explicit_nearest_even() {
         let words = crate::spirv::serialize::serialize(module).unwrap().words;
         let mut at = 5;
         let mut rounding = 0;
+        let mut fadd = 0;
         while at < words.len() {
             let count = (words[at] >> 16) as usize;
-            if words[at] & 0xffff == crate::spv::Op::Decorate as u32
+            let op = words[at] & 0xffff;
+            if op == crate::spv::Op::Decorate as u32
                 && words[at + 2] == crate::spv::Decoration::FPRoundingMode as u32
             {
                 assert_eq!(words[at + 3], crate::spv::FPRoundingMode::RTE as u32);
                 rounding += 1;
             }
+            if op == crate::spv::Op::FAdd as u32 {
+                fadd += 1;
+            }
             at += count;
         }
         assert_eq!(rounding, usize::from(native));
+        assert_eq!(fadd, usize::from(!native));
     }
 }
 

@@ -2,8 +2,10 @@
 // SwitchAudio: kernel half of the Switch's iPadOS audio service (SwitchAudioAbi.h).
 // Drives the Tegra210 APE pipeline (ADMAIF1 -> MIXER1 -> SFC1 -> MVC1 -> OPE1 -> I2S1 -> RT5639; capture
 // I2S1 -> [SFC2] -> ADMAIF1) with runtime APE power-gating, or a timer-driven null backend under switch-no-audio.
+#include "SwitchAudio.h"
 #include "SwitchAudioDriver.h"
 #include "../SwitchDisplayPort/SwitchDisplayPort.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 
 using namespace switch_audio_hw;
 
@@ -51,6 +53,11 @@ void removeSources(IOWorkLoop *workLoop, IOEventSource *const *sources, size_t c
 
 static SwitchAudio *gAudio;
 static SwitchAudioSink gDisplaySink;
+
+SwitchAudio *SwitchAudio::activeInstance()
+{
+    return __atomic_load_n(&gAudio, __ATOMIC_ACQUIRE);
+}
 
 // CoreAudio reads a 24 MHz host-clock constant from a read-only dyld shared cache page; rewrite it once to this
 // board's timer frequency (19.2 MHz) and keep the page wired in hostClockWire so VM reclaim cannot evict and reset it.
@@ -143,6 +150,7 @@ IOReturn SwitchAudio::shutdownGated(OSObject *owner, void *releaseOut, void *, v
 {
     auto *const self = static_cast<SwitchAudio *>(owner);
     const HwTransitionGuard guard(self);
+    self->asleep = true;
     if (self->control->state || self->ahubDraining || self->ahubActive) {
         self->ahubDraining = false;
         self->tegraStop();
@@ -167,52 +175,100 @@ IOReturn SwitchAudio::powerMessage(void *target, void *, UInt32 type, IOService 
     return kIOReturnSuccess;
 }
 
+bool SwitchAudio::realizeWakeLocked()
+{
+    const auto cur = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    if (cur == SwitchAudioPowerState::kShuttingDown)
+        return false;
+    if (cur == SwitchAudioPowerState::kAwake)
+        return true;
+    apeGate.resume();
+    __atomic_store_n(&powerState, static_cast<uint8_t>(SwitchAudioPowerState::kAwake), __ATOMIC_RELEASE);
+    ApeHold resumeHold(this);
+    const bool lost = __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE);
+    const bool apeReady = !lost && resumeHold.acquire();
+    if (!lost && !apeReady) {
+        IOLog("SwitchAudio: APE partition did not power on after sleep (PMC PWRGATE_STATUS %#x CLAMP %#x); audio "
+              "off\n",
+              switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(CLAMP_STATUS));
+    }
+    SleepArgs args = {false, apeReady, false, false};
+    gate->runAction(&SwitchAudio::sleepGated, &args);
+    if (args.takeStreamHold)
+        resumeHold.detach();
+    codecGate->runAction(&SwitchAudio::codecSleepGated, nullptr);
+    return apeReady;
+}
+
 void SwitchAudio::systemShutdown()
 {
-    if (displayGate)
-        displayGate->runAction(&SwitchAudio::displaySleepGated, this);
+    displayShutdown();
     if (!tegra)
         return;
     const LockGuard lock(requestLock);
-    codecStep(kCodecMute);
+    const auto prev = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    if (prev == SwitchAudioPowerState::kShuttingDown)
+        return;
+    __atomic_store_n(&powerState, static_cast<uint8_t>(SwitchAudioPowerState::kShuttingDown), __ATOMIC_RELEASE);
+    if (prev == SwitchAudioPowerState::kAwake)
+        codecStep(kCodecMute);
     bool releaseStreamHold = false;
     gate->runAction(&SwitchAudio::shutdownGated, &releaseStreamHold);
     if (releaseStreamHold)
         releaseApe();
     codecGate->runAction(&SwitchAudio::codecShutdownGated);
+    apeGate.drainAndSuspend();
 }
 
-void SwitchAudio::systemSleep(bool entering)
+void SwitchAudio::systemSuspend()
 {
-    if (displayGate)
-        displayGate->runAction(&SwitchAudio::displaySleepGated, entering ? this : nullptr);
+    displaySuspend();
     if (!tegra)
         return;
     const LockGuard lock(requestLock);
-    if (entering) {
-        codecStep(kCodecMute);
-        SleepArgs args = {true, false, false, false};
-        gate->runAction(&SwitchAudio::sleepGated, &args);
-        if (args.releaseStreamHold)
-            releaseApe();
-        codecGate->runAction(&SwitchAudio::codecSleepGated, reinterpret_cast<void *>(1));
+    const auto prev = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    if (prev == SwitchAudioPowerState::kShuttingDown || prev == SwitchAudioPowerState::kAsleep)
+        return;
+    __atomic_store_n(&powerState, static_cast<uint8_t>(SwitchAudioPowerState::kAsleep), __ATOMIC_RELEASE);
+    if (prev == SwitchAudioPowerState::kDarkDeferred) {
         apeGate.drainAndSuspend();
-    } else {
-        apeGate.resume();
-        ApeHold resumeHold(this);
-        const bool lost = __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE);
-        const bool apeReady = !lost && resumeHold.acquire();
-        if (!lost && !apeReady) {
-            IOLog("SwitchAudio: APE partition did not power on after sleep (PMC PWRGATE_STATUS %#x CLAMP %#x); audio "
-                  "off\n",
-                  switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(CLAMP_STATUS));
-        }
-        SleepArgs args = {false, apeReady, false, false};
-        gate->runAction(&SwitchAudio::sleepGated, &args);
-        if (args.takeStreamHold)
-            resumeHold.detach();
-        codecGate->runAction(&SwitchAudio::codecSleepGated, nullptr);
+        return;
     }
+    codecStep(kCodecMute);
+    SleepArgs args = {true, false, false, false};
+    gate->runAction(&SwitchAudio::sleepGated, &args);
+    if (args.releaseStreamHold)
+        releaseApe();
+    codecGate->runAction(&SwitchAudio::codecSleepGated, reinterpret_cast<void *>(1));
+    apeGate.drainAndSuspend();
+}
+
+void SwitchAudio::systemResume(bool darkWake)
+{
+    if (!darkWake)
+        displayResume();
+    if (!tegra)
+        return;
+    const auto initial = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    if (initial == SwitchAudioPowerState::kShuttingDown)
+        return;
+    if (!darkWake && initial != SwitchAudioPowerState::kAwake)
+        apeGate.resume();
+    const LockGuard lock(requestLock);
+    const auto cur = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    if (cur == SwitchAudioPowerState::kShuttingDown) {
+        if (!darkWake)
+            apeGate.drainAndSuspend();
+        return;
+    }
+    const bool hasStream = __atomic_load_n(&control->state, __ATOMIC_ACQUIRE) != 0u;
+    const SwitchAudioResumeAction action = switch_audio_resume_action(cur, darkWake, hasStream);
+    if (action == SwitchAudioResumeAction::kDeferDark) {
+        __atomic_store_n(&powerState, static_cast<uint8_t>(SwitchAudioPowerState::kDarkDeferred), __ATOMIC_RELEASE);
+        return;
+    }
+    if (action == SwitchAudioResumeAction::kRealizeWake)
+        (void)realizeWakeLocked();
 }
 
 bool SwitchAudio::initLocksAndRings()
@@ -252,8 +308,7 @@ bool SwitchAudio::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    uint32_t off = 0;
-    tegra = PE_parse_boot_argn("switch-no-audio", &off, sizeof(off)) == 0 || off == 0u;
+    tegra = !switch_boot_flag("switch-no-audio");
     if (tegra)
         SwitchRT5639::enablePower();
     __atomic_store_n(&tegraCapture, tegra, __ATOMIC_RELEASE);
@@ -764,12 +819,23 @@ extern "C" int switch_audio_publish(void)
 
 extern "C" void switch_audio_suspend(void)
 {
-    if (SwitchAudio *const audio = __atomic_load_n(&gAudio, __ATOMIC_ACQUIRE))
-        audio->systemSleep(true);
+    if (SwitchAudio *const audio = SwitchAudio::activeInstance())
+        audio->systemSuspend();
+}
+
+extern "C" void switch_audio_resume_mode(bool darkWake)
+{
+    if (SwitchAudio *const audio = SwitchAudio::activeInstance())
+        audio->systemResume(darkWake);
 }
 
 extern "C" void switch_audio_resume(void)
 {
-    if (SwitchAudio *const audio = __atomic_load_n(&gAudio, __ATOMIC_ACQUIRE))
-        audio->systemSleep(false);
+    switch_audio_resume_mode(false);
+}
+
+extern "C" void switch_audio_shutdown(void)
+{
+    if (SwitchAudio *const audio = SwitchAudio::activeInstance())
+        audio->systemShutdown();
 }

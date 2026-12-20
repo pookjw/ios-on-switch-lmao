@@ -15,11 +15,13 @@ exports_files([
 py_binary(
     name = "payload_header",
     srcs = ["payload_header.py"],
+    deps = ["//kits/SwitchElfPayload:elf_payload"],
 )
 
 py_library(
     name = "payload_header_lib",
     srcs = ["payload_header.py"],
+    deps = ["//kits/SwitchElfPayload:elf_payload"],
 )
 
 _ISLAND_SRCS = [

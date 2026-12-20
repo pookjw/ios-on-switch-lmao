@@ -318,26 +318,23 @@ bool Msgbuf::attach(Chip *chip, EventHandler events, FrameHandler frames, void *
         return false;
     reclaimReturnedRx();
     areaUsed_ = 0;
+    auto zeroClean = [](void *p, size_t len) {
+        bzero(p, len);
+        switch_dcache_clean_invalidate(p, len);
+    };
     if (firstAttach || !rxCount_) {
-        bzero(area_, layout_.length);
-        switch_dcache_clean_invalidate(area_, layout_.length);
+        zeroClean(area_, layout_.length);
     } else {
         // Preserve any RX cluster buffers still referenced by XNU mbufs across a chip recovery.
-        if (rxBase_) {
-            bzero(area_, rxBase_);
-            switch_dcache_clean_invalidate(area_, rxBase_);
-        }
+        if (rxBase_)
+            zeroClean(area_, rxBase_);
         const uint32_t rxEnd = rxBase_ + static_cast<uint32_t>(rxCount_) * kRxBufferSize;
         for (unsigned id = 0; id < rxCount_; ++id) {
-            if (!rxInStack_[id]) {
-                bzero(rxVa(id), kRxBufferSize);
-                switch_dcache_clean_invalidate(rxVa(id), kRxBufferSize);
-            }
+            if (!rxInStack_[id])
+                zeroClean(rxVa(id), kRxBufferSize);
         }
-        if (rxEnd < layout_.length) {
-            bzero(area_ + rxEnd, layout_.length - rxEnd);
-            switch_dcache_clean_invalidate(area_ + rxEnd, layout_.length - rxEnd);
-        }
+        if (rxEnd < layout_.length)
+            zeroClean(area_ + rxEnd, layout_.length - rxEnd);
     }
     flow_ = FLOW_CLOSED;
     flowStatus_ = 0;
@@ -351,7 +348,6 @@ bool Msgbuf::attach(Chip *chip, EventHandler events, FrameHandler frames, void *
     ioctlOutLength_ = 0;
     dsState_ = DS_AWAKE;
     awdlRings_ = 0;
-    awdlRefused_ = 0;
     for (auto &f : awdl_)
         f = {};
     txWanted_ = false;
@@ -492,7 +488,8 @@ void Msgbuf::enableInterrupts()
 
 void Msgbuf::disableInterrupts()
 {
-    chip_->write(pcie2_ + kMailboxMask, 0);
+    if (chip_ && pcie2_)
+        chip_->write(pcie2_ + kMailboxMask, 0);
 }
 
 void Msgbuf::rearmInterrupts()
@@ -525,9 +522,6 @@ void Msgbuf::wakeDongle()
         return;
     chip_->write(pcie2_ + kH2DMailbox1, 1);
     dsState_ = DS_AWAKE;
-#if SWITCH_WLAN_MSGBUF_STATS
-    ++dsWakes_;
-#endif
 }
 
 bool Msgbuf::informD3()
@@ -560,6 +554,14 @@ void Msgbuf::returnRxBuffer(uint32_t id)
     __atomic_fetch_or(&rxReturnedMask_[id >> 6], 1ULL << (id & 63), __ATOMIC_RELEASE);
 }
 
+void Msgbuf::pushFreeRx(uint16_t id)
+{
+    if (rxFreeCount_ < kAreaLarge.rxBuffers) {
+        rxFree_[(rxFreeHead_ + rxFreeCount_) % kAreaLarge.rxBuffers] = id;
+        ++rxFreeCount_;
+    }
+}
+
 void Msgbuf::reclaimReturnedRx()
 {
     if (!rxSlots_)
@@ -581,11 +583,7 @@ void Msgbuf::reclaimReturnedRx()
                 const uint32_t aligned = (dirtyBytes + SWITCH_DCACHE_LINE - 1u) & ~(SWITCH_DCACHE_LINE - 1u);
                 switch_dcache_invalidate_lines(rxVa(id), aligned < kRxBufferSize ? aligned : kRxBufferSize);
                 reclaimed = true;
-                if (rxFreeCount_ < kAreaLarge.rxBuffers) {
-                    const unsigned tail = (rxFreeHead_ + rxFreeCount_) % kAreaLarge.rxBuffers;
-                    rxFree_[tail] = static_cast<uint16_t>(id);
-                    ++rxFreeCount_;
-                }
+                pushFreeRx(static_cast<uint16_t>(id));
             }
         }
     }
@@ -754,7 +752,7 @@ bool Msgbuf::next(unsigned ring, uint8_t *item)
         if (!p[0]) {
             const uint64_t now = mach_absolute_time();
             if (!r.stallDeadline) {
-                clock_interval_to_deadline(kLandingSpinUs, NSEC_PER_USEC, &r.stallDeadline);
+                r.stallDeadline = switch_deadline_us(kLandingSpinUs);
             } else if (now >= r.stallDeadline) {
                 if (chip_->liveFlags() == 0xFFFFFFFFu) {
                     busLost_ = true;
@@ -862,10 +860,9 @@ void Msgbuf::drain()
                 }
                 const uint8_t *frame = control_[id].va + dataOffset_;
                 switch_dcache_clean_invalidate(frame, length);
-                if (length >= kEventData && ((static_cast<unsigned>(frame[12]) << 8) | frame[13]) == kEthPLinkCtl &&
-                    events_) {
+                if (length >= kEventData && switch_be16(frame + 12) == kEthPLinkCtl && events_) {
                     Event e;
-                    e.flags = (static_cast<uint32_t>(frame[kEventMsg + 2]) << 8) | frame[kEventMsg + 3];
+                    e.flags = switch_be16(frame + kEventMsg + 2);
                     e.type = be32(frame + kEventMsg + 4);
                     e.status = be32(frame + kEventMsg + 8);
                     e.reason = be32(frame + kEventMsg + 12);
@@ -975,21 +972,13 @@ void Msgbuf::drain()
                 rxLoanBytes_[a.id] = static_cast<uint16_t>(loanBytes);
                 loaned = rxLoan_(context_, rxVa(a.id), a.offset, a.length, loanBytes, a.id, a.ifidx, a.kind,
                                  &Msgbuf::rxReleaseThunk, this);
-                if (loaned) {
-#if SWITCH_WLAN_MSGBUF_STATS
-                    ++rxLoaned_;
-#endif
-                } else {
+                if (!loaned) {
                     rxInStack_[a.id] = 0;
                     rxLoanBytes_[a.id] = 0;
                 }
             }
-            if (!loaned && frames_ && a.length >= kEthHeader) {
+            if (!loaned && frames_ && a.length >= kEthHeader)
                 frames_(context_, rxVa(a.id) + a.offset, a.length, a.ifidx, a.kind);
-#if SWITCH_WLAN_MSGBUF_STATS
-                ++rxCopied_;
-#endif
-            }
             if (loaned) {
                 const uint16_t spare = rxFree_[rxFreeHead_];
                 if (postRx(spare)) {
@@ -1003,10 +992,8 @@ void Msgbuf::drain()
 #if SWITCH_WLAN_MSGBUF_STATS
                 ++data_.rxReposted;
 #endif
-            } else if (rxFreeCount_ < kAreaLarge.rxBuffers) {
-                const unsigned tail = (rxFreeHead_ + rxFreeCount_) % kAreaLarge.rxBuffers;
-                rxFree_[tail] = static_cast<uint16_t>(a.id);
-                ++rxFreeCount_;
+            } else {
+                pushFreeRx(static_cast<uint16_t>(a.id));
             }
         }
         if (busLost_)
@@ -1035,6 +1022,8 @@ void Msgbuf::drain()
 
 void Msgbuf::drainPending()
 {
+    if (dsState_ == DS_D3_ACKED)
+        return;
     drain();
 }
 
@@ -1062,14 +1051,16 @@ uint32_t Msgbuf::service(bool *halted, bool rearm, MsiAckHandler ackMsi, void *a
             tcm.w32(dtohMailbox_, 0);
         if (data & kD2HDevD3Ack)
             dsState_ = DS_D3_ACKED;
-        if (data & kD2HDevDsExitNote) {
+        if (data & kD2HDevDsExitNote)
             dsState_ = DS_AWAKE;
-#if SWITCH_WLAN_MSGBUF_STATS
-            ++dsExits_;
-#endif
-        }
         if (data & kD2HFwHalt)
             *halted = true;
+    }
+    // After D3_ACK the dongle stops serving rings; draining would repost RX buffers and ring an H2D doorbell that wakes it.
+    if (dsState_ == DS_D3_ACKED) {
+        landingPending_ = false;
+        lastDrainFrames_ = 0;
+        return status;
     }
     /* Runtime deep-sleep requests are not granted: ring indices live in TCM, and waking without waiting for
      * DS_EXIT_NOTE stalls or races PCIe accesses. D3/D0 handshakes remain active for system suspend. */
@@ -1123,31 +1114,50 @@ bool Msgbuf::ioctlSubmit(uint32_t cmd, uint8_t ifidx, const uint8_t *data, size_
     return true;
 }
 
+bool Msgbuf::submitFlowCreate(Ring &ring, uint16_t ringId, uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6])
+{
+    uint8_t *p = reserve(CONTROL_SUBMIT);
+    if (!p)
+        return false;
+    ring.pos = ring.seen = ring.told = 0;
+    chip_->tcm().w16(ring.wIndex, 0);
+    bzero(ring.va, static_cast<size_t>(ring.items) * ring.size);
+    switch_dcache_clean_invalidate(ring.va, static_cast<size_t>(ring.items) * ring.size);
+    p[0] = MSG_FLOW_RING_CREATE;
+    p[1] = ifidx;
+    memcpy(p + 8, da, 6);
+    memcpy(p + 14, sa, 6);
+    put16(p + 22, ringId);
+    put16(p + 28, ring.items);
+    put16(p + 30, ring.size);
+    put32(p + 32, ring.pa);
+    put32(p + 36, 0);
+    commit(CONTROL_SUBMIT);
+    return true;
+}
+
+bool Msgbuf::submitFlowDelete(uint16_t ringId, uint8_t ifidx)
+{
+    uint8_t *p = reserve(CONTROL_SUBMIT);
+    if (!p)
+        return false;
+    p[0] = MSG_FLOW_RING_DELETE;
+    p[1] = ifidx;
+    put16(p + 8, ringId);
+    commit(CONTROL_SUBMIT);
+    return true;
+}
+
 bool Msgbuf::flowCreateSubmit(const uint8_t destination[6], const uint8_t source[6])
 {
     if (flow_ == FLOW_OPEN || flow_ == FLOW_PENDING)
         return true;
     if (flow_ == FLOW_DELETING || flow_ == FLOW_DELETE_PENDING)
         return false;
-    uint8_t *p = reserve(CONTROL_SUBMIT);
-    if (!p)
+    if (!submitFlowCreate(rings_[FLOW], kFlowRingId, 0, destination, source))
         return false;
-    Ring &f = rings_[FLOW];
-    f.pos = f.seen = f.told = 0;
-    chip_->tcm().w16(f.wIndex, 0);
-    bzero(f.va, static_cast<size_t>(f.items) * f.size);
-    switch_dcache_clean_invalidate(f.va, static_cast<size_t>(f.items) * f.size);
-    p[0] = MSG_FLOW_RING_CREATE;
-    memcpy(p + 8, destination, 6);
-    memcpy(p + 14, source, 6);
-    put16(p + 22, kFlowRingId);
-    put16(p + 28, f.items);
-    put16(p + 30, f.size);
-    put32(p + 32, f.pa);
-    put32(p + 36, 0);
     flow_ = FLOW_PENDING;
     syncTxRoom();
-    commit(CONTROL_SUBMIT);
     return true;
 }
 
@@ -1155,15 +1165,10 @@ bool Msgbuf::flowDeleteSubmit()
 {
     if (flow_ == FLOW_CLOSED || flow_ == FLOW_REFUSED || flow_ == FLOW_DELETING)
         return true;
-    uint8_t *p = reserve(CONTROL_SUBMIT);
-    if (!p)
+    if (!submitFlowDelete(kFlowRingId, 0))
         return false;
-    p[0] = MSG_FLOW_RING_DELETE;
-    p[1] = 0;
-    put16(p + 8, kFlowRingId);
     flow_ = FLOW_DELETING;
     syncTxRoom();
-    commit(CONTROL_SUBMIT);
     return true;
 }
 
@@ -1347,15 +1352,29 @@ bool Msgbuf::awdlClosed() const
     return true;
 }
 
+unsigned Msgbuf::findAwdlFlow(uint8_t ifidx, const uint8_t da[6], unsigned *freeSlot) const
+{
+    unsigned free = awdlRings_;
+    for (unsigned k = 0; k < awdlRings_; ++k) {
+        if ((awdl_[k].state == FLOW_OPEN || awdl_[k].state == FLOW_PENDING) && awdl_[k].ifidx == ifidx &&
+            !memcmp(awdl_[k].da, da, 6)) {
+            if (freeSlot)
+                *freeSlot = free;
+            return k;
+        }
+        if (free == awdlRings_ && (awdl_[k].state == FLOW_CLOSED || awdl_[k].state == FLOW_REFUSED))
+            free = k;
+    }
+    if (freeSlot)
+        *freeSlot = free;
+    return awdlRings_;
+}
+
 bool Msgbuf::awdlCreateFlow(unsigned index, uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6],
                             const uint8_t *pendingFrame, size_t pendingLength)
 {
-    Ring &r = rings_[FLOW + 1 + index];
-    uint8_t *p = reserve(CONTROL_SUBMIT);
-    if (!p) {
-        ++awdlRefused_;
+    if (!submitFlowCreate(rings_[FLOW + 1 + index], static_cast<uint16_t>(kFlowRingId + 1 + index), ifidx, da, sa))
         return false;
-    }
     AwdlFlow &f = awdl_[index];
     memcpy(f.da, da, 6);
     f.ifidx = ifidx;
@@ -1367,20 +1386,6 @@ bool Msgbuf::awdlCreateFlow(unsigned index, uint8_t ifidx, const uint8_t da[6], 
     } else {
         f.pendingLength = 0;
     }
-    r.pos = r.seen = r.told = 0;
-    chip_->tcm().w16(r.wIndex, 0);
-    bzero(r.va, static_cast<size_t>(r.items) * r.size);
-    switch_dcache_clean_invalidate(r.va, static_cast<size_t>(r.items) * r.size);
-    p[0] = MSG_FLOW_RING_CREATE;
-    p[1] = ifidx;
-    memcpy(p + 8, da, 6);
-    memcpy(p + 14, sa, 6);
-    put16(p + 22, static_cast<uint16_t>(kFlowRingId + 1 + index));
-    put16(p + 28, r.items);
-    put16(p + 30, r.size);
-    put32(p + 32, r.pa);
-    put32(p + 36, 0);
-    commit(CONTROL_SUBMIT);
     return true;
 }
 
@@ -1389,16 +1394,9 @@ bool Msgbuf::awdlOpenMarkerFlow(uint8_t ifidx, const uint8_t da[6], const uint8_
     if (!da || !sa || !awdlRings_)
         return false;
     unsigned free = awdlRings_;
-    for (unsigned k = 0; k < awdlRings_; ++k) {
-        if ((awdl_[k].state == FLOW_OPEN || awdl_[k].state == FLOW_PENDING) && awdl_[k].ifidx == ifidx &&
-            !memcmp(awdl_[k].da, da, 6))
-            return true;
-        if (free == awdlRings_ && (awdl_[k].state == FLOW_CLOSED || awdl_[k].state == FLOW_REFUSED))
-            free = k;
-    }
-    if (free == awdlRings_)
-        return false;
-    return awdlCreateFlow(free, ifidx, da, sa, nullptr, 0);
+    if (findAwdlFlow(ifidx, da, &free) < awdlRings_)
+        return true;
+    return free < awdlRings_ && awdlCreateFlow(free, ifidx, da, sa, nullptr, 0);
 }
 
 unsigned Msgbuf::awdlPostDirectBatch(uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6],
@@ -1416,21 +1414,14 @@ unsigned Msgbuf::awdlPostDirectBatch(uint8_t ifidx, const uint8_t da[6], const u
         return fail(-ENXIO);
     if (!max)
         return fail(0);
-    unsigned k = 0;
-    for (; k < awdlRings_; ++k) {
-        if ((awdl_[k].state == FLOW_OPEN || awdl_[k].state == FLOW_PENDING) && awdl_[k].ifidx == ifidx &&
-            !memcmp(awdl_[k].da, da, 6))
-            break;
-    }
+    const unsigned k = findAwdlFlow(ifidx, da);
     if (k == awdlRings_) {
         (void)awdlOpenMarkerFlow(ifidx, da, sa);
-        ++awdlRefused_;
         return fail(-EAGAIN);
     }
     if (awdl_[k].state != FLOW_OPEN || awdl_[k].pendingLength) {
         if (awdl_[k].pendingLength)
             awdlTxWanted_ = true;
-        ++awdlRefused_;
         return fail(-EAGAIN);
     }
     const unsigned ring = FLOW + 1 + k;
@@ -1489,38 +1480,25 @@ bool Msgbuf::awdlTxResume()
 
 int Msgbuf::awdlSend(uint8_t ifidx, const uint8_t *frame, size_t length, const uint8_t *source)
 {
-    if (!frame || length < kEthHeader || length > kTxFrameMax) {
-        ++awdlRefused_;
+    if (!frame || length < kEthHeader || length > kTxFrameMax)
         return -1;
-    }
     static const uint8_t kBroadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     const uint8_t *da = (frame[0] & 1) ? kBroadcast : frame;
-    unsigned k = 0;
     unsigned free = awdlRings_;
-    for (; k < awdlRings_; ++k) {
-        if ((awdl_[k].state == FLOW_OPEN || awdl_[k].state == FLOW_PENDING) && awdl_[k].ifidx == ifidx &&
-            !memcmp(awdl_[k].da, da, 6))
-            break;
-        if (free == awdlRings_ && (awdl_[k].state == FLOW_CLOSED || awdl_[k].state == FLOW_REFUSED))
-            free = k;
-    }
+    const unsigned k = findAwdlFlow(ifidx, da, &free);
     if (k < awdlRings_) {
         AwdlFlow &f = awdl_[k];
         f.lastUse = ++awdlUse_;
         if (f.state == FLOW_OPEN && !f.pendingLength)
             return post(FLOW + 1 + k, ifidx, frame, length) ? 1 : -1;
-        if (source || f.pendingLength) {
-            ++awdlRefused_;
+        if (source || f.pendingLength)
             return -1;
-        }
         memcpy(f.pending.va, frame, length);
         f.pendingLength = static_cast<uint16_t>(length);
         return 0;
     }
-    if (free == awdlRings_) {  // every AWDL ring in use (or being deleted)
-        ++awdlRefused_;
+    if (free == awdlRings_)
         return -1;
-    }
     // Private envelopes remain caller-owned until an actual DMA post, including flow creation.
     if (!awdlCreateFlow(free, ifidx, da, source ? source : frame + 6, source ? nullptr : frame, source ? 0 : length))
         return -1;
@@ -1530,14 +1508,8 @@ int Msgbuf::awdlSend(uint8_t ifidx, const uint8_t *frame, size_t length, const u
 void Msgbuf::awdlDelete(unsigned index)
 {
     AwdlFlow &flow = awdl_[index];
-    uint8_t *p = reserve(CONTROL_SUBMIT);
-    if (!p)
-        return;
-    p[0] = MSG_FLOW_RING_DELETE;
-    p[1] = flow.ifidx;
-    put16(p + 8, static_cast<uint16_t>(kFlowRingId + 1 + index));
-    commit(CONTROL_SUBMIT);
-    flow.state = FLOW_DELETING;
+    if (submitFlowDelete(static_cast<uint16_t>(kFlowRingId + 1 + index), flow.ifidx))
+        flow.state = FLOW_DELETING;
 }
 
 void Msgbuf::awdlClose()

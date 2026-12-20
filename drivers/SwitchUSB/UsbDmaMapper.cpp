@@ -10,6 +10,7 @@
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 namespace {
 constexpr uint32_t kPoolBytes = 8u << 20;  // client transfers in flight that need bouncing
@@ -150,7 +151,7 @@ bool SwitchDMAMapper::initHardware(IOService *)
         return false;
     poolVA = static_cast<uint8_t *>(gPool->getBytesNoCopy());
     poolPA = gPool->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-    nanoseconds_to_absolutetime(5ULL * 1000000000ULL, &fullLogInterval);
+    fullLogInterval = switch_abs_from_ms(5000);
     return true;
 }
 

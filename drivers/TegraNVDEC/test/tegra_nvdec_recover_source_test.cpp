@@ -48,6 +48,11 @@ TEST(NVDECRecoverWiring, SuspendDrainsQueueAndCompletionsBeforeGateSuspendAndBri
     EXPECT_LT(park, settle);
     EXPECT_LT(settle, drainComp);
     EXPECT_LT(drainComp, gateSusp);
+    EXPECT_THAT(Body(source, "bool powerUp(bool *wasOn)"),
+                HasSubstr("tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVDEC);"));
+    EXPECT_THAT(Body(source, "int gateOff(void *, bool drain)\n{"),
+                HasSubstr("tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC)"));
+    EXPECT_THAT(susp, HasSubstr("tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC)"));
 
     const std::string bringUp = Body(source, "void bringUpStages()\n{");
     EXPECT_THAT(bringUp, HasSubstr("gGate.stop();"));
@@ -64,7 +69,11 @@ TEST(NVDECRecoverWiring, SuspendDrainsQueueAndCompletionsBeforeGateSuspendAndBri
 // A connection closing while NVDEC is wedged waits for nothing: the parked engine touches no memory.
 TEST(NVDECRecoverWiring, QuiesceAsksWhetherTheEngineIsWedged)
 {
-    EXPECT_THAT(Body(SourceText("../TegraNVDECUserClient.cpp"), "bool AppleD5500UserClient::quiesce() const"),
-                HasSubstr("tegra_nvdec_wedged()"));
+    const std::string quiesce = Body(SourceText("../TegraNVDECUserClient.cpp"), "bool AppleD5500UserClient::quiesce() const");
+    EXPECT_THAT(quiesce, HasSubstr("switch_engine_quiesce_fence("));
+    EXPECT_THAT(quiesce, HasSubstr("tegra_nvdec_wedged"));
+    EXPECT_THAT(Body(SourceText("../../../kits/SwitchEngineIO/SwitchEngineBufferTable.h"),
+                     "inline bool switch_engine_quiesce_fence("),
+                HasSubstr("wedged()"));
 }
 }  // namespace

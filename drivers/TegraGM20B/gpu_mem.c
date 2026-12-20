@@ -153,7 +153,7 @@ int tgm_vm_new(struct tgm_vm **pvm)
 	INIT_LIST_HEAD(&vm->kmaps);
 	tgm_tlb_space_init(&vm->tlb);
 	{
-		unsigned ltc_pending = 0;
+		struct nvkm_instobj_batch ltc_batch = {0, NULL};
 		tgm_gate_enter();
 		mutex_lock(&tgm_gpu.vm_lock);
 		nvkm_instobj_batch_begin(tgm_gpu.device);
@@ -161,9 +161,9 @@ int tgm_vm_new(struct tgm_vm **pvm)
 		ret = nvif_vmm_ctor(&tgm_gpu.mmu, "uvmm", NVIF_CLASS_VMM_GM200, RAW, TGM_KERNEL_VA,
 				    TGM_VA_LIMIT - TGM_KERNEL_VA, &args, sizeof(args), &vm->vmm);
 		if (!ret) {
-			struct nvkm_vmm *vmm = nvkm_uvmm_search(
-				(struct nvkm_client *)tgm_gpu.client.object.priv,
-				vm->vmm.object.handle);
+			struct nvkm_vmm *vmm =
+				nvkm_uvmm_search((struct nvkm_client *)tgm_gpu.client.object.priv,
+						 vm->vmm.object.handle);
 
 			if (!IS_ERR_OR_NULL(vmm)) {
 				if (vmm->pd && vmm->pd->pt[0]) {
@@ -194,9 +194,9 @@ int tgm_vm_new(struct tgm_vm **pvm)
 				nvkm_vmm_unref(&vmm);
 			}
 		}
-		ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 		mutex_unlock(&tgm_gpu.vm_lock);
-		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 		gate_leave();
 	}
 	if (ret) {
@@ -243,13 +243,81 @@ static void mmu_invalidate_pdb(u32 pd_inval_addr)
 	mutex_unlock(&device->mmu->mutex);
 }
 
+int nvxnu_pt_quarantine_ready(void)
+{
+	return __atomic_load_n(&tgm_gpu.stage, __ATOMIC_ACQUIRE) >= 3;
+}
+
+int nvxnu_pt_quarantine_flush(void (*fn)(void *arg, int status), void *arg)
+{
+	return switch_gpu_copy_l2_flush_queued(fn, arg, 1);
+}
+
+void nvxnu_mmu_invalidate_all_locked(void)
+{
+	if (!tgm_gpu.device || !tgm_gpu.device->mmu || !tgm_gpu.device->ltc)
+		return;
+	mmu_invalidate_pdb(0);
+}
+
+void nvxnu_mmu_invalidate_all(void)
+{
+	if (!tgm_gpu.device || !tgm_gpu.device->mmu || !tgm_gpu.device->ltc)
+		return;
+	tgm_gate_enter();
+	mmu_invalidate_pdb(0);
+	gate_leave();
+}
+
+void tgm_ltc_flush(void)
+{
+	if (!tgm_gpu.device || !tgm_gpu.device->ltc)
+		return;
+	tgm_gate_enter();
+	nvkm_ltc_flush(tgm_gpu.device->ltc);
+	gate_leave();
+}
+
+static DEFINE_MUTEX(tgm_tags_work_lock);
+static void *tgm_tags_work;
+
+static void tgm_tags_clear_work(void *arg)
+{
+	(void)arg;
+	if (!tgm_gpu.device || !tgm_gpu.device->fb || !tgm_gpu.device->ltc)
+		return;
+	if (!gate_try())
+		return;
+	nvkm_memory_tags_drain(tgm_gpu.device, nvkm_ltc_tags_clear);
+	gate_leave();
+}
+
+void nvxnu_tags_clear_schedule(void)
+{
+	void *work = __atomic_load_n(&tgm_tags_work, __ATOMIC_ACQUIRE);
+
+	if (!work) {
+		mutex_lock(&tgm_tags_work_lock);
+		work = tgm_tags_work;
+		if (!work) {
+			work = nvxnu_work_alloc_low(tgm_tags_clear_work, NULL);
+			__atomic_store_n(&tgm_tags_work, work, __ATOMIC_RELEASE);
+		}
+		mutex_unlock(&tgm_tags_work_lock);
+	}
+	if (work)
+		nvxnu_work_schedule(work);
+	else
+		tgm_tags_clear_work(NULL);
+}
+
 /* The owner has drained mapping callers and its retirement worker before destroying the VM. */
 void tgm_vm_del(struct tgm_vm **pvm)
 {
 	struct tgm_vm *vm = *pvm;
 	struct tgm_kmap *k = NULL;
 	struct tgm_kmap *t = NULL;
-	unsigned ltc_pending = 0;
+	struct nvkm_instobj_batch ltc_batch = {0, NULL};
 	u32 pd_addr = 0;
 	if (!vm)
 		return;
@@ -263,17 +331,17 @@ void tgm_vm_del(struct tgm_vm **pvm)
 		list_del(&k->head);
 		kfree(k);
 	}
-	ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&vm->map_lock);
 	/* mmu_invalidate_pdb performs nvkm_ltc_invalidate before PDB_ONLY TLB invalidate. */
-	(void)ltc_pending;
 	mmu_invalidate_pdb(pd_addr);
+	nvkm_instobj_batch_release(ltc_batch);
 	mutex_lock(&tgm_gpu.vm_lock);
 	nvkm_instobj_batch_begin(tgm_gpu.device);
 	nvif_vmm_dtor(&vm->vmm);
-	ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&tgm_gpu.vm_lock);
-	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 	gate_leave();
 	mutex_destroy(&vm->map_lock);
 	kfree(vm);
@@ -326,6 +394,7 @@ static int mem_hold_ram(const uint64_t *pas, uint32_t from, uint32_t npages, u64
 	u64 *ram = NULL;
 	u32 count = 0;
 	u32 i = 0;
+	int all_ram = 0;
 	int ret = 0;
 	if (!switch_gpu_smmu_ram_ready())
 		return 0;
@@ -333,28 +402,38 @@ static int mem_hold_ram(const uint64_t *pas, uint32_t from, uint32_t npages, u64
 		count += !mem_pool_page(pas[i]);
 	if (!count)
 		return 0;
-	ram = kmalloc_array(count, sizeof(*ram), GFP_KERNEL);
+	all_ram = count == npages - from;
 	if (!*pages) {
 		*pages = kmalloc_array(npages, sizeof(**pages), GFP_KERNEL);
-		if (*pages)
+		if (!*pages)
+			return -ENOMEM;
+		if (!all_ram || from)
 			memcpy(*pages, pas, (size_t)npages * sizeof(**pages));
 	}
-	if (!ram || !*pages) {
+	if (all_ram) {
+		ret = switch_gpu_smmu_hold(pas + from, count);
+	} else {
+		ram = kmalloc_array(count, sizeof(*ram), GFP_KERNEL);
+		if (!ram)
+			return -ENOMEM;
+		count = 0;
+		for (i = from; i < npages; ++i) {
+			if (!mem_pool_page(pas[i]))
+				ram[count++] = pas[i];
+		}
+		ret = switch_gpu_smmu_hold(ram, count);
 		kfree(ram);
-		return -ENOMEM;
 	}
-	count = 0;
-	for (i = from; i < npages; ++i) {
-		if (!mem_pool_page(pas[i]))
-			ram[count++] = pas[i];
-	}
-	ret = switch_gpu_smmu_hold(ram, count);
-	kfree(ram);
 	if (ret)
 		return ret;
-	for (i = from; i < npages; ++i) {
-		if (!mem_pool_page(pas[i]))
+	if (all_ram) {
+		for (i = from; i < npages; ++i)
 			(*pages)[i] = switch_gpu_smmu_ram_pa(pas[i]);
+	} else {
+		for (i = from; i < npages; ++i) {
+			if (!mem_pool_page(pas[i]))
+				(*pages)[i] = switch_gpu_smmu_ram_pa(pas[i]);
+		}
 	}
 	return 0;
 }
@@ -385,6 +464,8 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 	u64 smmu_iova = 0;
 	u32 smmu_npages = 0;
 	u64 *smmu_pages = NULL;
+	u32 comp_pages = npages;
+	u64 ctor_bytes = 0;
 	u64 asked = 0;
 	int ret = 0;
 	if (tgm_gpu.stage < 2)
@@ -394,13 +475,19 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 		return -ENOMEM;
 	/* GM20B's L2 sits upstream of Tegra SMMU and tags lines by pre-SMMU address (BIT(34)|iova
 	 * vs direct PA). Only canonical backing-owned memory acquires an SMMU IOVA: mode 1 compacts
-	 * exact 64 KiB-multiple compressible allocations; mode 2 compacts the 64 KiB-aligned prefix
-	 * of uncompressed allocations under the headroom reserve, keeping any tail on direct PA. */
+	 * compressible allocations >= 64 KiB (tail-padding non-64 KiB multiples with the shared SMMU
+	 * sink page); mode 2 compacts the 64 KiB-aligned prefix of uncompressed allocations under
+	 * the headroom reserve, keeping any tail on direct PA. */
 	if (smmu_mode == 1 && compute_comp && switch_gpu_smmu_should_map(pas, npages) &&
 	    mem_smmu_pages_unique(pas, npages)) {
-		smmu_iova = switch_gpu_smmu_map(pas, npages);
-		if (smmu_iova)
-			smmu_npages = npages;
+		const u32 padded = switch_gpu_smmu_padded_pages(npages);
+		if (padded) {
+			smmu_iova = padded > npages
+					    ? switch_gpu_smmu_map_padded(pas, npages, padded)
+					    : switch_gpu_smmu_map(pas, npages);
+			if (smmu_iova)
+				smmu_npages = padded;
+		}
 	} else if (smmu_mode == 2 && switch_gpu_smmu_should_map_big(pas, npages) &&
 		   mem_smmu_pages_unique(pas, npages)) {
 		const u32 prefix = switch_gpu_smmu_prefix_pages(npages);
@@ -410,7 +497,8 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 			smmu_npages = prefix;
 	}
 	if (smmu_iova) {
-		smmu_pages = kmalloc_array(npages, sizeof(*smmu_pages), GFP_KERNEL);
+		const u32 alloc_pages = smmu_npages > npages ? smmu_npages : npages;
+		smmu_pages = kmalloc_array(alloc_pages, sizeof(*smmu_pages), GFP_KERNEL);
 		if (smmu_pages) {
 			uint32_t i = 0;
 			for (i = 0; i < smmu_npages; ++i) {
@@ -435,8 +523,10 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 	}
 	if (smmu_pages)
 		effective = smmu_pages;
+	if (smmu_npages > npages)
+		comp_pages = smmu_npages;
 	if (compute_comp)
-		page = (u8)tgm_comp_page_shift(effective, npages);
+		page = (u8)tgm_comp_page_shift(effective, comp_pages);
 	args.dma = (dma_addr_t *)effective;
 	mem->bytes = (u64)npages << PAGE_SHIFT;
 	mem->page = page;
@@ -445,13 +535,16 @@ static int mem_new(const uint64_t *pas, uint32_t npages, u8 page, int compute_co
 	mem->smmu_iova = smmu_iova;
 	mem->smmu_npages = smmu_npages;
 	mem->smmu_pages = smmu_pages;
+	ctor_bytes = (page >= TGM_COMP_SHIFT && smmu_npages > npages)
+			     ? ((u64)smmu_npages << PAGE_SHIFT)
+			     : mem->bytes;
 	asked = stats_on() && lock_wait_ns ? nvxnu_nanotime() : 0;
 	tgm_gate_enter();
 	mutex_lock(&tgm_gpu.mem_lock);
 	if (asked)
 		*lock_wait_ns = nvxnu_nanotime() - asked;
 	ret = nvif_mem_ctor_type(&tgm_gpu.mmu, "bo", NVIF_CLASS_MEM_GF100, tgm_gpu.mem_type, page,
-				 mem->bytes, &args, sizeof(args), &mem->mem);
+				 ctor_bytes, &args, sizeof(args), &mem->mem);
 	if (!ret)
 		mem_prepare_big_views(mem);
 	mutex_unlock(&tgm_gpu.mem_lock);
@@ -599,6 +692,75 @@ void tgm_mem_del_finish(struct tgm_mem *later)
 
 #include "SwitchGpuVmMap.h"
 #include "SwitchGpuVmSparse.h"
+
+int tgm_cbc_info(struct tgm_cbc_info *out)
+{
+	struct nvkm_ltc *ltc = NULL;
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (tgm_gpu.stage < 2 || !tgm_gpu.device || !tgm_gpu.device->ltc)
+		return -ENODEV;
+	ltc = tgm_gpu.device->ltc;
+	if (!ltc->num_tags || !ltc->cbc_pa || !ltc->cbc_bytes)
+		return -ENODEV;
+	out->pa = ltc->cbc_pa;
+	out->bytes = ltc->cbc_bytes;
+	out->tag_base = ltc->tag_base;
+	out->num_tags = ltc->num_tags;
+	out->ltc_nr = ltc->ltc_nr;
+	out->lts_nr = ltc->lts_nr;
+	out->param = ltc->cbc_param;
+	return 0;
+}
+
+int tgm_mem_comptags(struct tgm_mem *mem, uint32_t *offset, uint32_t *lines,
+		     uint64_t *pre_smmu_base, bool *contiguous)
+{
+	struct nvkm_memory *memory = NULL;
+	bool contig = false;
+	uint32_t off = 0;
+	uint32_t len = 0;
+	int ret = -ENOENT;
+
+	if (!mem || !mem->pages || !mem->npages || !tgm_gpu.device || !tgm_gpu.device->fb)
+		return -EINVAL;
+	if (mem->smmu_iova && mem->smmu_npages >= mem->npages) {
+		contig = true;
+	} else {
+		uint32_t i = 0;
+		contig = true;
+		for (i = 1; i < mem->npages; ++i) {
+			if (mem->pages[i] != mem->pages[0] + ((uint64_t)i << PAGE_SHIFT)) {
+				contig = false;
+				break;
+			}
+		}
+	}
+	if (pre_smmu_base)
+		*pre_smmu_base = mem->pages[0];
+	if (contiguous)
+		*contiguous = contig;
+	memory = nvkm_umem_search((struct nvkm_client *)tgm_gpu.client.object.priv,
+				  mem->mem.object.handle);
+	if (IS_ERR_OR_NULL(memory))
+		return -ENOENT;
+	mutex_lock(&tgm_gpu.device->fb->tags.mutex);
+	if (memory->tags && memory->tags->mn && memory->tags->mn->length) {
+		off = memory->tags->mn->offset;
+		len = memory->tags->mn->length;
+		ret = 0;
+	}
+	mutex_unlock(&tgm_gpu.device->fb->tags.mutex);
+	nvkm_memory_unref(&memory);
+	if (!ret) {
+		if (offset)
+			*offset = off;
+		if (lines)
+			*lines = len;
+	}
+	return ret;
+}
 
 /* Every user channel, so a CPU reader outside the GPU client can wait for all GPU work (tegra_gm20b_sync_for_cpu). */
 /* An empty list head points at itself. */

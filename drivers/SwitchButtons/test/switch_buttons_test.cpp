@@ -303,11 +303,17 @@ TEST(SwitchButtons, TransientPmicArbErrorRetriesAndRecovers)
     retryTimer->fire();
     EXPECT_TRUE(pmic->enabled);
     EXPECT_FALSE(retryTimer->armed);
-    ASSERT_EQ(gReports.size(), 2u);
+    ASSERT_EQ(gReports.size(), 1u);
     EXPECT_EQ(gReports[0].buttons, kSwitchButtonPower);
-    EXPECT_EQ(gReports[1].buttons, 0u);
     ASSERT_EQ(gWakeEvents.size(), 1u);
     EXPECT_EQ(gWakeEvents.back(), SWITCH_WAKE_POWER_KEY);
+    IOTimerEventSource *btTimer = IOTimerEventSource::all.back();
+    ASSERT_TRUE(btTimer->armed);
+    EXPECT_EQ(btTimer->deadline, gNowNS + kBtClickHoldMS * kMillisecondScale);
+    gNowNS = btTimer->deadline;
+    btTimer->fire();
+    ASSERT_EQ(gReports.size(), 2u);
+    EXPECT_EQ(gReports[1].buttons, 0u);
 }
 
 TEST(SwitchButtons, ExhaustedPmicArbRetriesDisablePowerKey)
@@ -402,4 +408,65 @@ TEST(SwitchButtons, StopClearsGlobalAndCancelsTimers)
         EXPECT_FALSE(src->enabled);
 
     driver->detach(IOService::getResourceService());
+}
+
+TEST(SwitchButtons, BurstKillMasksOnOffAndKeepsRtcInterruptAlive)
+{
+    resetMocks();
+    ASSERT_EQ(switch_buttons_start(), 0);
+
+    IOInterruptEventSource *pmic = nullptr;
+    for (IOInterruptEventSource *src : IOInterruptEventSource::all) {
+        if (src->provider == &gPmicNub)
+            pmic = src;
+    }
+    ASSERT_NE(pmic, nullptr);
+
+    gPmicRegs[0x0d] = static_cast<uint8_t>(~((1u << 1) | (1u << 3)));  // ONOFF + RTC unmasked
+    gPmicRegs[0x05] = 1u << 1;
+    gPmicRegs[0x0b] = 0;
+    gPmicRegs[0x15] = 0;
+    for (unsigned i = 0; i <= kPmicBurst; ++i)
+        pmic->action(pmic->owner, pmic, 1);
+
+    EXPECT_TRUE(pmic->enabled);
+    EXPECT_EQ(gPmicRegs[0x12], 0xffu);
+    EXPECT_NE(gPmicRegs[0x0d] & (1u << 1), 0u);
+    EXPECT_EQ(gPmicRegs[0x0d] & (1u << 3), 0u);
+
+    gPmicRegs[0x05] = 1u << 3;
+    pmic->action(pmic->owner, pmic, 1);
+    EXPECT_EQ(gRtcInterrupts, 1u);
+}
+
+TEST(SwitchButtons, SuspendDisablesVolumeAndCancelsSyntheticHolds)
+{
+    resetMocks();
+    ASSERT_EQ(switch_buttons_start(), 0);
+
+    IOInterruptEventSource *volUp = nullptr;
+    IOInterruptEventSource *volDown = nullptr;
+    for (IOInterruptEventSource *src : IOInterruptEventSource::all) {
+        if (src->provider == &gVolUpNub)
+            volUp = src;
+        else if (src->provider == &gVolDownNub)
+            volDown = src;
+    }
+    ASSERT_NE(volUp, nullptr);
+    ASSERT_NE(volDown, nullptr);
+    IOTimerEventSource *btTimer = IOTimerEventSource::all.back();
+
+    switch_buttons_bt_click(SWITCH_BT_HOME);
+    ASSERT_TRUE(btTimer->armed);
+    ASSERT_EQ(gReports.back().buttons, kSwitchButtonHome);
+
+    switch_buttons_suspend();
+    EXPECT_FALSE(volUp->enabled);
+    EXPECT_FALSE(volDown->enabled);
+    EXPECT_FALSE(btTimer->armed);
+    EXPECT_EQ(gReports.back().buttons, 0u);
+
+    switch_buttons_resume();
+    EXPECT_TRUE(volUp->enabled);
+    EXPECT_TRUE(volDown->enabled);
 }

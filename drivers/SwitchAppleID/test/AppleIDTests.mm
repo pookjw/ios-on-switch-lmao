@@ -281,20 +281,6 @@ static NSDictionary *g_last_mgr_set_options;
 
 @end
 
-static void test_process_roles(void)
-{
-    assert(switch_appleid_roles_for_process(NULL) == kSwitchAppleIDRoleNone);
-    assert(switch_appleid_roles_for_process("SpringBoard") == kSwitchAppleIDRoleNone);
-    assert(switch_appleid_roles_for_process("akd") == kSwitchAppleIDRoleKeychain);
-    assert(switch_appleid_roles_for_process("accountsd") == kSwitchAppleIDRoleKeychain);
-    assert(switch_appleid_roles_for_process("appstored") == (kSwitchAppleIDRoleBagShim | kSwitchAppleIDRoleFairPlay));
-    assert(switch_appleid_roles_for_process("itunesstored") ==
-           (kSwitchAppleIDRoleBagShim | kSwitchAppleIDRoleFairPlay));
-    assert(switch_appleid_roles_for_process("AppStore") == (kSwitchAppleIDRoleBagShim | kSwitchAppleIDRoleFairPlay));
-    assert(switch_appleid_roles_for_process("amsaccountsd") ==
-           (kSwitchAppleIDRoleBagShim | kSwitchAppleIDRoleFairPlay));
-}
-
 static void test_keychain_downgrade(void)
 {
     assert(switch_appleid_downgrade_keychain_attributes(NULL) == NULL);
@@ -329,6 +315,38 @@ static void test_keychain_downgrade(void)
     assert(fixedDict[(__bridge id)kSecAttrAccessControl] == nil);
     assert([fixedDict[(__bridge id)kSecAttrAccessible]
         isEqual:(__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]);
+
+    NSDictionary *sepKey = @{
+        (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+        (__bridge id)kSecAttrTokenID : (__bridge id)kSecAttrTokenIDSecureEnclave,
+        (__bridge id)kSecAttrAccessible : (__bridge id)kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+    };
+    CFDictionaryRef software = switch_appleid_software_key_attributes((__bridge CFDictionaryRef)sepKey);
+    assert(software != NULL);
+    NSDictionary *softwareDict = (__bridge_transfer NSDictionary *)software;
+    assert(softwareDict[(__bridge id)kSecAttrTokenID] == nil);
+    assert([softwareDict[(__bridge id)kSecAttrAccessible]
+        isEqual:(__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]);
+    assert([softwareDict[(__bridge id)kSecAttrKeyType] isEqual:(__bridge id)kSecAttrKeyTypeECSECPrimeRandom]);
+    assert(switch_appleid_software_key_attributes((__bridge CFDictionaryRef)ordinary) == NULL);
+
+    SecAccessControlRef sepACL = SecAccessControlCreateWithFlags(
+        kCFAllocatorDefault, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, kSecAccessControlPrivateKeyUsage, NULL);
+    assert(sepACL != NULL);
+    NSDictionary *nestedSEPKey = @{
+        (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+        (__bridge id)kSecAttrKeySizeInBits : @256,
+        (__bridge id)kSecPrivateKeyAttrs : @{
+            (__bridge id)kSecAttrAccessControl : (__bridge_transfer id)sepACL,
+            (__bridge id)kSecAttrIsPermanent : @NO,
+        },
+    };
+    CFDictionaryRef nestedSoftware = switch_appleid_software_key_attributes((__bridge CFDictionaryRef)nestedSEPKey);
+    assert(nestedSoftware != NULL);
+    NSDictionary *nestedSoftwareDict = (__bridge_transfer NSDictionary *)nestedSoftware;
+    NSDictionary *privateAttributes = nestedSoftwareDict[(__bridge id)kSecPrivateKeyAttrs];
+    assert(privateAttributes[(__bridge id)kSecAttrAccessControl] == nil);
+    assert(privateAttributes[(__bridge id)kSecAttrIsPermanent] != nil);
 
     NSError *error = nil;
     assert(!switch_appleid_activate_keychain_classes([SwitchAppleIDFixtureBadACDKeychain class], Nil, &error));
@@ -476,7 +494,6 @@ static void test_bag_and_fairplay_hooks(void)
 int main(void)
 {
     @autoreleasepool {
-        test_process_roles();
         test_keychain_downgrade();
         test_bag_and_fairplay_hooks();
     }

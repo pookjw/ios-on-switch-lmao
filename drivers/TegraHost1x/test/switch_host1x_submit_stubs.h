@@ -194,6 +194,14 @@ public:
     {
         return kIOReturnSuccess;
     }
+
+    using Action = IOReturn (*)(OSObject *, void *, void *, void *, void *);
+
+    IOReturn runAction(Action action, OSObject *target, void *arg0 = nullptr, void *arg1 = nullptr,
+                       void *arg2 = nullptr, void *arg3 = nullptr)
+    {
+        return action(target, arg0, arg1, arg2, arg3);
+    }
 };
 
 // DEBUG builds of SwitchHost1xChannels.cpp write their stats line here.

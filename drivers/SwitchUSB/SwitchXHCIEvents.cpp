@@ -37,6 +37,9 @@ IOReturn SwitchXHCI::systemSleep(bool entering, bool suspend)
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
         return kIOReturnAborted;
     if (entering) {
+        __atomic_store_n(&asleep, true, __ATOMIC_RELEASE);
+        if (lostPowerCall)
+            (void)thread_call_cancel(lostPowerCall);
         if (mailbox)
             mailbox->disable();
         if (mboxReplyTimer)
@@ -60,16 +63,39 @@ IOReturn SwitchXHCI::systemSleep(bool entering, bool suspend)
         IOSimpleLockUnlockEnableInterrupt(regLock, irq);
     } else {
         unclaimed = 0;
+        __atomic_store_n(&asleep, false, __ATOMIC_RELEASE);
         if (mailbox)
             mailbox->enable();
     }
     return kIOReturnSuccess;
 }
 
-// AppleUSBXHCIARM's hibernate power loss (24B119 0xfffffff009ca462c): as the system wakes, a controller whose saved
-// state SC7 took is reported as having lost power (hardware exception 0x100), on AppleUSBXHCI's work loop. The exception
-// is only queued for a thread call, so the raise before it still restores; its CRS keeps being answered with SRE
-// (xusb_hold) so that the raise cannot run a falcon with nothing in it. Both codes go to the one recovery through Off.
+// Reports SC7 power loss (hardware exception 0x100) on AppleUSBXHCI's work loop from a kernel thread call rather than
+// synchronously inside powerStateWillChangeTo on IOPM's thread.
+void SwitchXHCI::notifyLostPower()
+{
+    if (lostPowerCall && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && !__atomic_load_n(&asleep, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&stateLost, __ATOMIC_ACQUIRE)) {
+        thread_call_enter(lostPowerCall);
+    }
+}
+
+void SwitchXHCI::reportLostPower(thread_call_param_t owner, thread_call_param_t)
+{
+    auto *self = static_cast<SwitchXHCI *>(owner);
+    if (__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE) ||
+        !__atomic_exchange_n(&self->stateLost, false, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    const auto lostPower = [](OSObject *target, void *, void *, void *, void *) {
+        constexpr uint32_t kLostPower = 0x100;
+        static_cast<SwitchXHCI *>(target)->hardwareException(kLostPower);
+        return kIOReturnSuccess;
+    };
+    if (IOWorkLoop *wl = self->getWorkLoop())
+        wl->runAction(lostPower, self);
+}
+
 IOReturn SwitchXHCI::powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
                                             IOService *whatDevice)
 {
@@ -80,18 +106,7 @@ IOReturn SwitchXHCI::powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigne
         if (stateNumber != 0)
             __atomic_store_n(&powerState, static_cast<uint32_t>(stateNumber), __ATOMIC_RELEASE);
     }
-    const IOReturn result = AppleUSBXHCI::powerStateWillChangeTo(capabilities, stateNumber, whatDevice);
-    if (whatDevice != nullptr && whatDevice == getPMRootDomain() && !(capabilities & kIOPMSleepCapability) &&
-        __atomic_exchange_n(&stateLost, false, __ATOMIC_ACQ_REL)) {
-        const auto lostPower = [](OSObject *owner, void *, void *, void *, void *) {
-            constexpr uint32_t kLostPower = 0x100;
-            static_cast<SwitchXHCI *>(owner)->hardwareException(kLostPower);
-            return kIOReturnSuccess;
-        };
-        if (getWorkLoop())
-            getWorkLoop()->runAction(lostPower, this);
-    }
-    return result;
+    return AppleUSBXHCI::powerStateWillChangeTo(capabilities, stateNumber, whatDevice);
 }
 
 // AppleUSBXHCI logs nothing when its power state change succeeds: development builds say which one it made.
@@ -309,6 +324,7 @@ void switchxhci_sleep(bool entering)
     controller->tegraWorkLoop()->runAction(gated, controller, nullptr);
     if (!controller->enableMessages())
         IOLog("SwitchUSB: XUSB falcon did not take MSG_ENABLED after SC7\n");
+    controller->notifyLostPower();
     controller->release();
 }
 

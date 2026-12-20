@@ -6,10 +6,8 @@
 #include "../awdl.h"
 #include "../awdl_apple80211.h"
 #include "../awdl_radio.h"
+#include "awdl_test_common.h"
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 int test_failures;
 #define failures test_failures
@@ -19,28 +17,11 @@ void test_sched_main(void);   // test_sched.c
 void test_radio_main(void);
 void test_services_main(void);  // test_services.c
 void test_election_main(void);  // test_election.c
-#define CHECK(x)                                                         \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            failures++;                                                  \
-        }                                                                \
-    } while (0)
+#define CHECK AWDL_CHECK
 
 static void hex(const char *s, uint8_t *out, size_t *n)
 {
-    size_t k = 0;
-    for (; s[0] && s[1];) {
-        if (s[0] == ' ') {
-            s++;
-            continue;
-        }
-        unsigned v;
-        sscanf(s, "%2x", &v);
-        out[k++] = (uint8_t)v;
-        s += 2;
-    }
-    *n = k;
+    *n = awdl_test_unhex(s, out, 4096);
 }
 
 // ---- the simulated air -------------------------------------------------------------------------------------------------

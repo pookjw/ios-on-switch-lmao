@@ -5,16 +5,9 @@
 #include "sae.h"
 #include "security.h"
 #include "supplicant.h"
-#include <stdint.h>
+#include "test_support.h"
 
-#define SWITCH_REQUIRE(cond) \
-    do {                     \
-        if (!(cond))         \
-            return __LINE__; \
-    } while (0)
-
-__attribute__((used)) volatile uint32_t switch_control_test_results[8];
-volatile uint32_t switch_control_test_done;
+SWITCH_A3_CONTROL_RESULTS(8);
 
 static uint8_t fake_wlc[0x700];
 static uint8_t fake_osh[16];
@@ -27,8 +20,6 @@ static uint8_t fake_keys[4][0x40];
 static uint8_t fake_pkt[0x60];
 static uint8_t fake_frminfo[0x40];
 static uint8_t fake_rx_buf[160];
-static uint8_t fake_heap[4096] __attribute__((aligned(8)));
-static size_t fake_heap_used;
 
 static uint32_t log_key_deletes;
 static uint32_t log_passhash_calls;
@@ -50,20 +41,10 @@ static uint8_t stub_sae_rx_bad_key;
 static void *log_deleted_keys[8];
 static struct switch_a3_sup_step next_sup_step;
 
-static void t_zero(void *p, size_t n)
-{
-    uint8_t *b = p;
-    for (size_t i = 0; i < n; ++i)
-        b[i] = 0;
-}
+#define t_zero switch_test_zero
+#define t_copy switch_test_copy
 
-static void t_copy(void *d, const void *s, size_t n)
-{
-    uint8_t *out = d;
-    const uint8_t *in = s;
-    for (size_t i = 0; i < n; ++i)
-        out[i] = in[i];
-}
+SWITCH_A3_DEFINE_TEST_HEAP(4096)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {
@@ -162,17 +143,6 @@ const struct switch_a3_pmksa_entry *switch_a3_pmksa_find(const struct switch_a3_
     (void)cache;
     (void)bssid;
     return 0;
-}
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    const size_t aligned = ((size_t)length + 7u) & ~7u;
-    if (fake_heap_used + aligned > sizeof fake_heap)
-        return 0;
-    void *ptr = fake_heap + fake_heap_used;
-    fake_heap_used += aligned;
-    t_zero(ptr, length);
-    return ptr;
 }
 
 int switch_a3_rom_do_passhash(struct switch_a3_rom_passhash *ph, int iters)

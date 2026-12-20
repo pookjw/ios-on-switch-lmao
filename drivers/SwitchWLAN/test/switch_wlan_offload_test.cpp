@@ -10,17 +10,6 @@
 
 namespace {
 
-uint16_t readLe16(const uint8_t *p)
-{
-    return static_cast<uint16_t>(p[0] | (static_cast<unsigned>(p[1]) << 8));
-}
-
-uint32_t readLe32(const uint8_t *p)
-{
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-
 uint32_t ipv4Be(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
 {
     const uint8_t bytes[4] = {a, b, c, d};
@@ -29,12 +18,21 @@ uint32_t ipv4Be(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
     return out;
 }
 
+void expectPktFilterHeader(const uint8_t *buf, uint32_t id, uint32_t offset, uint32_t sizeBytes)
+{
+    EXPECT_EQ(switch_le32(buf + 0), id);
+    EXPECT_EQ(switch_le32(buf + 4), SWLAN_PKT_FILTER_TYPE_PATTERN);
+    EXPECT_EQ(switch_le32(buf + 8), 0u);
+    EXPECT_EQ(switch_le32(buf + 12), offset);
+    EXPECT_EQ(switch_le32(buf + 16), sizeBytes);
+}
+
 bool matchEncodedPktFilter(const uint8_t *encoded, size_t encodedLen, const std::vector<uint8_t> &frame)
 {
     if (encodedLen < SWLAN_PKT_FILTER_HEADER_SIZE)
         return false;
-    const auto offset = static_cast<int32_t>(readLe32(encoded + 12));
-    const uint32_t size = readLe32(encoded + 16);
+    const auto offset = static_cast<int32_t>(switch_le32(encoded + 12));
+    const uint32_t size = switch_le32(encoded + 16);
     if (offset < 0 || encodedLen != swlan_pkt_filter_add_size(size))
         return false;
     if (frame.size() < static_cast<size_t>(offset) + size)
@@ -70,8 +68,7 @@ std::vector<uint8_t> makeEtherFrame(const uint8_t dst[6], uint16_t ethType, size
 {
     std::vector<uint8_t> f(14 + payloadLen, 0);
     memcpy(f.data(), dst, 6);
-    f[12] = static_cast<uint8_t>(ethType >> 8);
-    f[13] = static_cast<uint8_t>(ethType & 0xFFu);
+    switch_put_be16(f.data() + 12, ethType);
     return f;
 }
 
@@ -80,8 +77,7 @@ std::vector<uint8_t> makeUdpIpv4Frame(const uint8_t dst[6], uint16_t dport, uint
     std::vector<uint8_t> f = makeEtherFrame(dst, 0x0800u, 32);
     f[14] = verIhl;
     f[23] = proto;
-    f[36] = static_cast<uint8_t>(dport >> 8);
-    f[37] = static_cast<uint8_t>(dport & 0xFFu);
+    switch_put_be16(f.data() + 36, dport);
     return f;
 }
 
@@ -96,8 +92,7 @@ std::vector<uint8_t> makeIpv6Frame(const uint8_t dst[6], uint8_t nextHeader, siz
 std::vector<uint8_t> makeUdpIpv6Frame(const uint8_t dst[6], uint16_t dport, uint8_t nextHeader = 17)
 {
     std::vector<uint8_t> f = makeIpv6Frame(dst, nextHeader, 16);
-    f[56] = static_cast<uint8_t>(dport >> 8);
-    f[57] = static_cast<uint8_t>(dport & 0xFFu);
+    switch_put_be16(f.data() + 56, dport);
     return f;
 }
 
@@ -149,11 +144,7 @@ TEST(SwitchWLANOffload, PktFilterAwakeAllWireLengthsAndSetVarFit)
         EXPECT_EQ(id, expected[i].id) << "index " << i;
         EXPECT_EQ(id, swlan_pkt_filter_awake_id(i)) << "index " << i;
         EXPECT_LT(id, SWLAN_PKT_FILTER_WOWL_MIN_ID) << "index " << i;
-        EXPECT_EQ(readLe32(buf + 0), expected[i].id) << "index " << i;
-        EXPECT_EQ(readLe32(buf + 4), SWLAN_PKT_FILTER_TYPE_PATTERN) << "index " << i;
-        EXPECT_EQ(readLe32(buf + 8), 0u) << "index " << i;
-        EXPECT_EQ(readLe32(buf + 12), expected[i].offset) << "index " << i;
-        EXPECT_EQ(readLe32(buf + 16), expected[i].sizeBytes) << "index " << i;
+        expectPktFilterHeader(buf, expected[i].id, expected[i].offset, expected[i].sizeBytes);
     }
 }
 
@@ -181,11 +172,7 @@ TEST(SwitchWLANOffload, PktFilterAwakeEtherTypeLayouts)
         EXPECT_EQ(len, swlan_pkt_filter_add_size(2u));
         EXPECT_EQ(id, cases[i].id);
         EXPECT_LT(id, SWLAN_PKT_FILTER_WOWL_MIN_ID);
-        EXPECT_EQ(readLe32(buf + 0), cases[i].id);
-        EXPECT_EQ(readLe32(buf + 4), SWLAN_PKT_FILTER_TYPE_PATTERN);
-        EXPECT_EQ(readLe32(buf + 8), 0u);
-        EXPECT_EQ(readLe32(buf + 12), 12u);
-        EXPECT_EQ(readLe32(buf + 16), 2u);
+        expectPktFilterHeader(buf, cases[i].id, 12u, 2u);
         EXPECT_EQ(buf[20], 0xFFu);
         EXPECT_EQ(buf[21], 0xFFu);
         EXPECT_EQ(buf[22], cases[i].hi);
@@ -219,11 +206,7 @@ TEST(SwitchWLANOffload, PktFilterIpv4UdpExactLayouts)
         ASSERT_EQ(len, 96u) << "id " << c.id;
         EXPECT_EQ(len, swlan_pkt_filter_add_size(38u)) << "id " << c.id;
         EXPECT_EQ(id, c.id);
-        EXPECT_EQ(readLe32(buf + 0), c.id);
-        EXPECT_EQ(readLe32(buf + 4), 0u);
-        EXPECT_EQ(readLe32(buf + 8), 0u);
-        EXPECT_EQ(readLe32(buf + 12), 0u);
-        EXPECT_EQ(readLe32(buf + 16), 38u);
+        expectPktFilterHeader(buf, c.id, 0u, 38u);
 
         const uint8_t *mask = buf + 20;
         const uint8_t *pat = buf + 58;
@@ -267,11 +250,7 @@ TEST(SwitchWLANOffload, PktFilterIpv6UdpExactLayouts)
         ASSERT_EQ(len, 136u) << "id " << c.id;
         EXPECT_EQ(len, swlan_pkt_filter_add_size(58u)) << "id " << c.id;
         EXPECT_EQ(id, c.id);
-        EXPECT_EQ(readLe32(buf + 0), c.id);
-        EXPECT_EQ(readLe32(buf + 4), 0u);
-        EXPECT_EQ(readLe32(buf + 8), 0u);
-        EXPECT_EQ(readLe32(buf + 12), 0u);
-        EXPECT_EQ(readLe32(buf + 16), 58u);
+        expectPktFilterHeader(buf, c.id, 0u, 58u);
 
         const uint8_t *mask = buf + 20;
         const uint8_t *pat = buf + 78;
@@ -380,12 +359,12 @@ TEST(SwitchWLANOffload, PktFilterEnableAndBoundsChecks)
 {
     uint8_t en[SWLAN_PKT_FILTER_ENABLE_SIZE] = {};
     ASSERT_EQ(swlan_pkt_filter_enable_encode(en, 3u, true), 8u);
-    EXPECT_EQ(readLe32(en + 0), 3u);
-    EXPECT_EQ(readLe32(en + 4), 1u);
+    EXPECT_EQ(switch_le32(en + 0), 3u);
+    EXPECT_EQ(switch_le32(en + 4), 1u);
 
     ASSERT_EQ(swlan_pkt_filter_enable_encode(en, 5u, false), 8u);
-    EXPECT_EQ(readLe32(en + 0), 5u);
-    EXPECT_EQ(readLe32(en + 4), 0u);
+    EXPECT_EQ(switch_le32(en + 0), 5u);
+    EXPECT_EQ(switch_le32(en + 4), 0u);
 
     uint8_t smallEthBuf[23] = {};
     EXPECT_EQ(swlan_pkt_filter_awake_encode(0u, smallEthBuf, sizeof(smallEthBuf), nullptr), 0u);
@@ -410,10 +389,10 @@ TEST(SwitchWLANOffload, MkeepAliveExactElevenByteLayout)
 {
     uint8_t pkt[SWLAN_MKEEP_ALIVE_SIZE] = {};
     ASSERT_EQ(swlan_mkeep_alive_null_encode(pkt, SWLAN_MKEEP_ALIVE_SLOT, SWLAN_MKEEP_ALIVE_PERIOD_MS), 11u);
-    EXPECT_EQ(readLe16(pkt + 0), 1u);
-    EXPECT_EQ(readLe16(pkt + 2), 11u);
-    EXPECT_EQ(readLe32(pkt + 4), 30000u);
-    EXPECT_EQ(readLe16(pkt + 8), 0u);
+    EXPECT_EQ(switch_le16(pkt + 0), 1u);
+    EXPECT_EQ(switch_le16(pkt + 2), 11u);
+    EXPECT_EQ(switch_le32(pkt + 4), 30000u);
+    EXPECT_EQ(switch_le16(pkt + 8), 0u);
     EXPECT_EQ(pkt[10], 0u);
 
     swlan_mkeep_alive_pkt unpacked = {};
@@ -425,8 +404,8 @@ TEST(SwitchWLANOffload, MkeepAliveExactElevenByteLayout)
     EXPECT_EQ(unpacked.keep_alive_id, 0u);
 
     ASSERT_EQ(swlan_mkeep_alive_null_encode(pkt, 2u, 0u), 11u);
-    EXPECT_EQ(readLe32(pkt + 4), 0u);
-    EXPECT_EQ(readLe16(pkt + 8), 0u);
+    EXPECT_EQ(switch_le32(pkt + 4), 0u);
+    EXPECT_EQ(switch_le16(pkt + 8), 0u);
     EXPECT_EQ(pkt[10], 2u);
 }
 
@@ -549,13 +528,13 @@ TEST(SwitchWLANOffload, WowlPatternClrAndAddExactWireLayouts)
         EXPECT_EQ(wire[1], 'd');
         EXPECT_EQ(wire[2], 'd');
         EXPECT_EQ(wire[3], 0u);
-        EXPECT_EQ(readLe32(wire + 4u), expectedMaskSize);
-        EXPECT_EQ(readLe32(wire + 8u), c.offset);
-        EXPECT_EQ(readLe32(wire + 12u), expectedPatOff);
-        EXPECT_EQ(readLe32(wire + 16u), c.len);
-        EXPECT_EQ(readLe32(wire + 20u), c.id);
-        EXPECT_EQ(readLe32(wire + 24u), 0u);
-        EXPECT_EQ(readLe32(wire + 28u), 0u);
+        EXPECT_EQ(switch_le32(wire + 4u), expectedMaskSize);
+        EXPECT_EQ(switch_le32(wire + 8u), c.offset);
+        EXPECT_EQ(switch_le32(wire + 12u), expectedPatOff);
+        EXPECT_EQ(switch_le32(wire + 16u), c.len);
+        EXPECT_EQ(switch_le32(wire + 20u), c.id);
+        EXPECT_EQ(switch_le32(wire + 24u), 0u);
+        EXPECT_EQ(switch_le32(wire + 28u), 0u);
 
         ASSERT_EQ(c.expectedMask.size(), expectedMaskSize);
         for (size_t i = 0; i < expectedMaskSize; ++i)
@@ -727,10 +706,10 @@ TEST(SwitchWLANOffload, MkeepAliveFrameEncodeLayoutsDisableAndRejectsInvalidInpu
         const uint32_t periodMs = 20000u + static_cast<uint32_t>(slot) * 1000u;
         const size_t n = swlan_mkeep_alive_frame_encode(buf, sizeof(buf), slot, periodMs, eth.data(), eth.size());
         ASSERT_EQ(n, SWLAN_MKEEP_ALIVE_SIZE + eth.size());
-        EXPECT_EQ(readLe16(buf + 0), SWLAN_MKEEP_ALIVE_VERSION);
-        EXPECT_EQ(readLe16(buf + 2), n);
-        EXPECT_EQ(readLe32(buf + 4), periodMs);
-        EXPECT_EQ(readLe16(buf + 8), eth.size());
+        EXPECT_EQ(switch_le16(buf + 0), SWLAN_MKEEP_ALIVE_VERSION);
+        EXPECT_EQ(switch_le16(buf + 2), n);
+        EXPECT_EQ(switch_le32(buf + 4), periodMs);
+        EXPECT_EQ(switch_le16(buf + 8), eth.size());
         EXPECT_EQ(buf[10], slot);
         EXPECT_EQ(memcmp(buf + SWLAN_MKEEP_ALIVE_SIZE, eth.data(), eth.size()), 0);
     }
@@ -740,23 +719,23 @@ TEST(SwitchWLANOffload, MkeepAliveFrameEncodeLayoutsDisableAndRejectsInvalidInpu
     ASSERT_EQ(swlan_mkeep_alive_frame_encode(buf, sizeof(buf), 1u, SWLAN_MKEEP_ALIVE_MIN_PERIOD_MS, minEth.data(),
                                              minEth.size()),
               25u);
-    EXPECT_EQ(readLe32(buf + 4), 300u);
-    EXPECT_EQ(readLe16(buf + 8), 14u);
+    EXPECT_EQ(switch_le32(buf + 4), 300u);
+    EXPECT_EQ(switch_le16(buf + 8), 14u);
 
     std::vector<uint8_t> maxEth(SWLAN_MKEEP_ALIVE_MAX_FRAME, 0xC3u);
     memset(buf, 0xAA, sizeof(buf));
     ASSERT_EQ(swlan_mkeep_alive_frame_encode(buf, sizeof(buf), 3u, 60000u, maxEth.data(), maxEth.size()),
               SWLAN_MKEEP_ALIVE_MAX_BUF);
-    EXPECT_EQ(readLe16(buf + 2), SWLAN_MKEEP_ALIVE_MAX_BUF);
-    EXPECT_EQ(readLe16(buf + 8), SWLAN_MKEEP_ALIVE_MAX_FRAME);
+    EXPECT_EQ(switch_le16(buf + 2), SWLAN_MKEEP_ALIVE_MAX_BUF);
+    EXPECT_EQ(switch_le16(buf + 8), SWLAN_MKEEP_ALIVE_MAX_FRAME);
     EXPECT_EQ(memcmp(buf + SWLAN_MKEEP_ALIVE_SIZE, maxEth.data(), maxEth.size()), 0);
 
     memset(buf, 0xAA, sizeof(buf));
     ASSERT_EQ(swlan_mkeep_alive_frame_encode(buf, sizeof(buf), 2u, 0u, nullptr, 0u), SWLAN_MKEEP_ALIVE_SIZE);
-    EXPECT_EQ(readLe16(buf + 0), 1u);
-    EXPECT_EQ(readLe16(buf + 2), SWLAN_MKEEP_ALIVE_SIZE);
-    EXPECT_EQ(readLe32(buf + 4), 0u);
-    EXPECT_EQ(readLe16(buf + 8), 0u);
+    EXPECT_EQ(switch_le16(buf + 0), 1u);
+    EXPECT_EQ(switch_le16(buf + 2), SWLAN_MKEEP_ALIVE_SIZE);
+    EXPECT_EQ(switch_le32(buf + 4), 0u);
+    EXPECT_EQ(switch_le16(buf + 8), 0u);
     EXPECT_EQ(buf[10], 2u);
     EXPECT_EQ(swlan_mkeep_alive_frame_encode(buf, SWLAN_MKEEP_ALIVE_SIZE - 1u, 2u, 0u, nullptr, 0u), 0u);
 
@@ -829,32 +808,21 @@ std::vector<uint8_t> makeIpv4TcpProbe(const uint8_t srcIp[4], const uint8_t dstI
     const size_t ihl = 20u + ipOptBytes;
     std::vector<uint8_t> pkt(ihl + 20u, 0u);
     pkt[0] = static_cast<uint8_t>(0x40u | (ihl / 4u));
-    pkt[2] = static_cast<uint8_t>(pkt.size() >> 8);
-    pkt[3] = static_cast<uint8_t>(pkt.size() & 0xFFu);
-    pkt[4] = static_cast<uint8_t>(ipid >> 8);
-    pkt[5] = static_cast<uint8_t>(ipid & 0xFFu);
+    switch_put_be16(pkt.data() + 2u, static_cast<uint16_t>(pkt.size()));
+    switch_put_be16(pkt.data() + 4u, ipid);
     pkt[8] = ttl;
     pkt[9] = 6u;
     memcpy(pkt.data() + 12u, srcIp, 4u);
     memcpy(pkt.data() + 16u, dstIp, 4u);
 
     uint8_t *tcp = pkt.data() + ihl;
-    tcp[0] = static_cast<uint8_t>(srcPort >> 8);
-    tcp[1] = static_cast<uint8_t>(srcPort & 0xFFu);
-    tcp[2] = static_cast<uint8_t>(dstPort >> 8);
-    tcp[3] = static_cast<uint8_t>(dstPort & 0xFFu);
-    tcp[4] = static_cast<uint8_t>((wireSeq >> 24) & 0xFFu);
-    tcp[5] = static_cast<uint8_t>((wireSeq >> 16) & 0xFFu);
-    tcp[6] = static_cast<uint8_t>((wireSeq >> 8) & 0xFFu);
-    tcp[7] = static_cast<uint8_t>(wireSeq & 0xFFu);
-    tcp[8] = static_cast<uint8_t>((wireAck >> 24) & 0xFFu);
-    tcp[9] = static_cast<uint8_t>((wireAck >> 16) & 0xFFu);
-    tcp[10] = static_cast<uint8_t>((wireAck >> 8) & 0xFFu);
-    tcp[11] = static_cast<uint8_t>(wireAck & 0xFFu);
+    switch_put_be16(tcp + 0u, srcPort);
+    switch_put_be16(tcp + 2u, dstPort);
+    switch_put_be32(tcp + 4u, wireSeq);
+    switch_put_be32(tcp + 8u, wireAck);
     tcp[12] = 0x50u;
     tcp[13] = tcpFlags;
-    tcp[14] = static_cast<uint8_t>(win >> 8);
-    tcp[15] = static_cast<uint8_t>(win & 0xFFu);
+    switch_put_be16(tcp + 14u, win);
     return pkt;
 }
 
@@ -993,27 +961,27 @@ TEST(SwitchWLANOffload, TcpkaConnAddEncodeExactLayoutClampingAndGuards)
     memset(wire, 0xAA, sizeof(wire));
     ASSERT_EQ(swlan_tcpka_conn_add_encode(&ka, wire, sizeof(wire)), SWLAN_TCPKA_CONN_ADD_SIZE);
 
-    EXPECT_EQ(readLe32(wire + 0x00u), 0u);
-    EXPECT_EQ(readLe16(wire + 0x04u), 29u);
-    EXPECT_EQ(readLe16(wire + 0x06u), 89u);
+    EXPECT_EQ(switch_le32(wire + 0x00u), 0u);
+    EXPECT_EQ(switch_le16(wire + 0x04u), 29u);
+    EXPECT_EQ(switch_le16(wire + 0x06u), 89u);
     EXPECT_EQ(memcmp(wire + 0x08u, dstMac, 6u), 0);
     EXPECT_EQ(memcmp(wire + 0x0Eu, srcIp, 4u), 0);
     EXPECT_EQ(memcmp(wire + 0x12u, dstIp, 4u), 0);
-    EXPECT_EQ(readLe16(wire + 0x16u), 0xBEEFu);
-    EXPECT_EQ(readLe16(wire + 0x18u), 51000u);
-    EXPECT_EQ(readLe16(wire + 0x1Au), 5223u);
+    EXPECT_EQ(switch_le16(wire + 0x16u), 0xBEEFu);
+    EXPECT_EQ(switch_le16(wire + 0x18u), 51000u);
+    EXPECT_EQ(switch_le16(wire + 0x1Au), 5223u);
     EXPECT_EQ(wire[0x1Cu], 64u);
     EXPECT_EQ(wire[0x1Du], 0u);
     EXPECT_EQ(wire[0x1Eu], 0u);
     EXPECT_EQ(wire[0x1Fu], 0u);
-    EXPECT_EQ(readLe32(wire + 0x20u), 0xA1B2C3D4u);
-    EXPECT_EQ(readLe32(wire + 0x24u), 0x55667788u);
-    EXPECT_EQ(readLe32(wire + 0x28u), 0u);
-    EXPECT_EQ(readLe16(wire + 0x2Cu), 0x0010u);
-    EXPECT_EQ(readLe16(wire + 0x2Eu), 0x3210u);
+    EXPECT_EQ(switch_le32(wire + 0x20u), 0xA1B2C3D4u);
+    EXPECT_EQ(switch_le32(wire + 0x24u), 0x55667788u);
+    EXPECT_EQ(switch_le32(wire + 0x28u), 0u);
+    EXPECT_EQ(switch_le16(wire + 0x2Cu), 0x0010u);
+    EXPECT_EQ(switch_le16(wire + 0x2Eu), 0x3210u);
     for (size_t i = 0; i < SWLAN_TCPKA_MAX_PAYLOAD; ++i)
         EXPECT_EQ(wire[0x30u + i], 0u) << "payload byte " << i;
-    EXPECT_EQ(readLe32(wire + 0x70u), 0xFFFFFFFEu);
+    EXPECT_EQ(switch_le32(wire + 0x70u), 0xFFFFFFFEu);
 
     swlan_tcpka_conn_add unpacked = {};
     memcpy(&unpacked, wire, sizeof(unpacked));
@@ -1035,31 +1003,31 @@ TEST(SwitchWLANOffload, TcpkaConnAddEncodeExactLayoutClampingAndGuards)
     ka.retry_interval_sec = 0u;
     ka.tcp_flags = 0u;
     ASSERT_EQ(swlan_tcpka_conn_add_encode(&ka, wire, sizeof(wire)), SWLAN_TCPKA_CONN_ADD_SIZE);
-    EXPECT_EQ(readLe16(wire + 0x04u), 1u);
-    EXPECT_EQ(readLe16(wire + 0x06u), 0u);
-    EXPECT_EQ(readLe16(wire + 0x2Cu), SWLAN_TCPKA_TH_ACK);
+    EXPECT_EQ(switch_le16(wire + 0x04u), 1u);
+    EXPECT_EQ(switch_le16(wire + 0x06u), 0u);
+    EXPECT_EQ(switch_le16(wire + 0x2Cu), SWLAN_TCPKA_TH_ACK);
 
     ka.interval_sec = 2u;
     ASSERT_EQ(swlan_tcpka_conn_add_encode(&ka, wire, sizeof(wire)), SWLAN_TCPKA_CONN_ADD_SIZE);
-    EXPECT_EQ(readLe16(wire + 0x04u), 1u);
+    EXPECT_EQ(switch_le16(wire + 0x04u), 1u);
 
     ka.interval_sec = 30u;
     ka.retry_interval_sec = 10u;
     ASSERT_EQ(swlan_tcpka_conn_add_encode(&ka, wire, sizeof(wire)), SWLAN_TCPKA_CONN_ADD_SIZE);
-    EXPECT_EQ(readLe16(wire + 0x04u), 29u);
-    EXPECT_EQ(readLe16(wire + 0x06u), 29u + SWLAN_TCPKA_MIN_ACK_GRACE_SEC);
+    EXPECT_EQ(switch_le16(wire + 0x04u), 29u);
+    EXPECT_EQ(switch_le16(wire + 0x06u), 29u + SWLAN_TCPKA_MIN_ACK_GRACE_SEC);
 
     ka.interval_sec = 0u;
     ka.retry_interval_sec = 1u;
     ASSERT_EQ(swlan_tcpka_conn_add_encode(&ka, wire, sizeof(wire)), SWLAN_TCPKA_CONN_ADD_SIZE);
-    EXPECT_EQ(readLe16(wire + 0x04u), 0u);
-    EXPECT_EQ(readLe16(wire + 0x06u), 1u);
+    EXPECT_EQ(switch_le16(wire + 0x04u), 0u);
+    EXPECT_EQ(switch_le16(wire + 0x06u), 1u);
 
     ka.interval_sec = 65535u;
     ka.retry_interval_sec = 10u;
     ASSERT_EQ(swlan_tcpka_conn_add_encode(&ka, wire, sizeof(wire)), SWLAN_TCPKA_CONN_ADD_SIZE);
-    EXPECT_EQ(readLe16(wire + 0x04u), 65534u);
-    EXPECT_EQ(readLe16(wire + 0x06u), 65535u);
+    EXPECT_EQ(switch_le16(wire + 0x04u), 65534u);
+    EXPECT_EQ(switch_le16(wire + 0x06u), 65535u);
 
     EXPECT_EQ(swlan_tcpka_conn_add_encode(nullptr, wire, sizeof(wire)), 0u);
     EXPECT_EQ(swlan_tcpka_conn_add_encode(&ka, nullptr, sizeof(wire)), 0u);
@@ -1092,15 +1060,15 @@ TEST(SwitchWLANOffload, TcpkaConnEnableAndWakeCauseWireLayouts)
     for (uint32_t id = 1u; id <= SWLAN_TCPKA_MAX_SESSIONS; ++id) {
         memset(en, 0xAA, sizeof(en));
         ASSERT_EQ(swlan_tcpka_conn_enable_encode(id, true, en, sizeof(en)), SWLAN_TCPKA_CONN_ENABLE_SIZE);
-        EXPECT_EQ(readLe32(en + 0x00u), id);
-        EXPECT_EQ(readLe32(en + 0x04u), 1u);
+        EXPECT_EQ(switch_le32(en + 0x00u), id);
+        EXPECT_EQ(switch_le32(en + 0x04u), 1u);
         for (size_t i = 8u; i < sizeof(en); ++i)
             EXPECT_EQ(en[i], 0u);
 
         memset(en, 0xAA, sizeof(en));
         ASSERT_EQ(swlan_tcpka_conn_enable_encode(id, false, en, sizeof(en)), SWLAN_TCPKA_CONN_ENABLE_SIZE);
-        EXPECT_EQ(readLe32(en + 0x00u), id);
-        EXPECT_EQ(readLe32(en + 0x04u), 0u);
+        EXPECT_EQ(switch_le32(en + 0x00u), id);
+        EXPECT_EQ(switch_le32(en + 0x04u), 0u);
     }
 
     EXPECT_EQ(swlan_tcpka_conn_enable_encode(0u, true, en, sizeof(en)), 0u);
@@ -1126,5 +1094,12 @@ TEST(SwitchWLANOffload, SleepKeepaliveStackSnapshotBoundsStayCompact)
                           SWLAN_TCPKA_MAX_SESSIONS * sizeof(swlan_tcp_keepalive) <=
                       1024u,
                   "sleep keepalive stack buffers must stay small for lock-free snapshot collection");
+    static_assert(SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS > SWLAN_MKEEP_ALIVE_PERIOD_MS,
+                  "WoWLAN null keepalive period must be longer than awake period");
     EXPECT_LE(SWLAN_MKEEP_ALIVE_OFFLOAD_COUNT, SWLAN_KEEPALIVE_MAX_FRAMES);
+
+    uint8_t pkt[SWLAN_MKEEP_ALIVE_SIZE] = {};
+    swlan_mkeep_alive_null_encode(pkt, SWLAN_MKEEP_ALIVE_SLOT, SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS);
+    EXPECT_EQ(switch_le32(pkt + 4u), SWLAN_MKEEP_ALIVE_WOW_PERIOD_MS);
+    EXPECT_EQ(pkt[10], SWLAN_MKEEP_ALIVE_SLOT);
 }

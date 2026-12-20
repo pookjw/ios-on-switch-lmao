@@ -60,24 +60,22 @@ uint16_t gMaxRxPost = 255;
 
 uint16_t tcm16(uint32_t a)
 {
-    return static_cast<uint16_t>(gTcm[a] | gTcm[a + 1] << 8);
+    return switch_le16(gTcm + a);
 }
 
 uint32_t tcm32(uint32_t a)
 {
-    return tcm16(a) | static_cast<uint32_t>(tcm16(a + 2)) << 16;
+    return switch_le32(gTcm + a);
 }
 
 void setTcm16(uint32_t a, uint16_t v)
 {
-    gTcm[a] = static_cast<uint8_t>(v);
-    gTcm[a + 1] = static_cast<uint8_t>(v >> 8);
+    switch_put_le16(gTcm + a, v);
 }
 
 void setTcm32(uint32_t a, uint32_t v)
 {
-    setTcm16(a, static_cast<uint16_t>(v));
-    setTcm16(a + 2, static_cast<uint16_t>(v >> 16));
+    switch_put_le32(gTcm + a, v);
 }
 
 void resetTcm()
@@ -95,28 +93,6 @@ void resetTcm()
     setTcm16(kRingInfo + 52, 40);  // max_flowrings (v5: with the two common submission rings)
 }
 
-uint16_t le16(const uint8_t *p)
-{
-    return static_cast<uint16_t>(p[0] | p[1] << 8);
-}
-
-uint32_t le32(const uint8_t *p)
-{
-    return le16(p) | static_cast<uint32_t>(le16(p + 2)) << 16;
-}
-
-void put16(uint8_t *p, uint16_t v)
-{
-    p[0] = static_cast<uint8_t>(v);
-    p[1] = static_cast<uint8_t>(v >> 8);
-}
-
-void put32(uint8_t *p, uint32_t v)
-{
-    put16(p, static_cast<uint16_t>(v));
-    put16(p + 2, static_cast<uint16_t>(v >> 16));
-}
-
 // ---- the firmware ----------------------------------------------------------------------------------------------------
 struct Frame {
     std::vector<uint8_t> bytes;
@@ -131,7 +107,7 @@ Frame makeFrame(uint32_t seq, size_t length)
         f.bytes[i] = static_cast<uint8_t>((seq * 131 + i * 7) & 0xFF);
     f.bytes[12] = 0x08;  // IPv4
     f.bytes[13] = 0x00;
-    put32(f.bytes.data() + 14, seq);
+    switch_put_le32(f.bytes.data() + 14, seq);
     return f;
 }
 
@@ -250,10 +226,10 @@ public:
         uint8_t item[32] = {};
         item[0] = 0x12;
         item[1] = f.ifidx;
-        put32(item + 4, id);
-        put16(item + 14, length);
-        put16(item + 16, offset);
-        put16(item + 18, f.kind);
+        switch_put_le32(item + 4, id);
+        switch_put_le16(item + 14, length);
+        switch_put_le16(item + 16, offset);
+        switch_put_le16(item + 18, f.kind);
         if (!push(2, item))
             throw std::runtime_error("rx complete ring full");
         return true;
@@ -271,8 +247,8 @@ public:
         memcpy(va(pa) + offset, bytes.data(), bytes.size());
         uint8_t item[24] = {};
         item[0] = 0x0e;
-        put32(item + 4, id);
-        put16(item + 12, length);
+        switch_put_le32(item + 4, id);
+        switch_put_le16(item + 12, length);
         if (!push(0, item))
             throw std::runtime_error("event complete ring full");
     }
@@ -290,9 +266,9 @@ public:
     {
         uint8_t item[16] = {};
         item[0] = 0x10;
-        put32(item + 4, id);
-        put16(item + 8, status);
-        put16(item + 10, ring);
+        switch_put_le32(item + 4, id);
+        switch_put_le16(item + 8, status);
+        switch_put_le16(item + 10, ring);
         if (!push(1, item))
             throw std::runtime_error("tx complete ring full");
     }
@@ -301,8 +277,8 @@ public:
     {
         uint8_t item[24] = {};
         item[0] = 0x06;
-        put16(item + 8, deleteStatus);
-        put16(item + 10, ring);
+        switch_put_le16(item + 8, deleteStatus);
+        switch_put_le16(item + 10, ring);
         if (!push(0, item))
             throw std::runtime_error("control complete ring full");
     }
@@ -340,7 +316,7 @@ public:
     void completeIoctl(uint16_t transaction, uint32_t command, uint32_t value = 0x12345678, int16_t status = 0)
     {
         uint8_t bytes[4];
-        put32(bytes, value);
+        switch_put_le32(bytes, value);
         completeIoctlBytes(transaction, command, bytes, sizeof(bytes), status);
     }
 
@@ -355,11 +331,11 @@ public:
             memcpy(va(pa), bytes, length);
         uint8_t out[24] = {};
         out[0] = 0x0C;
-        put32(out + 4, id);
-        put16(out + 8, static_cast<uint16_t>(status));
-        put16(out + 12, length);
-        put16(out + 14, transaction);
-        put32(out + 16, command);
+        switch_put_le32(out + 4, id);
+        switch_put_le16(out + 8, static_cast<uint16_t>(status));
+        switch_put_le16(out + 12, length);
+        switch_put_le16(out + 14, transaction);
+        switch_put_le32(out + 16, command);
         if (!push(0, out))
             throw std::runtime_error("control complete ring full");
     }
@@ -370,39 +346,39 @@ private:
         uint8_t out[24] = {};
         switch (item[0]) {
         case 0x0B:
-            ioctlBuffers.emplace_back(le32(item + 4), le32(item + 16));
+            ioctlBuffers.emplace_back(switch_le32(item + 4), switch_le32(item + 16));
             return;
         case 0x0D:
-            eventBuffers.emplace_back(le32(item + 4), le32(item + 16));
+            eventBuffers.emplace_back(switch_le32(item + 4), switch_le32(item + 16));
             return;
         case 0x09: {  // an ioctl: its answer (four bytes) into the oldest response buffer
-            ioctlIn = le16(item + 14);
-            ioctlOut = le16(item + 16);
-            ioctlTrans = le16(item + 12);
-            ioctlCmd = le32(item + 8);
-            ioctlBytes.assign(va(le32(item + 24)), va(le32(item + 24)) + ioctlIn);
+            ioctlIn = switch_le16(item + 14);
+            ioctlOut = switch_le16(item + 16);
+            ioctlTrans = switch_le16(item + 12);
+            ioctlCmd = switch_le32(item + 8);
+            ioctlBytes.assign(va(switch_le32(item + 24)), va(switch_le32(item + 24)) + ioctlIn);
             if (!holdIoctl)
                 completeIoctl(ioctlTrans, ioctlCmd);
             return;
         }
         case 0x03: {  // flow ring create
             memcpy(lastFlowSource, item + 14, sizeof lastFlowSource);
-            const uint16_t flowId = le16(item + 22);
+            const uint16_t flowId = switch_le16(item + 22);
             Ring &f = h2d[flowId];
-            f.items = le16(item + 28);
-            f.size = le16(item + 30);
-            f.pa = le32(item + 32);
+            f.items = switch_le16(item + 28);
+            f.size = switch_le16(item + 30);
+            f.pa = switch_le32(item + 32);
             f.pos = 0;
             f.live = true;
             setTcm16(kH2DR + 4 * flowId, 0);
             out[0] = 0x04;
-            put16(out + 10, flowId);
+            switch_put_le16(out + 10, flowId);
             break;
         }
         case 0x05:
             ++deletes;
             if (!holdDeletes)
-                completeDelete(le16(item + 8));
+                completeDelete(switch_le16(item + 8));
             return;
         default:
             return;
@@ -418,20 +394,20 @@ private:
         if (id == 1) {
             if (item[0] != 0x11)
                 throw std::runtime_error("rx post ring: not a buffer post");
-            rxBuffers.emplace_back(le32(item + 4), le32(item + 24));
+            rxBuffers.emplace_back(switch_le32(item + 4), switch_le32(item + 24));
             return;
         }
         if (item[0] != 0x0F)
             throw std::runtime_error("flow ring: not a TX post");
-        const uint32_t dataPa = le32(item + 32);
+        const uint32_t dataPa = switch_le32(item + 32);
         if (dataPa & 15u)
             throw std::runtime_error("TX post payload DMA address is not 16-byte aligned");
         Frame f;
         f.bytes.assign(item + 8, item + 22);
         const uint8_t *payload = va(dataPa);
-        f.bytes.insert(f.bytes.end(), payload, payload + le16(item + 42));
+        f.bytes.insert(f.bytes.end(), payload, payload + switch_le16(item + 42));
         txSeen.push_back(std::move(f));
-        txHeld.push_back({le32(item + 4), static_cast<uint16_t>(id)});
+        txHeld.push_back({switch_le32(item + 4), static_cast<uint16_t>(id)});
     }
 };
 
@@ -1240,11 +1216,11 @@ TEST(SwitchWlanMsgbuf, IoctlRejectsMismatchedCompletionsAndRecyclesTheirBuffers)
         REQUIRE(gMb.replyReady());
         EXPECT_EQ(gMb.replyStatus(), -23);
         EXPECT_EQ(gMb.replyLength(), 4u);
-        EXPECT_EQ(le32(gMb.replyData()), 0x87654321u);
+        EXPECT_EQ(switch_le32(gMb.replyData()), 0x87654321u);
         gFw.completeIoctl(transaction, 262, 0xDEADBEEF);
         firmware();
         EXPECT_EQ(gMb.replyStatus(), -23);
-        EXPECT_EQ(le32(gMb.replyData()), 0x87654321u);
+        EXPECT_EQ(switch_le32(gMb.replyData()), 0x87654321u);
         gFw.serviceH2D();
         EXPECT_EQ(gFw.ioctlBuffers.size(), 8u);
     });
@@ -1438,7 +1414,7 @@ TEST(SwitchWlanMsgbuf, RecoveryRequestWaitsForTheRealIoctlCompletionWithoutMaski
         if (recovery.canService(true, false, false))
             interrupts();
         REQUIRE(gMb.replyReady());
-        EXPECT_EQ(le32(gMb.replyData()), 0x12345678u);
+        EXPECT_EQ(switch_le32(gMb.replyData()), 0x12345678u);
         EXPECT_EQ(gFw.mbMask, 0x00ff0300u);
         ioctlBusy = false;
         EXPECT_TRUE(recovery.canReset(ioctlBusy));
@@ -1474,7 +1450,7 @@ TEST(SwitchWlanMsgbuf, PendingIoctlKeepsItsInputBufferAndCannotAnswerTheNextRequ
         firmware();
         REQUIRE(gMb.replyReady());
         EXPECT_EQ(gMb.replyStatus(), 0);
-        EXPECT_EQ(le32(gMb.replyData()), 0x12345678u);
+        EXPECT_EQ(switch_le32(gMb.replyData()), 0x12345678u);
         gFw.serviceH2D();
         EXPECT_EQ(gFw.ioctlBuffers.size(), 8u);
     });
@@ -1632,6 +1608,50 @@ TEST(SwitchWlanMsgbuf, D3InformAndAckHandshake)
         gMb.informD0();
         EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_AWAKE);
         EXPECT_EQ(tcm32(kHtodMb), 0x00000010u);
+    });
+}
+
+TEST(SwitchWlanMsgbuf, D3AckSkipsDrainRearmAndDoorbellsUntilD0)
+{
+    ExpectPassesInFreshProcess([] {
+        REQUIRE(bringUp());
+        setTcm32(kShared + 40, kHtodMb);
+        char why[200] = "";
+        REQUIRE(gMb.attach(&gChip, onEvent, onFrame, nullptr, why, sizeof why));
+        gFw.attach();
+        gMb.enableInterrupts();
+        firmware();
+        resetCounts();
+
+        REQUIRE(gMb.informD3());
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_D3_INFORMED);
+        setTcm32(kHtodMb, 0);
+
+        const Frame f = makeFrame(42, 128);
+        REQUIRE(gFw.receive(f));
+        setTcm32(kDtohMb, 0x00000001u);
+        gFw.mbInt |= 0x0100u;
+
+        resetCounts();
+        bool halted = false;
+        gMb.service(&halted, true);
+        EXPECT_FALSE(halted);
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_D3_ACKED);
+        EXPECT_EQ(gFw.mbMask, 0u);
+        EXPECT_EQ(gCount.doorbells, 0u);
+        EXPECT_EQ(gMb.lastDrainFrames(), 0u);
+        EXPECT_TRUE(gReceived.empty());
+
+        gMb.drainPending();
+        EXPECT_EQ(gCount.doorbells, 0u);
+        EXPECT_TRUE(gReceived.empty());
+
+        gMb.informD0();
+        EXPECT_EQ(gMb.dsState(), swlan::Msgbuf::DS_AWAKE);
+        gMb.enableInterrupts();
+        gMb.drainPending();
+        ASSERT_EQ(gReceived.size(), 1u);
+        EXPECT_EQ(gReceived[0].bytes, f.bytes);
     });
 }
 

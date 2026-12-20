@@ -79,6 +79,12 @@ TEST(SwitchPowerAuditSource, DfllLandingVirtualTempsCltmAndPmicHardening)
     const std::string pmic = SourceText("../SwitchPMIC.cpp");
     EXPECT_THAT(pmic, HasSubstr("max77620::rtcLock()"));
     EXPECT_THAT(Body(pmic, "void SwitchRTC::stop("), HasSubstr("OSSafeReleaseNULL(pmSettingHandle)"));
+    EXPECT_THAT(Body(pmic, "int haltRestart("), HasSubstr("switch_can_sleep_context()"));
+    EXPECT_THAT(Body(pmic, "int haltRestart("), HasSubstr("switch_pmic_mark_suspend()"));
+    EXPECT_THAT(Body(pmic, "int haltRestart("), HasSubstr("kCarSclkBurstPolicy"));
+    EXPECT_THAT(Body(pmic, "int haltRestart("), HasSubstr("native_legacy_display_set_scanout(true)"));
+    EXPECT_THAT(Body(pmic, "extern \"C\" int switch_pmic_start("), HasSubstr("withHardPowerOff12s("));
+    EXPECT_THAT(Body(pmic, "extern \"C\" void switch_rtc_interrupt("), HasSubstr("max77620::rtcLock()"));
 
     const std::string mark = SourceText("../SwitchPowerMark.cpp");
     const std::string markNow = Body(mark, "extern \"C\" void switch_pmic_mark_now(");
@@ -87,5 +93,19 @@ TEST(SwitchPowerAuditSource, DfllLandingVirtualTempsCltmAndPmicHardening)
     EXPECT_THAT(markNow.substr(wrote), Not(HasSubstr("rtcQuiet")));
     EXPECT_THAT(Body(mark, "extern \"C\" void switch_pmic_mark_suspend("), HasSubstr("thread_call_cancel_wait"));
     EXPECT_THAT(Body(mark, "extern \"C\" void switch_pmic_mark_suspend("), HasSubstr("rtcQuiet(true)"));
+    EXPECT_THAT(Body(mark, "extern \"C\" void switch_pmic_mark_flush("), HasSubstr("gMarkSuspended"));
+    EXPECT_THAT(Body(mark, "extern \"C\" void switch_pmic_flag_now("), HasSubstr("switch_can_sleep_context()"));
+
+    const std::string thermal = SourceText("../SwitchThermal.cpp");
+    const std::string flight = SourceText("../../../kits/SwitchLock/SwitchAsyncFlight.h");
+    EXPECT_THAT(Body(thermal, "void SwitchThermal::drainTmpI2c()"), HasSubstr("i2cFlight.drainTimeoutMs("));
+    EXPECT_THAT(Body(flight, "bool drainTimeoutMs("), HasSubstr("IOLockSleepDeadline("));
+    EXPECT_THAT(Body(thermal, "bool SwitchThermal::setCurrentLimit()"),
+                HasSubstr("tegra_i2c_read(kPmicBus, cpuRail, kMax77812M4Cfg"));
+    EXPECT_THAT(Body(thermal, "void SwitchThermal::restoreCpu("), HasSubstr("kSourceDfll"));
+    EXPECT_THAT(Body(thermal, "void SwitchThermal::fanPowerOn()"),
+                HasSubstr("switch_mmio_read32(car, CLK_SOURCE_PWM) != kPwmSource"));
+    EXPECT_THAT(Body(thermal, "bool SwitchThermal::raiseCpu("),
+                HasSubstr("(outb & 0xffffu) | (keptOutb & 0xffff0000u)"));
 }
 }  // namespace

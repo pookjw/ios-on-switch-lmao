@@ -295,18 +295,12 @@ constexpr unsigned kNvdecPartition = 25;
 
 bool powerUp(bool *wasOn)
 {
-    switch_car_write(CLK_SOURCE_NVJPG, switch_engine_clock_source(SWITCH_ENGINE_BUS_C2, &gClockKHz));
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn)) {
-        snprintf(gLine, sizeof(gLine),
-                 "J1 FAIL partition %u did not come up (PWRGATE_STATUS %#x REMOVE_CLAMPING_CMD %#x CLAMP_STATUS %#x "
-                 "CLK_OUT_ENB_Y %#x RST_DEVICES_Y %#x)",
-                 kPartition, switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_Y),
-                 switch_car_read(RST_DEVICES_Y));
+    if (!switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_NVJPG,
+                                      switch_engine_clock_source(SWITCH_ENGINE_BUS_C2, &gClockKHz), gJpg, kProd,
+                                      sizeof(kProd) / sizeof(kProd[0]), "J1", CLK_OUT_ENB_Y, RST_DEVICES_Y, "Y", gLine,
+                                      sizeof(gLine), false))
         return false;
-    }
-    switch_engine_prod(gJpg, kProd, sizeof(kProd) / sizeof(kProd[0]));
+    tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVJPG);
     return true;
 }
 
@@ -359,6 +353,9 @@ void engineOff()
     switch_car_reset_assert(kClock);
     IODelay(2);
     switch_car_clock_disable(kClock);
+    if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVJPG) && !switch_pmc_partition_is_on(kNvdecPartition) &&
+        switch_pmc_partition_is_on(kPartition))
+        (void)switch_pmc_partition_off(kPartition);
 }
 
 void engineSuspend();
@@ -524,7 +521,7 @@ void bringUp(void *, wait_result_t)
     }
     haveGate = true;
     __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_NVJPG, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     tegra_nvjpg_publish();  // a FAIL line is its own; the engine stays up, unused
 }
@@ -650,8 +647,12 @@ int gateOff(void *, bool)
     IOLock *power = tegra_nvdec_power_lock();
     IOLockLock(power);
     gErrors.off();
-    const bool off =
-        switch_pmc_partition_is_on(kNvdecPartition) ? switch_engine_quiesce(kPower) : switch_engine_power_down(kPower);
+    bool off = switch_engine_quiesce(kPower);
+    if (off) {
+        const bool lastOwner = tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVJPG);
+        if (lastOwner && !switch_pmc_partition_is_on(kNvdecPartition))
+            off = switch_pmc_partition_off(kPartition);
+    }
     IOLockUnlock(power);
     if (off) {
         if (auto reclaim = __atomic_load_n(&gIdleReclaim, __ATOMIC_ACQUIRE))
@@ -697,13 +698,5 @@ void engineResume()
 extern "C" int tegra_nvjpg_probe(void)
 {
     static volatile int started;
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraNVJPG: could not start the bring-up thread\n");
-        return -1;
-    }
-    thread_deallocate(thread);
-    return 0;
+    return switch_engine_probe_start(&started, bringUp, "TegraNVJPG");
 }

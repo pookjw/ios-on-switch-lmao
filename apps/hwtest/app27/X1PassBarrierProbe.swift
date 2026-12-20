@@ -204,10 +204,7 @@ enum X1PassBarrierProbe {
             finding.verdict = .fail
             finding.note = "production's pass barriers read other texels than today's"
         }
-        let none = ledger.cells.compactMap { cell in
-            ledger.tallies[cell]?["none"].map { "\(cell):\($0.trials):\($0.mismatchedTrials)" }
-        }
-        finding.metrics.set("none_cells", none.joined(separator: ","))
+        finding.metrics.set("none_cells", ledger.cellSummary("none"))
         finding.metrics.set("control_vs_cpu", controlVsCpu)
         finding.metrics.set("skipped", skipped.isEmpty ? "-" : skipped.joined(separator: ","))
         if controlVsCpu > 0 {
@@ -236,12 +233,15 @@ enum X1PassBarrierProbe {
             var mipViews: [[MTLTexture]] = []
             for _ in 0 ..< 2 {
                 if cell.shape == .mip {
-                    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                        pixelFormat: kit.format, width: cell.width, height: cell.height, mipmapped: true
+                    let descriptor = MTLTextureDescriptor.texture2D(
+                        kit.format,
+                        cell.width,
+                        cell.height,
+                        mipmapped: true,
+                        usage: [.renderTarget, .shaderRead],
+                        storage: .private,
+                        mipmaps: 4
                     )
-                    descriptor.mipmapLevelCount = 4
-                    descriptor.usage = [.renderTarget, .shaderRead]
-                    descriptor.storageMode = .private
                     guard let t = kit.gpu.device.makeTexture(descriptor: descriptor) else { return nil }
                     targets.append(t)
                     var perTarget: [MTLTexture] = []

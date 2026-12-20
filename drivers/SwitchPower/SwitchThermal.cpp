@@ -102,12 +102,13 @@
 //     the generic timer is not on CCLK, and TegraI2C serializes I2C5 with the GPU's VDD_GPU traffic (it
 //     writes M1_VOUT and EN_CTRL, never M4).
 //   * DFLL on demand (the default): L4T's normal mode, the DFLL in closed loop (drivers/TegraDFLL,
-//     vendored clk-dfll.c), entered at 1785 MHz (Horizon's boost clock, the most this port ever runs:
-//     TEGRA_DFLL_CPU_MAX_HZ), then moved by SwitchPerfGovernor.cpp between the DFLL's own OPP rows from the CVB Vmin
-//     row (918 MHz at 620 mV on speedo 1659) up to 1785 MHz as the scheduler's load, touches, missed frames and
-//     launches ask; the boot holds the top until System Boot Complete. Each pair is L4T's: the DFLL's CVB voltage for
-//     that row, set by the DFLL itself over its I2C master. A rate the DFLL refuses fails that request alone (one
-//     line, SwitchThermalDfll.h): the DFLL keeps the rate it runs and the governor's next tick asks again.
+//     vendored clk-dfll.c), entered at 1785 MHz (Horizon's boost clock, the most this port runs), then moved by
+//     SwitchPerfGovernor.cpp between the DFLL's own OPP rows from the CVB Vmin row (918 MHz at 620 mV on speedo 1659)
+//     up to 1785 MHz as the scheduler's load, touches, missed frames and launches ask; the boot holds the top until
+//     System Boot Complete. Each pair is L4T's: the DFLL's CVB voltage for that row; the rail itself is what the closed
+//     loop finds the DVCO needs, never above the LUT's top or the thermal cap. A rate the DFLL refuses fails that
+//     request alone (one line, SwitchThermalDfll.h): the DFLL keeps the rate it runs and the governor's next tick asks
+//     again.
 //   * governed false on the DFLL: the same DFLL, fixed at the measured top (the 1785 MHz row, else 1683), at the per-chip
 //     CVB voltage (roughly 875-1015 mV for CPU speedos 1850-1450). In both DFLL modes the thermal trips do not drop
 //     the clock; they set the DFLL's L4T voltage cap and floor indices (cap 1060 mV from 64 C, 1010 mV from 84 C,
@@ -162,6 +163,7 @@
 #include "SwitchPllxStart.h"
 #include "SwitchPower.h"
 #include "SwitchPowerBudget.h"
+#include "../../kits/SwitchLock/SwitchAsyncFlight.h"
 #include "SwitchEMC.h"
 #include "SwitchEMCGovernor.h"
 #include "SwitchPowerStats.h"
@@ -173,6 +175,7 @@
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 extern "C" int tegra_gm20b_bringup_busy(void);  // drivers/TegraGM20B/TegraGM20B.cpp
 
@@ -221,7 +224,6 @@ enum : uint32_t {
     CCLKG_BURST_POLICY = 0x368,
     SUPER_CCLKG_DIVIDER = 0x36c,
     PLLP_BASE = 0x0a0,
-    PLLP_OUTB = 0x0a8,
     CLK_OUT_ENB_Y = 0x298,
     CLK_ENB_Y_SET = 0x29c,
     CLK_ENB_Y_CLR = 0x2a0,
@@ -232,7 +234,6 @@ enum : uint32_t {
 constexpr uint32_t kPwmClock = 1u << 17;
 constexpr uint32_t kPllpOutCpu = 1u << 31;   // bank Y bit 31: the PLLP branch to the CPU (hekate CLK_Y_PLLP_OUT_CPU)
 constexpr uint32_t kOut4Running = 3u << 16;  // PLLP_OUTB OUT4 RSTN (16) and CLKEN (17), divider 31:24
-constexpr unsigned kSourcePllpOut4 = 5;      // CCLK_G source pll_p_out4 (clk-tegra-super-gen4.c cclk_g_parents_gen5)
 constexpr uint32_t kPwmSource = (6u << 29) | 4u;  // CLK_M, 7.1 divider 4 (/3): 6.4 MHz (hekate _clock_pwm)
 
 // Power management controller (hekate bdk/soc/pmc_t210.h): GPIO pads powered and at 1.8 V.
@@ -287,7 +288,7 @@ enum : uint8_t {
     ManufacturerID = 0xfe,
 };
 
-constexpr uint8_t kConfigShutdown = 0x40, kStatusOpen = 0x04;
+constexpr uint8_t kConfigAlertMask = 0x80, kConfigShutdown = 0x40, kStatusOpen = 0x04;
 constexpr uint8_t kTexasInstruments = 0x55;
 constexpr uint8_t kRateFourPerSecond = 6;
 
@@ -349,11 +350,12 @@ constexpr uint8_t kPeakCurrentMask = 0x70, kPeakCurrent7200mA = 7u << 4, kVersio
 
 // DFLL mode: the 1785 MHz CVB row (an exact multiple of the DFLL's 25.5 MHz step) and L4T's
 // T210B01 thermal boundaries for the DFLL's floor and cap indices (dt-bindings/thermal/tegra210b01-trips.h
-// TEGRA210B01_DFLL_THERMAL_FLOOR_0 / _CAP_0 / _CAP_1; 1 C hysteresis as the DT trips).
+// TEGRA210B01_DFLL_THERMAL_FLOOR_0 / _CAP_0 / _CAP_1; 1 C hysteresis as the DT trips), read here on the TMP451's remote
+// diode.
 constexpr unsigned long kDfllRateHz = 1785000000UL;
-static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "never above Horizon's boost clock");
-constexpr int kDfllFloorWarmMilliC = 20000, kDfllCap1MilliC = 64000, kDfllCap2MilliC = 84000;
-constexpr int kDfllBoundaries[] = {kDfllFloorWarmMilliC, kDfllCap1MilliC, kDfllCap2MilliC};
+static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "a DFLL rate");
+constexpr int kDiodeFloorWarmMilliC = 20000, kDiodeCap1MilliC = 64000, kDiodeCap2MilliC = 84000;
+constexpr int kDiodeBoundaries[] = {kDiodeFloorWarmMilliC, kDiodeCap1MilliC, kDiodeCap2MilliC};
 
 volatile uint8_t *mapThermalMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
 {
@@ -436,20 +438,21 @@ class SwitchThermal : public IOService {
     IOInterruptEventSource *i2cDone = nullptr;
     IOSimpleLock *evalLock = nullptr;
     IOLock *perfLock = nullptr;
-    IOLock *i2cDrainLock = nullptr;
+    SwitchAsyncFlight i2cFlight = {};
     thread_call_t perfCall = nullptr;
     volatile uint8_t *car = nullptr, *gpio = nullptr, *pinmux = nullptr, *pwm = nullptr, *pmc = nullptr;
     volatile uint8_t *fuse = nullptr, *apbMisc = nullptr;
     const Profile *profile = &kProfiles[1];
-    unsigned level = 0, drive = ~0u, alertCount = 0;
-    uint64_t alertWindowStart = 0, tachLastOkNs = 0;
+    unsigned level = 0, drive = ~0u;
+    switch_burst_window alertBurst = {};
+    uint64_t tachLastOkNs = 0;
     bool alertArmed = false, tachArmed = false, fanStalled = false;
     bool sensorReady = false, announced = false, reportedFailure = false, socThermListening = false;
     bool asleep = false;  // from suspend to resume: SOC_THERM's events start no evaluation
     bool reportedCritical = false;
-    bool evalPending = false, i2cInFlight = false;
+    bool evalPending = false;
     bool perfRaiseQueued = false, perfRestoreQueued = false, perfDfllThermalQueued = false;
-    int i2cStatus = 0, perfRaiseSoc = 0, perfThermalSoc = 0;
+    int perfRaiseSoc = 0, perfThermalSoc = 0;
     char restoreWhy[64] = "";
     CpuDown restoreDown = CpuDown::Again;
     TmpOp tmpOp = TmpOp::Idle;
@@ -510,6 +513,7 @@ class SwitchThermal : public IOService {
     void failTmpEval();
     void finishTmpOp();
     void drainTmpI2c();
+    void quiesce(bool forShutdown);
     void scheduleRaiseCpu(int soc);
     void scheduleRestoreCpu(const char *why, CpuDown down);
     void scheduleDfllThermal(int soc);
@@ -535,7 +539,7 @@ class SwitchThermal : public IOService {
     void resumeDfll();
     void dfllRefused(unsigned long hz, int err);
     bool startGovernor(char *why, size_t len);
-    static void governorLimits();
+    void governorLimits();
     static void governorSignal(void *ctx, unsigned cpu);
     static void governorFired(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void governorRestoreFired(OSObject *owner, IOInterruptEventSource *sender, int count);
@@ -664,7 +668,8 @@ void SwitchThermal::fanPowerOn()
 {
     // The PWM block must be clocked and out of reset before its registers are touched. Left alone
     // if something already runs it (hekate's Nyx enables it and keeps it on after its fan stops).
-    if (!(switch_mmio_read32(car, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(car, RST_DEVICES_L) & kPwmClock)) {
+    if (!(switch_mmio_read32(car, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(car, RST_DEVICES_L) & kPwmClock) ||
+        switch_mmio_read32(car, CLK_SOURCE_PWM) != kPwmSource) {
         switch_mmio_write32(car, RST_DEV_L_SET, kPwmClock);
         switch_mmio_write32(car, CLK_ENB_L_CLR, kPwmClock);
         switch_mmio_write32(car, CLK_SOURCE_PWM, kPwmSource);
@@ -749,32 +754,15 @@ void SwitchThermal::failSafe(const char *what, int err)
 void SwitchThermal::tmpI2cCallback(void *ctx, int status)
 {
     auto *self = static_cast<SwitchThermal *>(ctx);
-    __atomic_store_n(&self->i2cStatus, status, __ATOMIC_RELEASE);
-    if (self->i2cDrainLock) {
-        IOLockLock(self->i2cDrainLock);
-        self->i2cInFlight = false;
-        IOLockWakeup(self->i2cDrainLock, &self->i2cInFlight, false);
-        IOLockUnlock(self->i2cDrainLock);
-    }
-    if (self->i2cDone)
-        self->i2cDone->interruptOccurred(nullptr, nullptr, 0);
+    self->i2cFlight.complete(status, self->i2cDone);
 }
 
 bool SwitchThermal::submitTmpRead(uint8_t reg, uint8_t *dst)
 {
-    if (i2cDrainLock) {
-        IOLockLock(i2cDrainLock);
-        i2cInFlight = true;
-        IOLockUnlock(i2cDrainLock);
-    }
+    i2cFlight.begin();
     const int err = tegra_i2c_read_async(kBus, &i2cReq, kSensor, reg, dst, 1, &SwitchThermal::tmpI2cCallback, this);
     if (err) {
-        if (i2cDrainLock) {
-            IOLockLock(i2cDrainLock);
-            i2cInFlight = false;
-            IOLockWakeup(i2cDrainLock, &i2cInFlight, false);
-            IOLockUnlock(i2cDrainLock);
-        }
+        i2cFlight.abort();
         return false;
     }
     return true;
@@ -782,19 +770,10 @@ bool SwitchThermal::submitTmpRead(uint8_t reg, uint8_t *dst)
 
 bool SwitchThermal::submitTmpWrite(uint8_t reg, uint8_t val)
 {
-    if (i2cDrainLock) {
-        IOLockLock(i2cDrainLock);
-        i2cInFlight = true;
-        IOLockUnlock(i2cDrainLock);
-    }
+    i2cFlight.begin();
     const int err = tegra_i2c_write_async(kBus, &i2cReq, kSensor, reg, &val, 1, &SwitchThermal::tmpI2cCallback, this);
     if (err) {
-        if (i2cDrainLock) {
-            IOLockLock(i2cDrainLock);
-            i2cInFlight = false;
-            IOLockWakeup(i2cDrainLock, &i2cInFlight, false);
-            IOLockUnlock(i2cDrainLock);
-        }
+        i2cFlight.abort();
         return false;
     }
     return true;
@@ -802,12 +781,8 @@ bool SwitchThermal::submitTmpWrite(uint8_t reg, uint8_t val)
 
 void SwitchThermal::drainTmpI2c()
 {
-    if (!i2cDrainLock)
-        return;
-    IOLockLock(i2cDrainLock);
-    while (i2cInFlight)
-        IOLockSleep(i2cDrainLock, &i2cInFlight, THREAD_UNINT);
-    IOLockUnlock(i2cDrainLock);
+    if (!i2cFlight.drainTimeoutMs(500))
+        IOLog("SwitchThermal: TMP451 I2C still in flight after 500 ms\n");
 }
 
 // The window in which the fan level cannot change: up to the next trip, down to this level's trip
@@ -826,7 +801,7 @@ bool SwitchThermal::armAlert(int soc, int pcb)
     int socDown = level ? sensorFor(profile->soc, down) : -1000;
     if (raised && dfllMode) {
         // The next DFLL floor/cap boundary either way, so each index change comes by interrupt.
-        for (const int boundary : kDfllBoundaries) {
+        for (const int boundary : kDiodeBoundaries) {
             if (boundary > soc && socUp > boundary)
                 socUp = boundary;
             if (boundary <= soc && socDown < boundary - kPerfHysteresisMilliC)
@@ -1071,11 +1046,17 @@ bool SwitchThermal::preparePerf()
 bool SwitchThermal::setCurrentLimit()
 {
     using namespace switchclk;
-    const uint8_t want = static_cast<uint8_t>((m4Cfg & ~static_cast<unsigned>(kPeakCurrentMask)) | kPeakCurrent7200mA);
+    uint8_t curCfg = m4Cfg;
+    int err = tegra_i2c_read(kPmicBus, cpuRail, kMax77812M4Cfg, &curCfg, 1);
+    if (err) {
+        IOLog("SwitchPerf: CPU raise stopped at step %u: MAX77812 M4_CFG read failed (I2C5 %d)\n", kStepCurrentLimit,
+              err);
+        return false;
+    }
+    const uint8_t want = static_cast<uint8_t>((curCfg & ~static_cast<unsigned>(kPeakCurrentMask)) | kPeakCurrent7200mA);
     uint8_t check = 0;
-    int err = 0;
-    trace("step %u: MAX77812 0x%02x M4_CFG 0x%02x -> 0x%02x (7.2 A)", kStepCurrentLimit, cpuRail, m4Cfg, want);
-    if (want != m4Cfg)
+    trace("step %u: MAX77812 0x%02x M4_CFG 0x%02x -> 0x%02x (7.2 A)", kStepCurrentLimit, cpuRail, curCfg, want);
+    if (want != curCfg)
         err = tegra_i2c_write(kPmicBus, cpuRail, kMax77812M4Cfg, &want, 1);
     if (!err)
         err = tegra_i2c_read(kPmicBus, cpuRail, kMax77812M4Cfg, &check, 1);
@@ -1128,8 +1109,9 @@ bool SwitchThermal::raiseCpu(int soc)
         const unsigned found = readCpu(car).kHz;
         pllxLost = false;
         // Every relock parks the cluster on PLLP_OUT4, which preparePerf found running at boot.
-        if ((switch_mmio_read32(car, PLLP_OUTB) & kOut4Running) != kOut4Running) {
-            switch_mmio_write32(car, PLLP_OUTB, keptOutb);
+        const uint32_t outb = switch_mmio_read32(car, PLLP_OUTB);
+        if ((outb & kOut4Running) != kOut4Running) {
+            switch_mmio_write32(car, PLLP_OUTB, (outb & 0xffffu) | (keptOutb & 0xffff0000u));
             (void)switch_mmio_read32(car, PLLP_OUTB);
             IODelay(2);
         }
@@ -1246,20 +1228,20 @@ bool SwitchThermal::raiseCpu(int soc)
 // change. Work loop only.
 void SwitchThermal::updateDfllThermal(int soc)
 {
-    unsigned floorIndex = soc >= kDfllFloorWarmMilliC ? TEGRA_DFLL_FLOOR_WARM : TEGRA_DFLL_FLOOR_COLD;
-    if (dfllFloor == TEGRA_DFLL_FLOOR_WARM && soc >= kDfllFloorWarmMilliC - kPerfHysteresisMilliC) {
+    unsigned floorIndex = soc >= kDiodeFloorWarmMilliC ? TEGRA_DFLL_FLOOR_WARM : TEGRA_DFLL_FLOOR_COLD;
+    if (dfllFloor == TEGRA_DFLL_FLOOR_WARM && soc >= kDiodeFloorWarmMilliC - kPerfHysteresisMilliC) {
         floorIndex = TEGRA_DFLL_FLOOR_WARM;
     }
     unsigned capIndex = TEGRA_DFLL_CAP_NONE;
-    if (soc >= kDfllCap2MilliC) {
+    if (soc >= kDiodeCap2MilliC) {
         capIndex = TEGRA_DFLL_CAP_1010MV;
-    } else if (soc >= kDfllCap1MilliC) {
+    } else if (soc >= kDiodeCap1MilliC) {
         capIndex = TEGRA_DFLL_CAP_1060MV;
     }
-    if (dfllCap == TEGRA_DFLL_CAP_1010MV && soc >= kDfllCap2MilliC - kPerfHysteresisMilliC)
+    if (dfllCap == TEGRA_DFLL_CAP_1010MV && soc >= kDiodeCap2MilliC - kPerfHysteresisMilliC)
         capIndex = TEGRA_DFLL_CAP_1010MV;
     if (dfllCap == TEGRA_DFLL_CAP_1060MV && capIndex == TEGRA_DFLL_CAP_NONE &&
-        soc >= kDfllCap1MilliC - kPerfHysteresisMilliC) {
+        soc >= kDiodeCap1MilliC - kPerfHysteresisMilliC) {
         capIndex = TEGRA_DFLL_CAP_1060MV;
     }
     if (floorIndex == dfllFloor && capIndex == dfllCap)
@@ -1279,7 +1261,7 @@ void SwitchThermal::updateDfllThermal(int soc)
     governorLimits();
 }
 
-// The DFLL's floor and cap now in force, as the governor's lowest and highest points. Work loop only.
+// The DFLL's floor and cap now in force, as the governor's lowest and highest points. Perf thread only.
 void SwitchThermal::governorLimits()
 {
     unsigned floorMv = 0;
@@ -1295,8 +1277,7 @@ void SwitchThermal::governorLimits()
 #endif
 
 // Governed DFLL mode: the governor's points from the DFLL's own OPP table (switch_gov_cpu_table: the CVB Vmin row up to
-// 1785 MHz), the clock already at the top (enable's rate). Work loop only. `why` gets the reason on failure, the
-// table on success.
+// 1785 MHz), the clock already at the top (enable's rate). `why` gets the reason on failure, the table on success.
 bool SwitchThermal::startGovernor(char *why, size_t len)
 {
     uint32_t rowKhz[32];
@@ -1315,6 +1296,7 @@ bool SwitchThermal::startGovernor(char *why, size_t len)
         snprintf(why, len, "the DFLL table ends at %u kHz, not %lu", count ? khz[count - 1] : 0, kDfllRateHz / 1000);
         return false;
     }
+    const unsigned top = count - 1;
     if (!govLoop) {
         snprintf(why, len, "no governor work loop");
         return false;
@@ -1330,7 +1312,6 @@ bool SwitchThermal::startGovernor(char *why, size_t len)
         }
         source->enable();
     }
-    const unsigned top = count - 1;
     __atomic_store_n(&govActive, true, __ATOMIC_RELEASE);
     if (!switchperf::start(khz, mv, count, top, &SwitchThermal::governorSignal, this, why, len)) {
         __atomic_store_n(&govActive, false, __ATOMIC_RELEASE);
@@ -1416,21 +1397,22 @@ void SwitchThermal::applyGovernor()
     if (!onDfll)
         return;
     const unsigned long hz = static_cast<unsigned long>(switchperf::khzAt(index)) * 1000;
-    if (switch_perf_cpu_khz() * 1000UL == hz)
-        return;
-    const int err = hz ? tegra_dfll_cpu_set_rate(hz) : -EINVAL;
-    if (!err) {
-        dfllRefusedHz = 0;
-        switchperf::applied(index);
-        return;
+    if (switch_perf_cpu_khz() * 1000UL != hz) {
+        const int err = hz ? tegra_dfll_cpu_set_rate(hz) : -EINVAL;
+        if (err == -EPERM) {
+            IOLog("SwitchPerf: the DFLL is not enabled under the governor (set_rate %d); the CPU goes back on PLLX\n",
+                  err);
+            if (govRestore)
+                govRestore->interruptOccurred(nullptr, nullptr, 0);
+            return;
+        }
+        if (err) {
+            dfllRefused(hz, err);
+        } else {
+            dfllRefusedHz = 0;
+            switchperf::applied(index);
+        }
     }
-    if (err != -EPERM) {
-        dfllRefused(hz, err);
-        return;
-    }
-    IOLog("SwitchPerf: the DFLL is not enabled under the governor (set_rate %d); the CPU goes back on PLLX\n", err);
-    if (govRestore)
-        govRestore->interruptOccurred(nullptr, nullptr, 0);
 }
 
 void SwitchThermal::selectProfile()
@@ -1465,8 +1447,7 @@ void SwitchThermal::kickTachCheck()
     }
     if (tachArmed)
         return;
-    uint64_t nowNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t nowNs = switch_now_ns();
     if (!fanStalled && tachLastOkNs && nowNs >= tachLastOkNs && nowNs - tachLastOkNs < kTachRecheckNS)
         return;
     tachArmed = true;
@@ -1479,9 +1460,7 @@ void SwitchThermal::tachFired(OSObject *owner, IOInterruptEventSource *sender, i
     auto *self = OSDynamicCast(SwitchThermal, owner);
     if (!self)
         return;
-    uint64_t nowNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-    self->tachLastOkNs = nowNs;
+    self->tachLastOkNs = switch_now_ns();
     sender->disable();
     self->tachArmed = false;
     if (self->tachTimer)
@@ -1562,7 +1541,7 @@ void SwitchThermal::quiesceCpu()
     IOLockUnlock(perfLock);
 }
 
-void SwitchThermal::shutdown()
+void SwitchThermal::quiesce(bool forShutdown)
 {
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -1584,21 +1563,8 @@ void SwitchThermal::shutdown()
         },
         this);
     drainTmpI2c();
-    if (perfCall)
-        thread_call_cancel_wait(perfCall);
-    if (perfLock) {
-        IOLockLock(perfLock);
-        if (evalLock) {
-            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(evalLock);
-            perfRaiseQueued = false;
-            perfRestoreQueued = false;
-            perfDfllThermalQueued = false;
-            IOSimpleLockUnlockEnableInterrupt(evalLock, s);
-        }
-        if (__atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE))
-            restoreCpu("shutting down", CpuDown::ForGood);
-        IOLockUnlock(perfLock);
-    }
+    uint8_t sleepCfg = kConfigAlertMask | kConfigShutdown;
+    (void)tegra_i2c_write(kBus, kSensor, ConfigWrite, &sleepCfg, 1);
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchThermal *>(owner);
@@ -1613,56 +1579,35 @@ void SwitchThermal::shutdown()
             return kIOReturnSuccess;
         },
         this);
+    if (perfCall)
+        thread_call_cancel_wait(perfCall);
+    if (perfLock) {
+        IOLockLock(perfLock);
+        if (evalLock) {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(evalLock);
+            perfRaiseQueued = false;
+            perfRestoreQueued = false;
+            perfDfllThermalQueued = false;
+            IOSimpleLockUnlockEnableInterrupt(evalLock, s);
+        }
+        if (forShutdown) {
+            if (__atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE))
+                restoreCpu("shutting down", CpuDown::ForGood);
+        } else {
+            restoreCpu("system sleep", CpuDown::Hold);
+        }
+        IOLockUnlock(perfLock);
+    }
+}
+
+void SwitchThermal::shutdown()
+{
+    quiesce(true);
 }
 
 void SwitchThermal::suspend()
 {
-    loop->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            auto *self = static_cast<SwitchThermal *>(owner);
-            __atomic_store_n(&self->asleep, true, __ATOMIC_RELEASE);
-            self->timer->cancelTimeout();
-            self->alertRelease->cancelTimeout();
-            self->disarmTach();
-            if (self->alertArmed) {
-                self->alert->disable();
-                self->alertArmed = false;
-            }
-            self->evalDeferred = false;
-            self->evalDeferredAlert = false;
-            self->releaseDeferred = false;
-            return kIOReturnSuccess;
-        },
-        this);
-    drainTmpI2c();
-    if (perfCall)
-        thread_call_cancel_wait(perfCall);
-    if (perfLock) {
-        IOLockLock(perfLock);
-        if (evalLock) {
-            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(evalLock);
-            perfRaiseQueued = false;
-            perfRestoreQueued = false;
-            perfDfllThermalQueued = false;
-            IOSimpleLockUnlockEnableInterrupt(evalLock, s);
-        }
-        restoreCpu("system sleep", CpuDown::Hold);
-        IOLockUnlock(perfLock);
-    }
-    loop->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            auto *self = static_cast<SwitchThermal *>(owner);
-            self->tmpOp = TmpOp::Idle;
-            self->setDrive(0);
-            if (g5vLock) {
-                const IOInterruptState s = IOSimpleLockLockDisableInterrupt(g5vLock);
-                g5vSuspended = true;
-                IOSimpleLockUnlockEnableInterrupt(g5vLock, s);
-            }
-            self->gpioMasked(kPortA, MSK_OUT, kPinPA5, false);
-            return kIOReturnSuccess;
-        },
-        this);
+    quiesce(false);
 }
 
 void SwitchThermal::resume()
@@ -1674,7 +1619,7 @@ void SwitchThermal::resume()
             self->fanStalled = false;
             self->tachLastOkNs = 0;
             self->selectProfile();
-            self->setDrive(kSafeDrive);
+            self->setDrive(0);
             self->sensorReady = false;
             self->tmpOp = TmpOp::Idle;
             self->evalDeferred = false;
@@ -1709,9 +1654,7 @@ uint32_t SwitchThermal::holdRemainingMS() const
     const uint64_t until = __atomic_load_n(&perfHoldUntil, __ATOMIC_ACQUIRE);
     if (now >= until)
         return 0;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(until - now, &ns);
-    return static_cast<uint32_t>(ns / 1000000) + 1;
+    return static_cast<uint32_t>(switch_abs_to_ms(until - now)) + 1;
 }
 
 // The timer's next shot, 0 for none: a sensor being (re)initialized, or the end of a CPU hold-off.
@@ -1730,7 +1673,6 @@ void SwitchThermal::restoreCpu(const char *why, CpuDown down)
     using namespace switchclk;
     if (!__atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE))
         return;
-    __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
     if (down == CpuDown::ForGood)
         perfSettled = true;
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -1740,11 +1682,14 @@ void SwitchThermal::restoreCpu(const char *why, CpuDown down)
     if (dfllMode) {
         char because[160] = "";
         const int err = tegra_dfll_cpu_disable_to_pllx(because, sizeof(because));
+        if (!err || readCpu(car).source != kSourceDfll)
+            __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
         publish("CPUClockMHz", switchclk::readCpu(car).kHz / 1000);
         IOLog("SwitchPerf: %s: CPU off the DFLL, back on %s%s%s\n", why, err ? "PLLP 408 MHz" : "the inherited PLLX",
               err ? ": " : "", because);
         return;
     }
+    __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
     if (down == CpuDown::Hold) {
         uint64_t until = 0;
         clock_interval_to_deadline(kPerfHoldMS, kMillisecondScale, &until);
@@ -1874,12 +1819,8 @@ void SwitchThermal::trace(const char *format, ...) const
 
 static void armThermalTimer(IOTimerEventSource *timer, uint32_t ms)
 {
-    uint64_t interval = 0;
-    uint64_t leeway = 0;
     const uint32_t leewayMs = ms >= 1000 ? (ms / 5 > 5000 ? 5000 : ms / 5) : (ms >= 4 ? ms / 4 : 1);
-    nanoseconds_to_absolutetime(uint64_t{ms} * NSEC_PER_MSEC, &interval);
-    nanoseconds_to_absolutetime(uint64_t{leewayMs} * NSEC_PER_MSEC, &leeway);
-    timer->setTimeout(kIOTimeOptionsWithLeeway, interval, leeway);
+    timer->setTimeout(kIOTimeOptionsWithLeeway, switch_abs_from_ms(ms), switch_abs_from_ms(leewayMs));
 }
 
 void SwitchThermal::kickEval()
@@ -1983,7 +1924,7 @@ void SwitchThermal::tmpI2cDoneFired(OSObject *owner, IOInterruptEventSource *, i
         self->releaseDeferred = false;
         return;
     }
-    const int status = __atomic_load_n(&self->i2cStatus, __ATOMIC_ACQUIRE);
+    const int status = self->i2cFlight.status();
     switch (self->tmpOp) {
     case TmpOp::InitId:
         if (status != TEGRA_I2C_OK) {
@@ -2191,7 +2132,7 @@ void SwitchThermal::perfWorker(thread_call_param_t owner, thread_call_param_t)
                 if (self->raiseCpu(raiseSoc) || __atomic_load_n(&self->perfSettled, __ATOMIC_ACQUIRE) != wasSettled)
                     needReeval = true;
             }
-        } else {
+        } else if (wantThermal) {
             if (!__atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&self->perfRaised, __ATOMIC_ACQUIRE) && self->dfllMode) {
                 self->updateDfllThermal(thermalSoc);
@@ -2277,17 +2218,11 @@ void SwitchThermal::alertFired(OSObject *owner, IOInterruptEventSource *sender, 
     auto *self = OSDynamicCast(SwitchThermal, owner);
     if (!self || !self->alertArmed || __atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE))
         return;
-    const uint64_t now = mach_absolute_time();
-    uint64_t elapsedNS = 0;
-    absolutetime_to_nanoseconds(now - self->alertWindowStart, &elapsedNS);
-    if (elapsedNS > 1000000000ULL) {
-        self->alertWindowStart = now;
-        self->alertCount = 0;
-    }
-    if (++self->alertCount > kAlertBurst) {
+    if (switch_burst_window_hit(&self->alertBurst, mach_absolute_time(), 1000000000ULL, kAlertBurst, nullptr)) {
         char state[192];
         tegra_gpio_describe(TEGRA_GPIO_TEMP_ALERT, state, sizeof(state));
-        panic("SwitchThermal: TMP451 ALERT fired %u times in 1 s and is not released: %s", self->alertCount, state);
+        panic("SwitchThermal: TMP451 ALERT fired %u times in 1 s and is not released: %s", self->alertBurst.count,
+              state);
     }
     sender->disable();
     self->startTmpEvaluation(true);
@@ -2333,7 +2268,7 @@ bool SwitchThermal::start(IOService *provider)
     dfllMode = governed = PE_parse_boot_argn("switch-no-dfll", &noDfll, sizeof(noDfll)) == 0 || noDfll == 0u;
     evalLock = IOSimpleLockAlloc();
     perfLock = IOLockAlloc();
-    i2cDrainLock = IOLockAlloc();
+    const bool i2cFlightOk = i2cFlight.init();
     perfCall = thread_call_allocate_with_options(&SwitchThermal::perfWorker, this, THREAD_CALL_PRIORITY_KERNEL,
                                                  THREAD_CALL_OPTIONS_ONCE);
     loop = IOWorkLoop::workLoop();
@@ -2341,8 +2276,9 @@ bool SwitchThermal::start(IOService *provider)
     if (govLoop) {
         if (thread_t govThread = govLoop->getThread()) {
             thread_set_thread_name(govThread, "SwitchPerfGovernor");
-            // BASEPRI_KERNEL (81) - 7 = 74: below NativeLegacyDisplay (81) so DFLL ramps never preempt flips.
-            thread_precedence_policy_data_t policy = {.importance = -7};
+            // BASEPRI_KERNEL (81) - 1 = 80: just below NativeLegacyDisplay (81) so DFLL ramps never preempt flips,
+            // while staying well above backboardd (55) and user threads.
+            thread_precedence_policy_data_t policy = {.importance = -1};
             (void)thread_policy_set(govThread, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&policy),
                                     THREAD_PRECEDENCE_POLICY_COUNT);
         }
@@ -2353,7 +2289,7 @@ bool SwitchThermal::start(IOService *provider)
         loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchThermal::governorRestoreFired) : nullptr;
     evalSignal = loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchThermal::evalSignalFired) : nullptr;
     i2cDone = loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchThermal::tmpI2cDoneFired) : nullptr;
-    if (!evalLock || !perfLock || !i2cDrainLock || !perfCall || !loop || !govLoop || !timer || !alertRelease ||
+    if (!evalLock || !perfLock || !i2cFlightOk || !perfCall || !loop || !govLoop || !timer || !alertRelease ||
         !govRestore || !evalSignal || !i2cDone || loop->addEventSource(timer) != kIOReturnSuccess ||
         loop->addEventSource(alertRelease) != kIOReturnSuccess ||
         loop->addEventSource(govRestore) != kIOReturnSuccess || loop->addEventSource(evalSignal) != kIOReturnSuccess ||
@@ -2527,10 +2463,7 @@ void SwitchThermal::free()
     timer = alertRelease = tachTimer = nullptr;
     OSSafeReleaseNULL(govLoop);
     OSSafeReleaseNULL(loop);
-    if (i2cDrainLock) {
-        IOLockFree(i2cDrainLock);
-        i2cDrainLock = nullptr;
-    }
+    i2cFlight.destroy();
     if (perfLock) {
         IOLockFree(perfLock);
         perfLock = nullptr;

@@ -231,7 +231,7 @@ bool ave_wait_job(Encoder *e, uint32_t fence, uint32_t auxHandle, const uint8_t 
 {
     memset(out, 0, sizeof(*out));
     if (e->emitter) {
-        if (!ave_emitter_await(e->emitter, fence, out)) {
+        if (!ave_emitter_await(e->emitter, fence, auxHandle, auxVA, bitsHandle, bitsLimit, out)) {
             out->result = -5;
             return false;
         }
@@ -983,7 +983,7 @@ OSStatus ave_open_engine(Encoder *e)
         return kVTCouldNotFindVideoEncoderErr;
     }
     if (e->info.features & TEGRA_NVENC_FEATURE_COMPLETION) {
-        AVEEmitter *emitter = ave_emitter_create();
+        AVEEmitter *emitter = ave_emitter_create(e->client);
         if (emitter && nvenc_listen(e->client, ave_emitter_queue(emitter), ave_emitter_completed, emitter))
             e->emitter = emitter;
         else

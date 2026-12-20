@@ -59,12 +59,16 @@ TEST(SwitchVmLazyCow, EntryQualificationStrict)
 
     EXPECT_TRUE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, kRW, false, false, false, false, false,
                                                           false, false, true));
+    EXPECT_TRUE(switch_vm_lazy_cow_submap_entry_qualifies(false, kRW, kRW, false, false, false, false, false, false,
+                                                          false, true));
+    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_NONE, kRW, false, false, false, false, false,
+                                                           false, false, true));
+    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_WRITE, kRW, false, false, false, false, false,
+                                                           false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(true, VM_PROT_READ, kRW, false, false, false, false, false,
                                                            false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, VM_PROT_READ, false, false, false,
                                                            false, false, false, false, true));
-    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, kRW, kRW, false, false, false, false, false, false,
-                                                           false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, kRWX, false, false, false, false, false,
                                                            false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, kRW, true, false, false, false, false,

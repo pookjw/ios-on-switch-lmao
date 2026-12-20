@@ -12,42 +12,23 @@
 #include "../cubic.h"
 #include "../written_textures.h"
 
+#ifndef GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+#define GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+@protocol GM20BSealedLibraryDevice <NSObject>
+- (id<MTLLibrary>)newSealedLibraryWithURL:(NSURL *)url error:(NSError **)error;
+@end
+#endif
+
 namespace probe {
 
 inline std::vector<std::string> split(const std::string &s)
 {
-    std::vector<std::string> out;
-    size_t at = 0;
-    while (at < s.size()) {
-        size_t e = s.find(' ', at);
-        if (e == std::string::npos)
-            e = s.size();
-        if (e > at)
-            out.push_back(s.substr(at, e - at));
-        at = e + 1;
-    }
-    return out;
+    return gm20b::splitSpaces(s);
 }
 
 inline MTLFunctionConstantValues *constants(const std::vector<std::string> &items)
 {
-    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
-    for (const std::string &item : items) {
-        size_t a = item.rfind(':'), b = a == std::string::npos ? a : item.rfind(':', a - 1);
-        if (a == std::string::npos || b == std::string::npos)
-            continue;
-        std::string name = item.substr(0, b), type = item.substr(b + 1, a - b - 1), hex = item.substr(a + 1);
-        uint8_t bytes[64] = {};
-        for (size_t i = 0; i + 1 < hex.size() && i / 2 < sizeof bytes; i += 2)
-            bytes[i / 2] = (uint8_t)strtoul(hex.substr(i, 2).c_str(), nullptr, 16);
-        if (name[0] == '#')
-            [v setConstantValue:bytes
-                           type:(MTLDataType)atoi(type.c_str())
-                        atIndex:strtoul(name.c_str() + 1, nullptr, 10)];
-        else
-            [v setConstantValue:bytes type:(MTLDataType)atoi(type.c_str()) withName:@(name.c_str())];
-    }
-    return v;
+    return gm20b::parseFunctionConstants(items);
 }
 
 // `key`: the function as the runtime keys it (its library function and the text of the values it is made with)
@@ -113,6 +94,7 @@ struct State {
     MTLRenderPipelineDescriptor *d;
     id<MTLLibrary> library = nil;  // the library its functions are made from
     std::string framework;         // that library's framework (parseState), "" for QuartzCore's and a bundle's
+    std::string libraryPath;       // the crawl path from "@L <path>", "" for QuartzCore's and own states
     unsigned vertexBuffer = 99, vertexStride = 0;
     gm20b::CubicBinds cubic;  // a line naming the state's cubic variant (" | cubic ...", cubic.h): its binds
     // a line naming the state's sampled two-plane variant (" | xrs=<slots>", xr_pass.h): its slots, which its key
@@ -292,9 +274,12 @@ inline std::string libraryPath(const std::string &line)
     const bool resources =
         path.find(".bundle/") != std::string::npos || path.find(".framework/Resources/") != std::string::npos;
     const bool bundle = path.rfind("/System/Library/", 0) == 0 && endsWith(path, ".metallib") && resources;
+    const bool extension =
+        endsWith(path, ".appex/default.metallib") && (path.rfind("/System/Library/ExtensionKit/Extensions/", 0) == 0 ||
+                                                      path.rfind("/private/var/staged_system_apps/", 0) == 0);
     const bool app = path.rfind("/Applications/Switch", 0) == 0 && endsWith(path, ".app/default.metallib") &&
                      path.find('/', 14) == path.size() - 17;
-    if ((!framework && !bundle && !app) || path.find("/QuartzCore.framework/") != std::string::npos)
+    if ((!framework && !bundle && !extension && !app) || path.find("/QuartzCore.framework/") != std::string::npos)
         return "";
     return path;
 }
@@ -316,9 +301,10 @@ inline id<MTLLibrary> frameworkLibrary(id<MTLDevice> dev, const std::string &pat
     if (!loaded[key]) {
         const char *root = getenv("PROBE_LIB_ROOT");
         NSError *e = nil;
-        if (id<MTLLibrary> l =
-                [dev newLibraryWithURL:[NSURL fileURLWithPath:@((std::string(root ? root : "") + path).c_str())]
-                                 error:&e])
+        NSURL *url = [NSURL fileURLWithPath:@((std::string(root ? root : "") + path).c_str())];
+        if (id<MTLLibrary> l = [dev respondsToSelector:@selector(newSealedLibraryWithURL:error:)]
+                                   ? [(id<GM20BSealedLibraryDevice>)dev newSealedLibraryWithURL:url error:&e]
+                                   : [dev newLibraryWithURL:url error:&e])
             loaded[key] = l;
     }
     return loaded[key];

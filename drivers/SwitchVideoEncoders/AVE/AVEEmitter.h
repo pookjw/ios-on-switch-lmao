@@ -16,6 +16,7 @@ enum {
 };
 
 typedef struct AVEEmitter AVEEmitter;
+typedef struct NVENCClient NVENCClient;
 
 typedef struct {
     int result;
@@ -53,14 +54,16 @@ typedef void (*AVETileStats)(void *context, OSStatus status, size_t bytes, uint6
 typedef void (*AVEFrameStats)(void *context, OSStatus status, bool key, size_t bytes, uint64_t copyTicks,
                               uint64_t encodeTicks);
 
-AVEEmitter *ave_emitter_create(void);
+AVEEmitter *ave_emitter_create(NVENCClient *client);
+void ave_emitter_set_wait_timeout_ms(AVEEmitter *emitter, uint32_t timeoutMs);
 void ave_emitter_close(AVEEmitter *emitter);
 void ave_emitter_destroy(AVEEmitter *emitter);
 dispatch_queue_t ave_emitter_queue(const AVEEmitter *emitter);
 
 void ave_emitter_completed(void *emitter, uint32_t fence, int result, uint32_t error_status,
                            uint32_t ucode_error_status, uint32_t total_bit_count);
-bool ave_emitter_await(AVEEmitter *emitter, uint32_t fence, AVEJobStatus *out);
+bool ave_emitter_await(AVEEmitter *emitter, uint32_t fence, uint32_t auxHandle, const uint8_t *auxVA,
+                       uint32_t bitsHandle, uint32_t bitsLimit, AVEJobStatus *out);
 
 bool ave_emitter_configure_tiles(AVEEmitter *emitter, VTTileEncoderSession session, CMVideoFormatDescriptionRef format,
                                  const AVETileSlot *slots, uint32_t slotCount, uint32_t bitstreamBytes,

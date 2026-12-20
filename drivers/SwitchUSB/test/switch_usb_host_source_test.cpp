@@ -25,64 +25,6 @@ using testing::Not;
 
 namespace {
 
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-
 // Where `needle` starts in `text` (a failure and npos when it is not there).
 size_t at(const std::string &text, const std::string &needle)
 {
@@ -223,24 +165,31 @@ TEST(SwitchUsbHostSource, HostRoleUsesThePortHelpers)
     EXPECT_THAT(SourceText("../XusbHostPower.cpp"), HasSubstr("#include \"XusbPorts.h\""));
     for (const char *name : {"xhci_find_ports(", "xusb_vbus_id_host(", "xusb_chrg_ctl1_host("})
         EXPECT_THAT(source, HasSubstr(name));
-    const std::string apply = Body(SourceText("../SwitchUSB.cpp"), "void applyRole(");
-    // The pad goes to the host before the controller first starts.
-    EXPECT_LT(at(apply, "switchxhci_set_host_role(true)"), at(apply, "switchxhci_start("));
+    const std::string usb = SourceText("../SwitchUSB.cpp");
+    const std::string apply = Body(usb, "void applyRole(");
+    const std::string iopm = Body(usb, "void applyIopmWork(");
+    // The pad goes to the host before gIopmCall starts the controller.
+    EXPECT_LT(at(apply, "switchxhci_set_host_role(true)"), at(apply, "gHostStartPending = true"));
+    EXPECT_THAT(apply, Not(HasSubstr("switchxhci_start(")));
+    EXPECT_THAT(iopm, HasSubstr("switchxhci_start("));
 }
 
-// The host role's transports go to the port once the controller has started (applyLanes, at the end of the pass), and
-// the device role takes them back before the pad leaves the host. Port power is Apple's own: the one PP write of ours
-// is the SuperSpeed port's off for RESET_SSPI.
+// The host role's transports go to the port via gIopmCall once the controller has started (applyLanes, at the end of
+// the pass), and the device role takes them back before the pad leaves the host. Port power is Apple's own: the one PP
+// write of ours is the SuperSpeed port's off for RESET_SSPI.
 TEST(SwitchUsbHostSource, TheTransportsFollowTheRole)
 {
     const std::string usb = SourceText("../SwitchUSB.cpp");
     const std::string apply = Body(usb, "void applyRole(");
-    EXPECT_LT(at(apply, "switchxhci_start("), at(apply, "applyLanes(attached)"));
+    const std::string iopm = Body(usb, "void applyIopmWork(");
+    EXPECT_LT(at(apply, "gHostStartPending = true"), at(apply, "applyLanes(attached)"));
+    EXPECT_THAT(apply, Not(HasSubstr("switch_usb_port_follow(")));
+    EXPECT_THAT(iopm, HasSubstr("switch_usb_port_follow("));
     EXPECT_THAT(Body(usb, "void applyLanes("), HasSubstr("portRole(attached)"));
     EXPECT_THAT(Body(usb, "enum xusb_port_role portRole("),
                 HasSubstr("if (gHostRole)\n        return XUSB_PORT_HOST;"));
     const size_t device = at(apply, "} else if (!wantHost && gHostRole) {");
-    EXPECT_LT(apply.find("switch_usb_port_follow(", device), apply.find("finishHostTeardown()", device));
+    EXPECT_LT(apply.find("enqueuePortFollow(", device), apply.find("finishHostTeardown()", device));
     const std::string teardown = Body(usb, "void finishHostTeardown(");
     EXPECT_LT(at(teardown, "switch_usb_port_holding_retired() || !switchxhci_is_off()"),
               at(teardown, "switchxhci_set_host_role(false)"));
@@ -290,9 +239,10 @@ TEST(SwitchUsbHostSource, TheTransportsFollowTheRole)
     const std::string held = Body(SourceText("../SwitchXHCI.cpp"), "uint32_t SwitchXHCI::heldWrite32(");
     EXPECT_LT(at(held, "XHCI_USBCMD_HCRST"), at(held, "switch_usb_reconsider()"));
     const std::string lanes = Body(usb, "void applyLanes(");
-    EXPECT_LT(at(lanes, "switch_usb_port_follow(role, gSsUp, false)"), at(lanes, "switchxhci_reset_superspeed()"));
+    EXPECT_LT(at(lanes, "enqueuePortFollow(role, gSsUp, false, true, true, false)"),
+              at(lanes, "switchxhci_reset_superspeed()"));
     EXPECT_LT(at(lanes, "switchxhci_reset_superspeed()"),
-              at(lanes, "switch_usb_port_follow(role, gSsUp, superSpeedReset)"));
+              at(lanes, "enqueuePortFollow(role, gSsUp, superSpeedReset, false, false, false)"));
     const std::string create = Body(port, "void *createTransport(");
     EXPECT_LT(at(create, "switch_original_port_usb3_set_data_role("), at(create, "} else {"));
     EXPECT_THAT(Body(port, "bool addTransport("),
@@ -392,7 +342,7 @@ TEST(SwitchUsbHostSource, SuperSpeedFollowsThePll)
     const std::string suspend = Body(usb, "void switch_usb_suspend(");
     EXPECT_LT(at(suspend, "switch_uphy_lost()"), at(suspend, "switch_usb_ss_lost()"));
     const std::string lanes = Body(usb, "void applyLanes(");
-    EXPECT_LT(at(lanes, "followLane(attached)"), at(lanes, "switch_usb_port_follow(role, gSsUp"));
+    EXPECT_LT(at(lanes, "followLane(attached)"), at(lanes, "enqueuePortFollow(role, gSsUp"));
     const std::string lane = Body(SourceText("../XusbSuperSpeed.cpp"), "bool switch_usb_ss_lane(");
     EXPECT_LT(at(lane, "switch_padctl_lock()"), at(lane, "switch_uphy_ready()"));
 }
@@ -427,24 +377,31 @@ TEST(SwitchUsbHostSource, RegistersGoThroughTheHold)
     EXPECT_LT(at(sleep, "gHost.lostPower()"), at(sleep, "xusb_hold_lost(&hold)"));
 }
 
-// A saved state SC7 took is reported as lost power when the system wakes (AppleUSBXHCIARM's hibernate power loss), on
-// AppleUSBXHCI's work loop, and only then: from Off, or after a controller reset, there is nothing to report.
+// A saved state SC7 took is reported as lost power on coordinated SC7 resume via lostPowerCall (off IOPM's thread),
+// never synchronously inside powerStateWillChangeTo, and SwitchXHCI does not register on IOPMrootDomain.
 TEST(SwitchUsbHostSource, Sc7ReportsLostPower)
 {
     const std::string events = SourceText("../SwitchXHCIEvents.cpp");
     const std::string sleep = Body(events, "IOReturn SwitchXHCI::systemSleep(");
     EXPECT_THAT(sleep, HasSubstr("hold.held && getPowerState() == kSavedPowerState"));
     EXPECT_LT(at(sleep, "&stateLost"), at(sleep, "xusb_hold_lost(&hold)"));
-    const std::string wake = Body(events, "IOReturn SwitchXHCI::powerStateWillChangeTo(");
-    EXPECT_THAT(wake, HasSubstr("whatDevice == getPMRootDomain()"));
-    EXPECT_THAT(wake, HasSubstr("!(capabilities & kIOPMSleepCapability)"));
-    EXPECT_LT(at(wake, "__atomic_exchange_n(&stateLost, false"), at(wake, "hardwareException(kLostPower)"));
-    EXPECT_THAT(wake, HasSubstr("getWorkLoop()->runAction(lostPower, this)"));
+    EXPECT_THAT(sleep, HasSubstr("thread_call_cancel(lostPowerCall)"));
+    const std::string willChange = Body(events, "IOReturn SwitchXHCI::powerStateWillChangeTo(");
+    EXPECT_THAT(willChange, Not(HasSubstr("getPMRootDomain()")));
+    EXPECT_THAT(willChange, Not(HasSubstr("runAction")));
+    EXPECT_THAT(willChange, Not(HasSubstr("hardwareException")));
+    const std::string report = Body(events, "void SwitchXHCI::reportLostPower(");
+    EXPECT_LT(at(report, "__atomic_exchange_n(&self->stateLost, false"), at(report, "hardwareException(kLostPower)"));
+    EXPECT_THAT(report, HasSubstr("wl->runAction(lostPower, self)"));
+    const std::string wake = Body(events, "void switchxhci_sleep(");
+    EXPECT_LT(at(wake, "controller->enableMessages()"), at(wake, "controller->notifyLostPower()"));
     const std::string xhci = SourceText("../SwitchXHCI.cpp");
     const std::string held = Body(xhci, "uint32_t SwitchXHCI::heldWrite32(");
     EXPECT_LT(at(held, "XHCI_USBCMD_HCRST"), at(held, "__atomic_store_n(&stateLost, false"));
-    EXPECT_THAT(Body(xhci, "bool SwitchXHCI::start("), HasSubstr("getPMRootDomain()->registerInterestedDriver(this)"));
-    EXPECT_THAT(Body(xhci, "void SwitchXHCI::stop("), HasSubstr("getPMRootDomain()->deRegisterInterestedDriver(this)"));
+    EXPECT_THAT(xhci, Not(HasSubstr("registerInterestedDriver")));
+    EXPECT_THAT(xhci, Not(HasSubstr("deRegisterInterestedDriver")));
+    EXPECT_THAT(Body(xhci, "bool SwitchXHCI::start("), HasSubstr("lostPowerCall = thread_call_allocate_with_options("));
+    EXPECT_THAT(Body(xhci, "void SwitchXHCI::stop("), HasSubstr("thread_call_cancel_wait(lostPowerCall);"));
 }
 
 // Development builds' lines for a device boot, which tools/devicerun keys on (Apple's IOPort lines are debug level and
@@ -660,32 +617,54 @@ TEST(SwitchUsbHostSource, MapperHoldsNoDescriptor)
 
 TEST(SwitchUsbHostSource, SleepAndHaltWaitOutTheRolePass)
 {
-    const std::string usb = stripComments(SourceText("../SwitchUSB.cpp"));
-    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_suspend(").startsWith("holdRoleThread(gSleeping);"));
-    EXPECT_TRUE(Block(usb, "extern \"C\" void switch_usb_shutdown(").startsWith("holdRoleThread(gShuttingDown);"));
+    const std::string usb = switch_ios::test::StripComments(SourceText("../SwitchUSB.cpp"));
+    const auto suspend = Block(usb, "extern \"C\" void switch_usb_suspend(");
+    EXPECT_TRUE(suspend.startsWith("holdRoleThread(gSleeping);"));
+    EXPECT_TRUE(suspend.before("switch_pd_sleep(true);", "usbPadsDpdOff();"));
+    const auto resume = Block(usb, "extern \"C\" void switch_usb_resume(");
+    EXPECT_TRUE(resume.before("usbPadsDpdOn();", "switchxudc_sleep(false);"));
+    EXPECT_TRUE(resume.before("usbPadsDpdOn();", "switchxhci_sleep(false);"));
+    const auto shutdown = Block(usb, "extern \"C\" void switch_usb_shutdown(");
+    EXPECT_TRUE(shutdown.startsWith("holdRoleThread(gShuttingDown);"));
+    // U-2: PD shuts down AFTER XUDC and XHCI stop, and SwitchPD does not register a Phase 1 priority sleep/wake hook.
+    EXPECT_TRUE(shutdown.before("switchxudc_sleep(true);", "switch_pd_shutdown();"));
+    EXPECT_TRUE(shutdown.before("switchxhci_halt();", "switch_pd_shutdown();"));
+    EXPECT_THAT(SourceText("../SwitchPDSettings.cpp"), Not(HasSubstr("registerPrioritySleepWakeInterest")));
+    EXPECT_THAT(SourceText("../SwitchPDSettings.cpp"), Not(HasSubstr("restoreField(CONFIG1,")));
+    EXPECT_THAT(SourceText("../SwitchPD.cpp"), Not(HasSubstr("watchForExit")));
+
     const auto hold = Block(usb, "void holdRoleThread(bool &stop)");
     EXPECT_TRUE(hold.has("kRoleHolding"));
     EXPECT_TRUE(hold.has("kRoleHeld"));
-    EXPECT_TRUE(hold.has("IOLockSleep(lock, &gApplyingRole, THREAD_UNINT);"));
-    EXPECT_TRUE(hold.has("thread_call_cancel_wait(roleCall);"));
+    EXPECT_TRUE(hold.has("thread_call_cancel(roleCall);"));
+    EXPECT_TRUE(hold.has("thread_call_cancel(iopmCall);"));
+    EXPECT_FALSE(hold.has("thread_call_cancel_wait(iopmCall)"));
+    EXPECT_TRUE(hold.has("IOLockSleepDeadline(lock, &gApplyingRole, deadline, THREAD_UNINT)"));
+    EXPECT_TRUE(hold.has("IOLockSleepDeadline(lock, &gUsbThreadRunning, deadline, THREAD_UNINT)"));
     EXPECT_TRUE(hold.has("thread_call_cancel_wait(reportCall);"));
-    EXPECT_FALSE(hold.has("IOLockSleepDeadline"));
+    EXPECT_FALSE(hold.has("IOLockSleep("));
+
     const auto apply = Block(usb, "void applyRole(thread_call_param_t, thread_call_param_t)");
     EXPECT_TRUE(apply.startsWith("IOLockLock(gLock); if (gRoleState != kRoleRunning || gSleeping || gShuttingDown) { "
                                  "IOLockUnlock(gLock); return; } gApplyingRole = true;"));
-    EXPECT_TRUE(
-        apply.before("} else { if (roleStopping()) return; char why[160]", "switchxhci_start(why, sizeof(why))"));
-    EXPECT_TRUE(apply.between("switchxhci_start(why, sizeof(why))", "applyLanes(attached);")
-                    .has("if (roleStopping()) return; if (gHostTeardown) {"));
+    EXPECT_FALSE(apply.has("switchxhci_start("));
+    EXPECT_FALSE(apply.has("switch_usb_port_follow("));
+    EXPECT_TRUE(apply.has("if (roleStopping()) return; if (gHostTeardown) {"));
+
+    const auto usbInit = Block(usb, "void usbThread(void *, wait_result_t)");
+    EXPECT_TRUE(usbInit.has("gUsbThreadRunning = false;"));
+    EXPECT_TRUE(usbInit.has("IOLockWakeup(lock, &gUsbThreadRunning, false);"));
+    EXPECT_TRUE(usbInit.has("if (roleStopping()) return;"));
 }
 
 TEST(SwitchUsbHostSource, HaltArmsNoRemoteWake)
 {
-    const auto shutdown =
-        Block(stripComments(SourceText("../SwitchUSB.cpp")), "extern \"C\" void switch_usb_shutdown(");
+    const auto shutdown = Block(switch_ios::test::StripComments(SourceText("../SwitchUSB.cpp")),
+                                "extern \"C\" void switch_usb_shutdown(");
     EXPECT_EQ(shutdown.count("switchxhci_halt();"), 1u);
     EXPECT_EQ(shutdown.count("switchxhci_sleep("), 0u);
-    const auto halt = Block(stripComments(SourceText("../SwitchXHCIEvents.cpp")), "void switchxhci_halt()");
+    const auto halt =
+        Block(switch_ios::test::StripComments(SourceText("../SwitchXHCIEvents.cpp")), "void switchxhci_halt()");
     EXPECT_TRUE(halt.has("->systemSleep(true);"));
     EXPECT_EQ(halt.count("armRemoteWake("), 0u);
     EXPECT_EQ(halt.count("saveContext("), 0u);

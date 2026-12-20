@@ -36,10 +36,37 @@ bool retryable(int error)
 void fenced(void *context, int status)
 {
     auto *screen = static_cast<SwitchExternalScreen *>(context);
-    screen->gpuComplete(status);
+    screen->gpuComplete(status, true);
     screen->release();
 }
 }  // namespace
+
+bool SwitchExternalScreen::fenceCancelled() const
+{
+    return __atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&fenceQuiescing, __ATOMIC_ACQUIRE);
+}
+
+bool SwitchExternalScreen::beginExternalFence()
+{
+    if (!callbackLock)
+        return !fenceCancelled();
+    IOLockLock(callbackLock);
+    const bool ok = !fenceCancelled();
+    if (ok)
+        ++externalFences;
+    IOLockUnlock(callbackLock);
+    return ok;
+}
+
+void SwitchExternalScreen::cancelExternalFence()
+{
+    if (!callbackLock)
+        return;
+    IOLockLock(callbackLock);
+    if (externalFences > 0)
+        --externalFences;
+    IOLockUnlock(callbackLock);
+}
 
 // The producers still writing what the next frame's slots (fenceSlots) scan, into fenceTokens; media: VIC's and NVDEC's
 // alone.
@@ -108,25 +135,39 @@ void SwitchExternalScreen::fenceFrame()
             return;
         }
         if (media && count <= SWITCH_HOST1X_TOKEN_FENCE_MAX) {
+            if (!beginExternalFence()) {
+                failFence(-1);
+                return;
+            }
             retain();
             const int result = switch_host1x_token_fence(fenceTokens, count, fenced, this);
             if (!result)
                 return;
             release();
+            cancelExternalFence();
             if (result != -16 && result != -22) {
                 failFence(result);
                 return;
             }
+        }
+        if (!beginExternalFence()) {
+            failFence(-1);
+            return;
         }
         retain();
         const int result = switch_gpu_bridge_fence(fenceTokens, count, fenced, this);
         if (!result)
             return;
         release();
+        cancelExternalFence();
         if (result != -16) {
             failFence(result);
             return;
         }
+    }
+    if (fenceCancelled()) {
+        failFence(-1);
+        return;
     }
     retain();
     if (thread_call_enter(fenceCall))
@@ -135,7 +176,7 @@ void SwitchExternalScreen::fenceFrame()
 
 void SwitchExternalScreen::fenceWork()
 {
-    if (__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE))
+    if (fenceCancelled())
         return;
     if (fenceConverts) {
         if (const int error = runConversions()) {
@@ -144,6 +185,8 @@ void SwitchExternalScreen::fenceWork()
             gpuComplete(error);
             return;
         }
+        if (fenceCancelled())
+            return;
         bool media = false;
         const uint32_t count = gatherFence(media);
         if (!count) {
@@ -151,11 +194,14 @@ void SwitchExternalScreen::fenceWork()
             return;
         }
         if (media && count <= SWITCH_HOST1X_TOKEN_FENCE_MAX) {
+            if (!beginExternalFence())
+                return;
             retain();
             const int result = switch_host1x_token_fence(fenceTokens, count, fenced, this);
             if (!result)
                 return;
             release();
+            cancelExternalFence();
             if (result != -16 && result != -22) {
                 gpuComplete(result);
                 return;
@@ -164,30 +210,41 @@ void SwitchExternalScreen::fenceWork()
     }
     int error = 0;
     for (;;) {
-        if (__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE))
+        if (!beginExternalFence())
             return;
         retain();
         error = switch_gpu_bridge_fence(fenceTokens, fenceCount, fenced, this);
         if (!error)
             return;
         release();
+        cancelExternalFence();
         if (error != -16)
             break;
         error = switch_gpu_bridge_wait_room();
         if (error)
             break;
     }
-    if (error && !__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE))
+    if (error && !fenceCancelled())
         gpuComplete(error);
 }
 
-void SwitchExternalScreen::gpuComplete(int status)
+void SwitchExternalScreen::gpuComplete(int status, bool fromExternal)
 {
     if (!callbackLock)
         return;
     IOLockLock(callbackLock);
-    if (!__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE) && completion) {
+    if (fromExternal) {
+        if (externalFences > 0)
+            --externalFences;
+        if (staleExternalFences > 0) {
+            --staleExternalFences;
+            IOLockUnlock(callbackLock);
+            return;
+        }
+    }
+    if (!fenceCancelled() && completion) {
         __atomic_store_n(&gpuStatus, status, __ATOMIC_RELEASE);
+        __atomic_store_n(&completionPending, true, __ATOMIC_RELEASE);
         completion->interruptOccurred(nullptr, nullptr, 0);
     }
     IOLockUnlock(callbackLock);
@@ -196,6 +253,8 @@ void SwitchExternalScreen::gpuComplete(int status)
 void SwitchExternalScreen::completionFired(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = static_cast<SwitchExternalScreen *>(owner);
+    if (!__atomic_exchange_n(&self->completionPending, false, __ATOMIC_ACQ_REL) || !self->gpuPending)
+        return;
     self->gpuPending = false;
     const int status = __atomic_load_n(&self->gpuStatus, __ATOMIC_ACQUIRE);
     if (!self->dcb || self->gpuGeneration != self->linkGeneration || status != 0) {

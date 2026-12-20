@@ -116,6 +116,8 @@
 #include <kern/policy_internal.h>
 
 #include <libkern/OSByteOrder.h>
+#include <os/atomic_private.h>
+#include <pexpert/pexpert.h>
 
 #include <miscfs/specfs/specdev.h>
 
@@ -6343,6 +6345,32 @@ struct vnop_verify_args {
 };
 #endif
 
+/* Skip APFS sealed-volume integrity verification by default to avoid SD hash-tree reads; opt in via switch-sd-verify=1. */
+static uint32_t switch_sd_verify_mode = 0; /* 0 = uninit, 1 = skip, 2 = enabled */
+
+static inline bool
+switch_sd_verify_skip(void)
+{
+	uint32_t mode = os_atomic_load(&switch_sd_verify_mode, relaxed);
+	if (__improbable(mode == 0)) {
+		uint32_t val = 0;
+		if (PE_state.bootArgs == NULL) {
+			return true;
+		}
+		mode = (PE_parse_boot_argn("switch-sd-verify", &val, (int)sizeof(val)) && val != 0) ? 2 : 1;
+		os_atomic_store(&switch_sd_verify_mode, mode, relaxed);
+	}
+	return mode == 1;
+}
+
+bool switch_vfs_verify_skipped(void);
+
+bool
+switch_vfs_verify_skipped(void)
+{
+	return switch_sd_verify_skip();
+}
+
 errno_t
 VNOP_VERIFY(struct vnode *vp, off_t foffset, uint8_t *buf, size_t bufsize,
     size_t *verify_block_size, void **verify_ctxp, vnode_verify_flags_t flags,
@@ -6355,6 +6383,19 @@ VNOP_VERIFY(struct vnode *vp, off_t foffset, uint8_t *buf, size_t bufsize,
 	assert(!(flags & (VNODE_VERIFY_CONTEXT_FREE | VNODE_VERIFY_WITH_CONTEXT)) || verify_ctxp);
 	assert(!(flags & (VNODE_VERIFY_PRECOMPUTED | VNODE_VERIFY_WITH_CONTEXT)) ||
 	    ((foffset >= 0) && buf && bufsize));
+
+	if (switch_sd_verify_skip()) {
+		if (!buf && verify_block_size) {
+			*verify_block_size = 0;
+		}
+		if (verify_kind != NULL) {
+			*verify_kind = VK_HASH_NONE;
+		}
+		if ((flags & VNODE_VERIFY_CONTEXT_ALLOC) && verify_ctxp) {
+			*verify_ctxp = NULL;
+		}
+		return 0;
+	}
 
 	if (ctx == NULL) {
 		ctx = vfs_context_kernel();

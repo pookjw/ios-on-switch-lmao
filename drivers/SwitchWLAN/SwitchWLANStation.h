@@ -89,7 +89,6 @@ struct swlan_events {
 
 // Radio side. Every call only queues work (or copies a snapshot) and returns; any thread context.
 void switch_wlan_set_events(const struct swlan_events *events);
-int switch_wlan_scan(const uint8_t *ssid, size_t ssid_len);  // ssid NULL: every network
 int switch_wlan_scan_ex(const uint8_t *ssid, size_t ssid_len, const uint16_t *channels, size_t channel_count,
                         uint32_t dwell_ms);
 int switch_wlan_bss_count(void);
@@ -132,7 +131,6 @@ void switch_wlan_supplicant_info(struct swlan_supplicant_info *out);
 void switch_wlan_clear_pmksa(void);
 void switch_wlan_disconnect(void);
 int switch_wlan_power(int on);
-int switch_wlan_tx(const uint8_t *eth, size_t length);  // 0 queued (one frame, copied)
 // en0's output, from its start routine (thread context): how many frames the radio takes now. 0 while the station
 // is not up or every transmit buffer is in flight; tx_ready follows once that changes.
 unsigned switch_wlan_tx_room(void);
@@ -156,7 +154,6 @@ struct swlan_telemetry {
 
 void switch_wlan_status_get(struct swlan_status *out);
 void switch_wlan_telemetry_get(struct swlan_telemetry *out);
-void switch_wlan_counters(char *text, size_t size);  // frames and losses, one line
 // What wifid says Bluetooth is doing (APPLE80211_IOC_BT_COEX_FLAGS: SWLAN_BT_* of SwitchWLANCoex.h) and whether its
 // power is on (APPLE80211_IOC_BT_POWER), for the radio's coexistence handling and its stats line.
 void switch_wlan_bt_state(uint32_t flags, int power);
@@ -235,6 +232,7 @@ void switch_wlan_wow_set(int enabled, uint32_t wake_flags);
 void switch_wlan_wow_patterns_set(const struct swlan_wow_pattern *patterns, unsigned count);
 bool switch_wlan_suspend(void);
 void switch_wlan_resume(void);
+void switch_wlan_shutdown(void);
 
 #ifdef __cplusplus
 }

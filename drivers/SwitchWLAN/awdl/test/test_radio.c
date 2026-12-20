@@ -1,21 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include "../awdl.h"
 #include "../awdl_apple80211.h"
 #include "../awdl_radio.h"
-
+#include "awdl_test_common.h"
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-extern int test_failures;
-#define RCHECK(condition)                                                        \
-    do {                                                                         \
-        if (!(condition)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
-            ++test_failures;                                                     \
-        }                                                                        \
-    } while (0)
+#define RCHECK AWDL_CHECK
 
 static struct {
     int result, calls, accepted, starts, start_error;

@@ -29,6 +29,8 @@
 #include "SwitchWLANPrivate.h"
 #include "SwitchWLANDma.h"
 #include "../TegraI2C/TegraI2C.h"
+#include "../TegraSMMU/TegraSMMU.h"
+#include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchCAR/SwitchPadctl.h"
 #include "../../kits/SwitchCAR/SwitchUPHY.h"
@@ -37,7 +39,7 @@ namespace swlan {
 namespace {
 
 // Register blocks (hekate bdk/soc/t210.h; Linux tegra210.dtsi pcie@1003000).
-constexpr uint64_t kCarPA = 0x60006000, kGpioPA = 0x6000D000, kPinmuxPA = 0x70003000, kPmcPA = 0x7000E000;
+constexpr uint64_t kGpioPA = 0x6000D000, kPinmuxPA = 0x70003000, kPmcPA = 0x7000E000;
 constexpr uint64_t kPadctlPA = 0x7009F000, kPciePA = 0x01000000, kCsPA = 0x02000000;
 constexpr uint64_t kMselectPA = 0x50060000;
 // Downstream windows given to the endpoint's BARs: BAR0 32 KiB + BAR2 4 MiB (4 MiB aligned), both
@@ -55,6 +57,7 @@ enum : uint32_t {
     CLK_ENB_U_CLR = 0x334,
     RST_DEV_W = 0x35C,
     RST_DEV_W_CLR = 0x43C,
+    CLK_ENB_W_SET = 0x448,
     RST_DEV_Y = 0x2A4,
     RST_DEV_Y_SET = 0x2A8,
     RST_DEV_Y_CLR = 0x2AC,
@@ -67,7 +70,7 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kUPcie = 1u << 6, kUAfi = 1u << 8, kUPcieX = 1u << 10;  // bank U
-constexpr uint32_t kWPadctl = 1u << 14;                                    // bank W, reset only
+constexpr uint32_t kWPadctl = 1u << 14, kWXusb = 1u << 15;                 // bank W: padctl reset + shared APB clock
 constexpr uint32_t kYPexUphy = 1u << 13;                                   // bank Y, reset only (Linux reset 205)
 // PLLE (CTCaer clk-pll.c clk_plle_tegra210_enable; B01 table m 2, n 125, cml 14 from 38.4 MHz -> 100 MHz).
 constexpr uint32_t kPlleEnable = 1u << 31, kPlleLockOverride = 1u << 30;
@@ -93,9 +96,12 @@ enum : uint32_t {
     PMC_IO_DPD_STATUS = 0x5BC,
 };
 
-constexpr uint32_t kPartPcie = 3;             // TEGRA_POWERGATE_PCIE
-constexpr uint32_t kDpdPexPads = 7u << 4;     // PEX_BIAS, PEX_CLK1, PEX_CLK2 (Linux pmc.c)
-constexpr unsigned kDpdPexPad[] = {4, 5, 6};  // the same, as the kit's pad numbers
+constexpr uint32_t kPartPcie = 3;              // TEGRA_POWERGATE_PCIE
+constexpr uint32_t kMcHotResetCtrl = 0x200;    // MC_CLIENT_HOTRESET_CTRL
+constexpr uint32_t kMcHotResetStatus = 0x204;  // MC_CLIENT_HOTRESET_STATUS
+constexpr uint32_t kMcHotResetAfi = 1u << 0;   // AFI client
+constexpr uint32_t kDpdPexPads = 7u << 4;      // PEX_BIAS, PEX_CLK1, PEX_CLK2 (Linux pmc.c)
+constexpr unsigned kDpdPexPad[] = {4, 5, 6};   // the same, as the kit's pad numbers
 
 // Pinmux pads (hekate bdk/soc/pinmux.h; nxk PADS) and their fields.
 enum : uint32_t {
@@ -106,13 +112,15 @@ enum : uint32_t {
     PIN_WIFI_WAKE = 0x1BC
 };
 
-constexpr uint32_t kPinPm = 3u, kPinPupd = 3u << 2, kPinTristate = 1u << 4, kPinPark = 1u << 5;
+constexpr uint32_t kPinPm = 3u, kPinPupd = 3u << 2, kPinPullDown = 1u << 2, kPinPullUp = 2u << 2;
+constexpr uint32_t kPinTristate = 1u << 4, kPinPark = 1u << 5;
 constexpr uint32_t kPinInput = 1u << 6, kPinIoHv = 1u << 10, kPinOd = 1u << 11;
 
 // GPIO port H (bank 1, port 3): CNF/OE/OUT/IN, and the masked-write views at +0x80 (bit n+8 enables bit n), so
-// PH1 is changed without a read-modify-write racing TegraGPIO on the other pins of the port.
+// PH1/PH2 are changed without a read-modify-write racing TegraGPIO on the other pins of the port.
 constexpr uint32_t kGpioH = 0x10C, kGpioIn = 0x30, kGpioMskCnf = 0x80, kGpioMskOe = 0x90, kGpioMskOut = 0xA0;
 constexpr unsigned kWlRegOn = 1;  // PH1
+constexpr unsigned kWlWake = 2;   // PH2 (WL_HOST_WAKE -> PMC wake 8, active high)
 
 // XUSB pad control (CTCaer xusb-tegra210.c).
 enum : uint32_t {
@@ -167,6 +175,7 @@ enum : uint32_t {
     AFI_INTR_SIGNATURE = 0xBC,
     AFI_SM_INTR_ENABLE = 0xC4,
     AFI_AFI_INTR_ENABLE = 0xC8,
+    AFI_PCIE_PME = 0x0F0,
     AFI_PCIE_CONFIG = 0xF8,
     AFI_FUSE = 0x104,
     AFI_PEX1_CTRL = 0x118,
@@ -177,6 +186,7 @@ enum : uint32_t {
 constexpr uint32_t kAfiEnFpci = 1u << 0, kAfiClkenOverride = 1u << 31;
 constexpr uint32_t kAfiIntrMaskInt = 1u << 0, kAfiIntrMaskMsi = 1u << 8;
 constexpr uint32_t kAfiIntrErrors = 0x7F;  // INI/TGT slave and decode errors, write error, DFPCI/AXI decode
+constexpr uint32_t kAfiPmeTurnoffP1 = 1u << 8, kAfiPmeAckP1 = 1u << 10;
 constexpr uint32_t kAfiCfgDisableAll = 7u << 1, kAfiCfgClkreqAsGpioAll = 7u << 29, kAfiCfgXbarMask = 0xFu << 20;
 constexpr uint32_t kAfiCfgXbarX4X1 = 1u << 20, kAfiCfgPort1 = (1u << 2) | (1u << 30);
 constexpr uint32_t kAfiFuseGen2Disable = 1u << 2;
@@ -234,7 +244,8 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kCmdIo = 1u << 0, kCmdMemory = 1u << 1, kCmdMaster = 1u << 2, kCmdIntxOff = 1u << 10;
-constexpr uint32_t kCapMsi = 0x05;
+constexpr uint32_t kCapPm = 0x01, kCapMsi = 0x05;
+constexpr uint32_t kPmcsrStateMask = 0x3u, kPmcsrD3Hot = 0x3u, kPmcsrPmeEn = 1u << 8;
 
 uint32_t bridgeWindow(uint32_t base, uint32_t length)
 {
@@ -251,20 +262,13 @@ uint32_t fpciBar(uint32_t axi)
 
 }  // namespace
 
-uint64_t nowNs()
-{
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
-}
-
 bool TegraPcie::map()
 {
     if (mapped_)
         return true;
-    mapped_ = car_.map(kCarPA, 0x1000) && gpio_.map(kGpioPA, 0x1000) && pinmux_.map(kPinmuxPA, 0x1000) &&
-              pmc_.map(kPmcPA, 0x1000) && padctl_.map(kPadctlPA, 0x1000) && pcie_.map(kPciePA, 0x4000) &&
-              cs_.map(kCsPA, 0x1000) && mselect_.map(kMselectPA, 0x1000);
+    mapped_ = gpio_.map(kGpioPA, 0x1000) && pinmux_.map(kPinmuxPA, 0x1000) && pmc_.map(kPmcPA, 0x1000) &&
+              padctl_.map(kPadctlPA, 0x1000) && pcie_.map(kPciePA, 0x4000) && cs_.map(kCsPA, 0x1000) &&
+              mselect_.map(kMselectPA, 0x1000);
     return mapped_;
 }
 
@@ -311,34 +315,31 @@ bool TegraPcie::rail(bool &turnedOn, char *why, size_t whyLength)
 // clk_plle_tegra210_enable, B01 values. Left alone if the hardware sequencer already drives it or it is locked.
 bool TegraPcie::plle(char *why, size_t whyLength)
 {
-    if ((car_.r32(PLLE_AUX) & kPlleAuxSeqEnable) ||
-        ((car_.r32(PLLE_BASE) & kPlleEnable) && (car_.r32(PLLE_MISC) & kPlleMiscLock)))
+    if ((switch_car_read(PLLE_AUX) & kPlleAuxSeqEnable) ||
+        ((switch_car_read(PLLE_BASE) & kPlleEnable) && (switch_car_read(PLLE_MISC) & kPlleMiscLock)))
         return true;
-    car_.modify(PLLE_BASE, kPlleLockOverride, 0);
-    car_.modify(PLLE_AUX, kPlleAuxSeqEnable, kPlleAuxEnableSwctl | kPlleAuxSsSwctl);
+    switch_car_rmw(PLLE_BASE, kPlleLockOverride, 0);
+    switch_car_rmw(PLLE_AUX, kPlleAuxSeqEnable, kPlleAuxEnableSwctl | kPlleAuxSsSwctl);
     IODelay(1);
-    car_.modify(PLLE_MISC, kPlleMiscIddqSwValue | kPlleMiscVreg,
-                kPlleMiscIddqSwCtrl | kPlleMiscLockEnable | kPlleMiscPts);
+    switch_car_rmw(PLLE_MISC, kPlleMiscIddqSwValue | kPlleMiscVreg,
+                   kPlleMiscIddqSwCtrl | kPlleMiscLockEnable | kPlleMiscPts);
     IODelay(5);
-    car_.modify(PLLE_SS_CNTL, 0, kSsBypass | kSsInterpReset | kSsSscByp);
-    car_.w32(PLLE_BASE, kPlleBase);
+    switch_car_rmw(PLLE_SS_CNTL, 0, kSsBypass | kSsInterpReset | kSsSscByp);
+    switch_car_write(PLLE_BASE, kPlleBase);
     IODelay(1);
-    car_.w32(PLLE_BASE, kPlleBase | kPlleEnable);
-    if (!car_.wait(PLLE_MISC, kPlleMiscLock, kPlleMiscLock, 1000)) {
-        snprintf(why, whyLength, "PLLE no lock (base %08x misc %08x aux %08x)", car_.r32(PLLE_BASE),
-                 car_.r32(PLLE_MISC), car_.r32(PLLE_AUX));
+    switch_car_write(PLLE_BASE, kPlleBase | kPlleEnable);
+    if (!switch_car_wait(PLLE_MISC, kPlleMiscLock, kPlleMiscLock, 1000)) {
+        snprintf(why, whyLength, "PLLE no lock (base %08x misc %08x aux %08x)", switch_car_read(PLLE_BASE),
+                 switch_car_read(PLLE_MISC), switch_car_read(PLLE_AUX));
         return false;
     }
     // Spread spectrum on: coefficients, then the bypasses off, then the interpolator out of reset.
-    uint32_t ss = car_.r32(PLLE_SS_CNTL);
-    ss = (ss & ~(kSsCenter | kSsInvert | kSsCoeffMask)) | kSsCoeffB01;
-    car_.w32(PLLE_SS_CNTL, ss);
-    ss &= ~(kSsSscByp | kSsBypass);
-    car_.w32(PLLE_SS_CNTL, ss);
+    switch_car_rmw(PLLE_SS_CNTL, kSsCenter | kSsInvert | kSsCoeffMask, kSsCoeffB01);
+    switch_car_rmw(PLLE_SS_CNTL, kSsSscByp | kSsBypass, 0);
     IODelay(1);
-    car_.w32(PLLE_SS_CNTL, ss & ~kSsInterpReset);
+    switch_car_rmw(PLLE_SS_CNTL, kSsInterpReset, 0);
     IODelay(1);
-    car_.modify(PLLE_AUX, 0, kPlleAuxUseLockdet);
+    switch_car_rmw(PLLE_AUX, 0, kPlleAuxUseLockdet);
     return true;
 }
 
@@ -348,16 +349,17 @@ bool TegraPcie::plle(char *why, size_t whyLength)
 // The AFI answers only after all of it: a read before hangs the bus, which is why nothing reads it earlier.
 bool TegraPcie::powerUp(char *why, size_t whyLength)
 {
-    car_.w32(RST_DEV_U_SET, kUAfi | kUPcie | kUPcieX);
-    car_.w32(RST_DEV_Y_SET, kYPexUphy);
-    car_.w32(CLK_ENB_U_SET, kUAfi | kUPcie);
+    controllerUp_ = false;
+    switch_car_write(RST_DEV_U_SET, kUAfi | kUPcie | kUPcieX);
+    switch_car_write(RST_DEV_Y_SET, kYPexUphy);
+    switch_car_write(CLK_ENB_U_SET, kUAfi | kUPcie);
     IODelay(2);
 
     // Clamps are removed only after a real ungate: a partition already on has none left (TRM 12.2.7; L4T returns early
     // for one), and the command's effect on it is documented nowhere.
     if (!switch_pmc_partition_is_on(kPartPcie)) {
         if (!switch_pmc_partition_on(kPartPcie)) {
-            car_.w32(CLK_ENB_U_CLR, kUAfi | kUPcie);  // a block left half powered hangs its bus
+            switch_car_write(CLK_ENB_U_CLR, kUAfi | kUPcie);  // a block left half powered hangs its bus
             snprintf(why, whyLength, "PCIe power partition stays gated (PMC status %08x toggle %08x)",
                      pmc_.r32(PMC_PWRGATE_STATUS), pmc_.r32(PMC_PWRGATE_TOGGLE));
             return false;
@@ -381,26 +383,30 @@ bool TegraPcie::powerUp(char *why, size_t whyLength)
         }
     }
     // The pad control block is shared with XUSB (drivers/SwitchUSB): released, never put back in reset.
-    car_.w32(RST_DEV_W_CLR, kWPadctl);
-    car_.w32(RST_DEV_U_CLR, kUAfi | kUPcie);
-    (void)car_.r32(RST_DEV_U);
+    switch_car_write(CLK_ENB_W_SET, kWXusb);
+    switch_car_write(RST_DEV_W_CLR, kWPadctl | kWXusb);
+    IODelay(2);
+    switch_car_write(RST_DEV_U_CLR, kUAfi | kUPcie);
+    (void)switch_car_read(RST_DEV_U);
+    tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, false);
+    IODelay(10);
+    controllerUp_ = true;
     return true;
 }
 
 // The UPHY register file's clock (T210B01 only). The divider is left as found if the gate is already open.
 bool TegraPcie::uphyManagementClock(char *why, size_t whyLength)
 {
-    car_.modify(PLLP_MISC1, 0, kPllpMisc1Hsio | kPllpMisc1Xusb);
-    const uint32_t mgmt = car_.r32(UPHY_MGMT_DIV);
-    if (!(mgmt & kUphyMgmtGate)) {
-        car_.w32(UPHY_MGMT_DIV, (mgmt & ~0x1FFu) | kUphyMgmtDivider);
+    switch_car_rmw(PLLP_MISC1, 0, kPllpMisc1Hsio | kPllpMisc1Xusb);
+    if (!(switch_car_read(UPHY_MGMT_DIV) & kUphyMgmtGate)) {
+        switch_car_rmw(UPHY_MGMT_DIV, 0x1FFu, kUphyMgmtDivider);
         IODelay(2);
-        car_.w32(UPHY_MGMT_DIV, (mgmt & ~0x1FFu) | kUphyMgmtDivider | kUphyMgmtGate);
+        switch_car_rmw(UPHY_MGMT_DIV, 0x1FFu, kUphyMgmtDivider | kUphyMgmtGate);
         IODelay(2);
     }
-    if (!(car_.r32(UPHY_MGMT_DIV) & kUphyMgmtGate)) {
+    if (!(switch_car_read(UPHY_MGMT_DIV) & kUphyMgmtGate)) {
         snprintf(why, whyLength, "UPHY management clock gate stays closed (CAR 0x6d0 %08x, PLLP_MISC1 %08x)",
-                 car_.r32(UPHY_MGMT_DIV), car_.r32(PLLP_MISC1));
+                 switch_car_read(UPHY_MGMT_DIV), switch_car_read(PLLP_MISC1));
         return false;
     }
     return true;
@@ -412,7 +418,7 @@ bool TegraPcie::uphyManagementClock(char *why, size_t whyLength)
 bool TegraPcie::uphy(char *why, size_t whyLength)
 {
     const Mmio &p = padctl_;
-    car_.w32(RST_DEV_Y_CLR, kYPexUphy);
+    switch_car_write(RST_DEV_Y_CLR, kYPexUphy);
     IODelay(10);
     // Lane 0 (PCIe): idle detect threshold 1 (compliance), then its B01 register-file defaults.
     p.modify(UPHY_MISC_PAD_P0_CTL1, kAuxRxIdleTh, kAuxRxIdleTh1);
@@ -457,7 +463,7 @@ bool TegraPcie::uphy(char *why, size_t whyLength)
     if (step) {
         snprintf(why, whyLength, "UPHY PLL %s timed out (CTL1 %08x CTL2 %08x CTL4 %08x CTL8 %08x, mgmt clk %08x)", step,
                  p.r32(UPHY_PLL_P0_CTL1), p.r32(UPHY_PLL_P0_CTL2), p.r32(UPHY_PLL_P0_CTL4), p.r32(UPHY_PLL_P0_CTL8),
-                 car_.r32(UPHY_MGMT_DIV));
+                 switch_car_read(UPHY_MGMT_DIV));
         return false;
     }
     p.modify(UPHY_PLL_P0_CTL8, kCtl8RcalClkEn, 0);
@@ -496,7 +502,13 @@ void TegraPcie::pads()
     pinmux_.modify(PIN_PEX_L1_CLKREQ, outClear, kPinInput);  // bi-directional
     pinmux_.modify(PIN_PEX_WAKE, kPinPm | kPinPupd | kPinPark | kPinOd | kPinIoHv, kPinTristate | kPinInput);
     pinmux_.modify(PIN_WIFI_RST, kPinPm | kPinTristate | kPinPark | kPinInput | kPinOd, 0);
-    (void)pinmux_.r32(PIN_WIFI_RST);
+    pinmux_.modify(PIN_WIFI_WAKE, kPinPm | kPinPupd | kPinPark | kPinOd | kPinIoHv,
+                   kPinPullDown | kPinTristate | kPinInput);
+    (void)pinmux_.r32(PIN_WIFI_WAKE);
+    const uint32_t wakeBit = 1u << kWlWake;
+    const uint32_t wakeEnable = wakeBit << 8;
+    gpio_.w32(kGpioH + kGpioMskOe, wakeEnable);
+    gpio_.w32(kGpioH + kGpioMskCnf, wakeEnable | wakeBit);
 }
 
 // The chip from cold, with PERST# asserted (AFI_PEX1_CTRL.RST is 0 out of reset): WL_REG_ON low 10 ms, high, then
@@ -504,6 +516,9 @@ void TegraPcie::pads()
 // starts from whatever the boot chain left (it is "powered on by default"), and this puts it in a known state.
 void TegraPcie::moduleResetLow()
 {
+    if (!mapped_ && !map())
+        return;
+    pinmux_.modify(PIN_WIFI_RST, kPinPupd, kPinPullDown);
     const uint32_t bit = 1u << kWlRegOn;
     const uint32_t enable = bit << 8;
     gpio_.w32(kGpioH + kGpioMskOut, enable);
@@ -514,6 +529,9 @@ void TegraPcie::moduleResetLow()
 
 void TegraPcie::moduleResetHigh()
 {
+    // Pull PH1 up while WL_REG_ON is high so SC7/warmboot pad isolation holds the chip up across WoWLAN.
+    pinmux_.modify(PIN_WIFI_RST, kPinPupd, kPinPullUp);
+    (void)pinmux_.r32(PIN_WIFI_RST);
     const uint32_t bit = 1u << kWlRegOn;
     const uint32_t enable = bit << 8;
     gpio_.w32(kGpioH + kGpioMskOut, enable | bit);
@@ -645,6 +663,16 @@ bool TegraPcie::enumerate(Endpoint &ep, char *why, size_t whyLength)
     ep.device = static_cast<uint16_t>(id >> 16);
     ep.bar0 = ep.bar2 = 0;
 
+    const uint32_t pmCap = findEpCap(kCapPm);
+    if (pmCap) {
+        const uint32_t pmcsr = epConfigRead(pmCap + 4u);
+        if (pmcsr != 0xFFFFFFFF && (pmcsr & kPmcsrStateMask) != 0u) {
+            epConfigWrite(pmCap + 4u, pmcsr & ~kPmcsrStateMask);
+            (void)epConfigRead(pmCap + 4u);
+            IODelay(10000);
+        }
+    }
+
     uint32_t next[2] = {kMemWindow, kPrefetchWindow};
     const uint32_t end[2] = {kMemWindow + kMemWindowLength, kPrefetchWindow + kPrefetchWindowLength};
     for (uint32_t i = 0; i < 6;) {
@@ -699,20 +727,23 @@ bool TegraPcie::enumerate(Endpoint &ep, char *why, size_t whyLength)
     return true;
 }
 
+uint32_t TegraPcie::findEpCap(uint8_t capId)
+{
+    uint32_t at = epConfigRead(CFG_CAP_PTR) & 0xFCu;
+    for (int hops = 0; hops < 16 && at >= 0x40u; ++hops) {
+        const uint32_t header = epConfigRead(at);
+        if ((header & 0xFFu) == capId)
+            return at;
+        at = (header >> 8) & 0xFCu;
+    }
+    return 0;
+}
+
 bool TegraPcie::configurePcieCap(Endpoint &ep)
 {
     if ((rpRead(RP_PCIE_CAP) & 0xFFu) != kCapPcie)
         return false;
-    uint32_t at = epConfigRead(CFG_CAP_PTR) & 0xFCu;
-    uint32_t cap = 0;
-    for (int hops = 0; hops < 16 && at >= 0x40u; ++hops) {
-        const uint32_t header = epConfigRead(at);
-        if ((header & 0xFFu) == kCapPcie) {
-            cap = at;
-            break;
-        }
-        at = (header >> 8) & 0xFCu;
-    }
+    const uint32_t cap = findEpCap(kCapPcie);
     if (!cap)
         return false;
 
@@ -740,11 +771,102 @@ bool TegraPcie::configurePcieCap(Endpoint &ep)
     return ep.linkSpeed < 2u && rpMaxSpeed >= 2u && epMaxSpeed >= 2u;
 }
 
+void TegraPcie::disableBusMaster()
+{
+    if (!mapped_ || !controllerUp_)
+        return;
+    pcie_.modify(kAfi + AFI_INTR_MASK, kAfiIntrMaskMsi, 0);
+    pcie_.w32(kAfi + AFI_MSI_EN_VEC0, 0);
+    pcie_.w32(kAfi + AFI_MSI_VEC0, 0xFFFFFFFF);
+    if ((rpRead(RP_LINK_CONTROL_STATUS) & kLinkDlActive) == kLinkDlActive) {
+        const uint32_t epCmd = epConfigRead(CFG_COMMAND);
+        if (epCmd != 0xFFFFFFFF) {
+            epConfigWrite(CFG_COMMAND, (epCmd & 0xFFFFu) & ~kCmdMaster);
+            (void)epConfigRead(CFG_COMMAND);
+        }
+    }
+    rpWrite(CFG_COMMAND, (rpRead(CFG_COMMAND) & 0xFFFFu) & ~kCmdMaster);
+    (void)rpRead(CFG_COMMAND);
+    IODelay(1000);
+    pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst, 0);
+    (void)pcie_.r32(kAfi + AFI_PEX1_CTRL);
+}
+
 void TegraPcie::suspendForWow()
 {
-    if (!mapped_)
-        return;
-    pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexOverrideEn, 0);
+#if DEVELOPMENT || DEBUG
+    wowPmcsr_ = 0xFFFFu;
+    wowPmeAck_ = false;
+#endif
+    if (mapped_ && controllerUp_) {
+        pcie_.modify(kAfi + AFI_INTR_MASK, kAfiIntrMaskMsi, 0);
+        pcie_.w32(kAfi + AFI_MSI_EN_VEC0, 0);
+        pcie_.w32(kAfi + AFI_MSI_VEC0, 0xFFFFFFFF);
+        const bool linkUp = (rpRead(RP_LINK_CONTROL_STATUS) & kLinkDlActive) == kLinkDlActive;
+        if (linkUp) {
+            const uint32_t epCmd = epConfigRead(CFG_COMMAND);
+            if (epCmd != 0xFFFFFFFF) {
+                epConfigWrite(CFG_COMMAND, (epCmd & 0xFFFFu) & ~kCmdMaster);
+                (void)epConfigRead(CFG_COMMAND);
+            }
+        }
+        rpWrite(CFG_COMMAND, (rpRead(CFG_COMMAND) & 0xFFFFu) & ~kCmdMaster);
+        (void)rpRead(CFG_COMMAND);
+        if (linkUp) {
+            const uint32_t pmCap = findEpCap(kCapPm);
+            if (pmCap) {
+                const uint32_t pmcsr = epConfigRead(pmCap + 4u);
+                if (pmcsr != 0xFFFFFFFF) {
+                    const uint32_t next = (pmcsr & ~(kPmcsrStateMask | kPmcsrPmeEn)) | kPmcsrD3Hot;
+                    epConfigWrite(pmCap + 4u, next);
+                    const uint32_t rb = epConfigRead(pmCap + 4u);
+#if DEVELOPMENT || DEBUG
+                    wowPmcsr_ = rb & 0xFFFFu;
+#else
+                    (void)rb;
+#endif
+                }
+            }
+            pcie_.modify(kAfi + AFI_PCIE_PME, 0, kAfiPmeTurnoffP1);
+            const bool ack = pcie_.wait(kAfi + AFI_PCIE_PME, kAfiPmeAckP1, kAfiPmeAckP1, 10000);
+#if DEVELOPMENT || DEBUG
+            wowPmeAck_ = ack;
+#else
+            (void)ack;
+#endif
+            IODelay(1000);
+            pcie_.modify(kAfi + AFI_PCIE_PME, kAfiPmeTurnoffP1, 0);
+            (void)pcie_.r32(kAfi + AFI_PCIE_PME);
+        }
+        pcie_.modify(kAfi + AFI_PEX1_CTRL, kPexRst | kPexRefclkEn | kPexClkreqEn | kPexOverrideEn, 0);
+        (void)pcie_.r32(kAfi + AFI_PEX1_CTRL);
+        // Pull PERST# low so SC7 pad isolation keeps the endpoint in D3cold rather than floating it high.
+        pinmux_.modify(PIN_PEX_L1_RST, kPinPupd, kPinPullDown);
+        (void)pinmux_.r32(PIN_PEX_L1_RST);
+
+        // Flush MC AFI client before asserting AFI/PCIE resets and powergating PCX (TRM 12.2.7).
+        tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, true);
+        uint32_t settled = 0;
+        for (uint32_t checks = 0; checks < 200u && settled < 5u; ++checks) {
+            if (!(tegra_smmu_read(kMcHotResetCtrl) & kMcHotResetAfi))
+                break;
+            settled = (tegra_smmu_read(kMcHotResetStatus) & kMcHotResetAfi) ? settled + 1u : 0u;
+            if (settled < 5u)
+                IODelay(10);
+        }
+        const bool flushed = settled >= 5u;
+        if (!flushed)
+            tegra_mc_hot_reset(kMcHotResetCtrl, kMcHotResetAfi, false);
+        switch_car_write(RST_DEV_U_SET, kUAfi | kUPcie | kUPcieX);
+        (void)switch_car_read(RST_DEV_U);
+        IODelay(10);
+        switch_car_write(CLK_ENB_U_CLR, kUAfi | kUPcie);
+        (void)switch_car_read(CLK_OUT_ENB_U);
+        IODelay(10);
+        if (flushed)
+            (void)switch_pmc_partition_off(kPartPcie);
+        controllerUp_ = false;
+    }
     switch_uphy_announce(false);
 }
 
@@ -756,43 +878,37 @@ void TegraPcie::linkReport(char *out, size_t length)
              pinmux_.r32(PIN_PEX_L1_RST) & 0xFFF, pinmux_.r32(PIN_PEX_L1_CLKREQ) & 0xFFF,
              pinmux_.r32(PIN_PEX_WAKE) & 0xFFF, gpio_.r32(kGpioH + kGpioIn) & 0xFF, pcie_.r32(kAfi + AFI_PEX1_CTRL),
              rpRead(RP_LINK_CONTROL_STATUS), rpRead(RP_VEND_XP), padctl_.r32(UPHY_PLL_P0_CTL1),
-             padctl_.r32(PADCTL_ELPG_PROGRAM1), padctl_.r32(PADCTL_USB3_PAD_MUX), car_.r32(UPHY_MGMT_DIV),
-             car_.r32(PLLE_BASE), car_.r32(PLLE_MISC), (pmc_.r32(PMC_IO_DPD_STATUS) & kDpdPexPads) >> 4,
-             car_.r32(RST_DEV_U), car_.r32(RST_DEV_Y));
+             padctl_.r32(PADCTL_ELPG_PROGRAM1), padctl_.r32(PADCTL_USB3_PAD_MUX), switch_car_read(UPHY_MGMT_DIV),
+             switch_car_read(PLLE_BASE), switch_car_read(PLLE_MISC), (pmc_.r32(PMC_IO_DPD_STATUS) & kDpdPexPads) >> 4,
+             switch_car_read(RST_DEV_U), switch_car_read(RST_DEV_Y));
 }
 
 void TegraPcie::describe(char *out, size_t length)
 {
+    if (!mapped_ || !controllerUp_) {
+        snprintf(out, length, "PCIe controller off");
+        return;
+    }
     snprintf(out, length, "AFI code %u sig %08x msi %08x mask %08x; port1 link %08x xp %08x; ep cmd %08x",
              pcie_.r32(kAfi + AFI_INTR_CODE) & 0x1F, pcie_.r32(kAfi + AFI_INTR_SIGNATURE),
              pcie_.r32(kAfi + AFI_MSI_VEC0), pcie_.r32(kAfi + AFI_INTR_MASK), rpRead(RP_LINK_CONTROL_STATUS),
              rpRead(RP_VEND_XP), epConfigRead(CFG_COMMAND));
 }
 
-StepStatus TegraPcie::startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs)
+StepStatus TegraPcie::startPortEnable(char *why, size_t whyLength, uint32_t &waitMs)
 {
-    mode_ = kModeBringUp;
-    phase_ = kPhaseIdle;
-    gen2Tried_ = false;
-    if (!map()) {
-        snprintf(why, whyLength, "register mapping failed");
+    if (!uphy(why, whyLength))
         return StepStatus::kFailed;
-    }
-    switch_uphy_announce(false);
-    bool turnedOn = false;
-    if (!rail(turnedOn, why, whyLength))
-        return StepStatus::kFailed;
-    phase_ = kPhaseRailWait;
-    if (turnedOn) {
-        waitMs = 1;
-        return StepStatus::kWaitMs;
-    }
-    return step(ep, why, whyLength, waitMs);
+    controller();
+    portEnableBegin();
+    phase_ = kPhasePortEnableRst;
+    waitMs = 2;
+    return StepStatus::kWaitMs;
 }
 
-StepStatus TegraPcie::startResumeFromWow(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs)
+StepStatus TegraPcie::startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs, bool wowResume)
 {
-    mode_ = kModeWowResume;
+    mode_ = wowResume ? kModeWowResume : kModeBringUp;
     phase_ = kPhaseIdle;
     gen2Tried_ = false;
     if (!map()) {
@@ -834,7 +950,7 @@ StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &
                 return StepStatus::kFailed;
             if (mode_ == kModeBringUp) {
                 IOLog("SwitchWLAN: PCIe controller powered (PLLE %08x, partition on), probing the root port\n",
-                      car_.r32(PLLE_MISC));
+                      switch_car_read(PLLE_MISC));
             }
             const uint32_t rpId = rpRead(CFG_ID);
             if ((rpId & 0xFFFF) != 0x10DE) {
@@ -849,13 +965,7 @@ StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &
                 waitMs = 10;
                 return StepStatus::kWaitMs;
             }
-            if (!uphy(why, whyLength))
-                return StepStatus::kFailed;
-            controller();
-            portEnableBegin();
-            phase_ = kPhasePortEnableRst;
-            waitMs = 2;
-            return StepStatus::kWaitMs;
+            return startPortEnable(why, whyLength, waitMs);
         }
         case kPhaseModResetLow:
             moduleResetHigh();
@@ -869,18 +979,12 @@ StepStatus TegraPcie::step(Endpoint &ep, char *why, size_t whyLength, uint32_t &
                 waitMs = 20;
                 return StepStatus::kWaitMs;
             }
-            if (!uphy(why, whyLength))
-                return StepStatus::kFailed;
-            controller();
-            portEnableBegin();
-            phase_ = kPhasePortEnableRst;
-            waitMs = 2;
-            return StepStatus::kWaitMs;
+            return startPortEnable(why, whyLength, waitMs);
         case kPhasePortEnableRst:
             portEnableFinish();
             IODelay(100);
-            car_.w32(RST_DEV_U_CLR, kUPcieX);
-            (void)car_.r32(RST_DEV_U);
+            switch_car_write(RST_DEV_U_CLR, kUPcieX);
+            (void)switch_car_read(RST_DEV_U);
             phase_ = kPhaseRxDetectWait;
             waitMs = 20;
             return StepStatus::kWaitMs;
@@ -986,16 +1090,7 @@ bool TegraPcie::endpointDecodes()
 bool TegraPcie::msiEnable(uint32_t msiPA, char *why, size_t whyLength)
 {
     // The chip's MSI capability (brcmfmac: at 0x58, 64-bit address). Found through the capability list.
-    uint32_t at = epConfigRead(CFG_CAP_PTR) & 0xFC;
-    uint32_t cap = 0;
-    for (int hops = 0; hops < 16 && at >= 0x40; ++hops) {
-        const uint32_t header = epConfigRead(at);
-        if ((header & 0xFF) == kCapMsi) {
-            cap = at;
-            break;
-        }
-        at = (header >> 8) & 0xFC;
-    }
+    const uint32_t cap = findEpCap(kCapMsi);
     if (!cap) {
         snprintf(why, whyLength, "chip has no MSI capability");
         return false;

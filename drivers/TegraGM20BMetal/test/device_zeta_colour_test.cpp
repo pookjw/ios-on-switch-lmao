@@ -18,26 +18,14 @@ using gm20b::StencilSample;
 
 constexpr uint32_t kD32S8 = 260, kS8 = 253, kSide = 64;
 
-struct Method {
-    uint32_t subchannel, method, value;
-};
+using Method = kernel_model::Method;
 
-// `words`' methods in order (INC, NON_INC, ONE_INC and IMMD headers)
 std::vector<Method> methods(const std::vector<uint32_t> &words)
 {
     std::vector<Method> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                       method = (h & 0xfff) << 2;
-        if (op == 4) {
-            out.push_back({subc, method, count});
-            continue;
-        }
-        if (op != 1 && op != 3 && op != 5)
-            continue;
-        for (uint32_t k = 0; k < count && i < words.size(); k++, i++)
-            out.push_back({subc, method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i]});
-    }
+    kernel_model::forEachPushMethod(words.data(), words.size(), [&](uint32_t subc, uint32_t m, uint32_t v) {
+        out.push_back({subc, m, v});
+    });
     return out;
 }
 
@@ -67,7 +55,7 @@ std::vector<Event> events(const std::vector<Method> &m)
     uint32_t hi[2] = {}, ctHi = 0, length = 0;
     uint64_t in = 0, outVa = 0;
     for (const Method &x : m) {
-        if (x.subchannel == gm20b::SUBC_COPY) {
+        if (x.subc == gm20b::SUBC_COPY) {
             if (x.method == NVB0B5_OFFSET_IN_UPPER)
                 hi[0] = x.value;
             else if (x.method == NVB0B5_OFFSET_IN_LOWER)
@@ -82,7 +70,7 @@ std::vector<Event> events(const std::vector<Method> &m)
                 out.push_back({Event::Copy, in, outVa});
             continue;
         }
-        if (x.subchannel != gm20b::SUBC_3D)
+        if (x.subc != gm20b::SUBC_3D)
             continue;
         if (x.method == NVB197_SET_COLOR_TARGET_A(0))
             ctHi = x.value;

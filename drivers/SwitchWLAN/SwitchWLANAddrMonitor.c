@@ -453,17 +453,21 @@ unsigned switch_wlan_collect_keepalives(ifnet_t ifp, const uint8_t src_mac[6], s
         const uint8_t *ip = f->data + KEEPALIVE_DATA_OFFSET;
         const size_t ip_len = (size_t)f->length - KEEPALIVE_DATA_OFFSET;
         if (f->type == IFNET_KEEPALIVE_OFFLOAD_FRAME_TCP) {
-            if (tcount >= tcp_cap || f->ether_type != IFNET_KEEPALIVE_OFFLOAD_FRAME_ETHERTYPE_IPV4)
+            if (f->ether_type == IFNET_KEEPALIVE_OFFLOAD_FRAME_ETHERTYPE_IPV4 && tcount < tcp_cap) {
+                if (ip_len < 40u || (ip[0] >> 4) != 4u || ip[9] != 6u)
+                    continue;
+                uint8_t dst_mac[6];
+                if (!keepalive_resolve_ipv4_mac(ifp, ip + 16, dst_mac))
+                    continue;
+                if (swlan_tcpka_parse_ipv4_probe(ip, ip_len, dst_mac, f->interval, f->keep_retry, f->keep_cnt,
+                                                 &tcp_out[tcount])) {
+                    ++tcount;
+                    continue;
+                }
+            }
+            if (f->ether_type != IFNET_KEEPALIVE_OFFLOAD_FRAME_ETHERTYPE_IPV6)
                 continue;
-            if (ip_len < 40u || (ip[0] >> 4) != 4u || ip[9] != 6u)
-                continue;
-            uint8_t dst_mac[6];
-            if (!keepalive_resolve_ipv4_mac(ifp, ip + 16, dst_mac))
-                continue;
-            if (swlan_tcpka_parse_ipv4_probe(ip, ip_len, dst_mac, f->interval, f->keep_retry, f->keep_cnt,
-                                             &tcp_out[tcount]))
-                ++tcount;
-            continue;
+            // Broadcom tcpka_conn_add is IPv4-only; offload IPv6 TCP keepalives through mkeep_alive below.
         }
         if (count >= mka_cap)
             continue;

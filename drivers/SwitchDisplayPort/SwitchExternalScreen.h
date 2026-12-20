@@ -26,10 +26,11 @@ public:
     bool publish(const struct switch_dp_mode_list &modes, const uint8_t *edid, unsigned bytes);
     void linkUp(const struct switch_dp_mode &mode, TegraDisplayB *controller);
     void linkDown();
+    void quiesceFence();
     void modeFailed();
     void detach();
     bool frameEnd(uint64_t stamp = 0, uint64_t continuous = 0);
-    void gpuComplete(int status);
+    void gpuComplete(int status, bool fromExternal = false);
 
     bool requested() const
     {
@@ -163,9 +164,10 @@ private:
     IOWorkLoop *loop = nullptr;
     IOLock *colorLock = nullptr;
     IOLock *callbackLock = nullptr;
-    IOInterruptEventSource *completion = nullptr, *readySource = nullptr;
+    IOInterruptEventSource *completion = nullptr, *readySource = nullptr, *powerSource = nullptr;
     thread_call_t fenceCall = nullptr;
-    bool fenceStopping = false;
+    uint32_t pendingPowerState = 0, externalFences = 0, staleExternalFences = 0;
+    bool fenceStopping = false, fenceQuiescing = false, completionPending = false;
     switch_gpu_ready_watch *ready = nullptr;
     TegraDisplayB *dcb = nullptr;
     switch_dma_buffer tables = {};
@@ -201,6 +203,10 @@ private:
 #endif
     void noteUnshown(unsigned layer, int why);
     static void completionFired(OSObject *owner, IOInterruptEventSource *, int);
+    static void powerFired(OSObject *owner, IOInterruptEventSource *, int);
+    bool fenceCancelled() const;
+    bool beginExternalFence();
+    void cancelExternalFence();
     void fenceWork();
     void failFence(int result);
     static native_planes::Layer layerOf(const uint8_t *request, unsigned layer, OSObject *surface);

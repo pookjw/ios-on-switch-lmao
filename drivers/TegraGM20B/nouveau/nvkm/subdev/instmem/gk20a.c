@@ -66,6 +66,7 @@ struct gk20a_instobj_dma {
 
 	dma_addr_t handle;
 	struct nvkm_mm_node r;
+	struct gk20a_instobj_dma *deferred_next;
 };
 #define gk20a_instobj_dma(p) \
 	container_of(gk20a_instobj(p), struct gk20a_instobj_dma, base)
@@ -210,6 +211,28 @@ gk20a_instobj_batch_defer(struct nvkm_instmem *imem, u8 kind)
 	return deferred;
 }
 
+static bool
+gk20a_instobj_batch_defer_dma_free(struct nvkm_instmem *imem,
+				   struct gk20a_instobj_dma *node)
+{
+	u64 tid = nvxnu_current_thread();
+	unsigned long flags;
+	bool deferred = false;
+	int i;
+
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			node->deferred_next = imem->switch_batch[i].deferred_frees;
+			imem->switch_batch[i].deferred_frees = node;
+			deferred = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	return deferred;
+}
+
 void
 nvkm_instobj_batch_begin(struct nvkm_device *device)
 {
@@ -236,56 +259,77 @@ nvkm_instobj_batch_begin(struct nvkm_device *device)
 		imem->switch_batch[empty].depth = 1;
 		imem->switch_batch[empty].flushed = 0;
 		imem->switch_batch[empty].pending = 0;
+		imem->switch_batch[empty].deferred_frees = NULL;
 	}
 	spin_unlock_irqrestore(&imem->lock, flags);
 }
 
-unsigned
+struct nvkm_instobj_batch
 nvkm_instobj_batch_end(struct nvkm_device *device)
 {
 	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	struct nvkm_instobj_batch batch = {0, NULL};
 	u64 tid;
 	unsigned long flags;
-	unsigned pending = 0;
 	int i;
 
 	if (!imem)
-		return 0;
+		return batch;
 	tid = nvxnu_current_thread();
 	spin_lock_irqsave(&imem->lock, flags);
 	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
 		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
 			if (--imem->switch_batch[i].depth == 0) {
-				pending = imem->switch_batch[i].pending;
+				batch.pending = imem->switch_batch[i].pending;
+				batch.deferred_frees = imem->switch_batch[i].deferred_frees;
 				imem->switch_batch[i].thread = 0;
 				imem->switch_batch[i].flushed = 0;
 				imem->switch_batch[i].pending = 0;
+				imem->switch_batch[i].deferred_frees = NULL;
 			}
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&imem->lock, flags);
-	return pending;
+	return batch;
 }
 
 void
-nvkm_instobj_batch_flush(struct nvkm_device *device, unsigned pending)
+nvkm_instobj_batch_release(struct nvkm_instobj_batch batch)
 {
-	if (!device || !device->ltc || !pending)
-		return;
-	if (pending & 2u)
-		nvkm_ltc_invalidate(device->ltc);
-	else if (pending & 1u)
-		nvkm_ltc_invalidate_only(device->ltc);
+	struct gk20a_instobj_dma *node = batch.deferred_frees;
+
+	while (node) {
+		struct gk20a_instobj_dma *next = node->deferred_next;
+		struct gk20a_instmem *imem = node->base.imem;
+		struct device *dev = imem->base.subdev.device->dev;
+
+		dma_free_attrs(dev, (u64)node->base.mn->length << PAGE_SHIFT,
+			       node->base.vaddr, node->handle, imem->attrs);
+		kfree(node);
+		node = next;
+	}
+}
+
+void
+nvkm_instobj_batch_flush(struct nvkm_device *device, struct nvkm_instobj_batch batch)
+{
+	if (device && device->ltc) {
+		if ((batch.pending & 2u) || batch.deferred_frees)
+			nvkm_ltc_invalidate(device->ltc);
+		else if (batch.pending & 1u)
+			nvkm_ltc_invalidate_only(device->ltc);
+	}
+	nvkm_instobj_batch_release(batch);
 }
 
 void
 nvkm_instobj_batch_sync(struct nvkm_device *device)
 {
 	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	struct nvkm_instobj_batch batch = {0, NULL};
 	u64 tid;
 	unsigned long flags;
-	unsigned pending = 0;
 	int i;
 
 	if (!imem)
@@ -294,23 +338,24 @@ nvkm_instobj_batch_sync(struct nvkm_device *device)
 	spin_lock_irqsave(&imem->lock, flags);
 	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
 		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
-			pending = imem->switch_batch[i].pending;
+			batch.pending = imem->switch_batch[i].pending;
 			imem->switch_batch[i].pending = 0;
 			imem->switch_batch[i].flushed = 0;
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&imem->lock, flags);
-	nvkm_instobj_batch_flush(device, pending);
+	nvkm_instobj_batch_flush(device, batch);
 }
 
 unsigned
 nvkm_instobj_batch_pause(struct nvkm_device *device)
 {
 	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	struct nvkm_instobj_batch batch = {0, NULL};
 	u64 tid;
 	unsigned long flags;
-	unsigned depth = 0, pending = 0;
+	unsigned depth = 0;
 	int i;
 
 	if (!imem)
@@ -320,16 +365,18 @@ nvkm_instobj_batch_pause(struct nvkm_device *device)
 	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
 		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
 			depth = imem->switch_batch[i].depth;
-			pending = imem->switch_batch[i].pending;
+			batch.pending = imem->switch_batch[i].pending;
+			batch.deferred_frees = imem->switch_batch[i].deferred_frees;
 			imem->switch_batch[i].depth = 0;
 			imem->switch_batch[i].thread = 0;
 			imem->switch_batch[i].flushed = 0;
 			imem->switch_batch[i].pending = 0;
+			imem->switch_batch[i].deferred_frees = NULL;
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&imem->lock, flags);
-	nvkm_instobj_batch_flush(device, pending);
+	nvkm_instobj_batch_flush(device, batch);
 	return depth;
 }
 
@@ -360,6 +407,7 @@ nvkm_instobj_batch_resume(struct nvkm_device *device, unsigned depth)
 		imem->switch_batch[empty].depth = depth;
 		imem->switch_batch[empty].flushed = 0;
 		imem->switch_batch[empty].pending = 0;
+		imem->switch_batch[empty].deferred_frees = NULL;
 	}
 	spin_unlock_irqrestore(&imem->lock, flags);
 }
@@ -543,8 +591,11 @@ gk20a_instobj_dtor_dma(struct nvkm_memory *memory)
 	 * later write-only allocation (such as a zero=false page table) cannot
 	 * inherit dirty cache lines from a dead instance block or GR context. */
 	if (!memory->switch_page_table && !memory->switch_wo &&
-	    device->ltc && !imem->base.suspend)
+	    device->ltc && !imem->base.suspend) {
+		if (gk20a_instobj_batch_defer_dma_free(&imem->base, node))
+			return NULL;
 		nvkm_ltc_invalidate(device->ltc);
+	}
 
 	dma_free_attrs(dev, (u64)node->base.mn->length << PAGE_SHIFT,
 		       node->base.vaddr, node->handle, imem->attrs);

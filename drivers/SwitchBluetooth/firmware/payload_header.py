@@ -1,35 +1,11 @@
-import struct
 import sys
 from pathlib import Path
 
+from kits.SwitchElfPayload.elf_payload import elf32_symbols as switch_bt_symbols
+from kits.SwitchElfPayload.elf_payload import format_c_byte_array
+
 ISLAND_BASE = 0x0020D5E8
 ISLAND_MAX = 0x1800
-
-
-def switch_bt_symbols(elf: bytes) -> dict[str, int]:
-    if elf[:6] != b'\x7fELF\x01\x01':
-        raise ValueError('expected a little-endian ELF32 payload')
-    offset = struct.unpack_from('<I', elf, 32)[0]
-    stride, count = struct.unpack_from('<HH', elf, 46)
-    if stride != 40:
-        raise ValueError('unexpected ELF section layout')
-    sections = [struct.unpack_from('<10I', elf, offset + index * stride) for index in range(count)]
-    symbols = {}
-    for section in sections:
-        if section[1] != 2:
-            continue
-        strings = sections[section[6]]
-        names = elf[strings[4] : strings[4] + strings[5]]
-        if section[9] != 16:
-            raise ValueError('unexpected ELF symbol layout')
-        for index in range(section[4], section[4] + section[5], 16):
-            name, value, _, _, _, defined = struct.unpack_from('<IIIBBH', elf, index)
-            if defined and name < len(names):
-                end = names.find(b'\0', name)
-                if end < 0:
-                    raise ValueError('unterminated ELF symbol')
-                symbols[names[name:end].decode()] = value
-    return symbols
 
 
 def switch_bt_header(elf: bytes, binary: bytes) -> str:
@@ -62,10 +38,7 @@ def switch_bt_header(elf: bytes, binary: bytes) -> str:
         f'static const uint32_t switch_bt_fw_config_offset = 0x{config - begin:x}u;',
         'static const uint8_t switch_bt_fw_payload[] = {',
     ]
-    lines.extend(
-        '    ' + ', '.join(f'0x{value:02x}' for value in binary[offset : offset + 16]) + ','
-        for offset in range(0, len(binary), 16)
-    )
+    lines.extend(format_c_byte_array(binary))
     lines.extend(['};', '#endif', ''])
     return '\n'.join(lines)
 

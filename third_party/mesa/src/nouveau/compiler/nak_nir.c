@@ -1960,6 +1960,8 @@ nak_postprocess_nir(nir_shader *nir,
       }
    }
 
+   if (OPT(nir, nak_nir_opt_dead_shared_stores))
+      OPT(nir, nir_opt_dce);
    OPT(nir, nak_nir_remove_barriers);
 
    if (NAK_CAN_PRINTF)

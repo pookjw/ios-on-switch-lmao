@@ -25,6 +25,10 @@ std::vector<DramRegion> gRegions;
 unsigned gDigestCalls = 0;
 unsigned gEncryptKeyCalls = 0;
 unsigned gDecryptKeyCalls = 0;
+unsigned gTegraSeAesCalls = 0;
+unsigned gTegraSeSgCalls = 0;
+size_t gTegraSeMinBytes = ~static_cast<size_t>(0);
+bool gTegraSeSgAccept = false;
 bool gPhystokvMultiPage = false;
 bool gPhystokvBadPageTouched = false;
 void (*gAksStartHook)() = nullptr;
@@ -37,6 +41,10 @@ void resetCounters()
     gDigestCalls = 0;
     gEncryptKeyCalls = 0;
     gDecryptKeyCalls = 0;
+    gTegraSeAesCalls = 0;
+    gTegraSeSgCalls = 0;
+    gTegraSeMinBytes = ~static_cast<size_t>(0);
+    gTegraSeSgAccept = false;
     gPhystokvMultiPage = false;
     gPhystokvBadPageTouched = false;
     gAksStartHook = nullptr;
@@ -126,7 +134,48 @@ vm_map_address_t phystokv_range(addr64_t pa, vm_size_t *max_len)
 
 int tegra_se_aes(tegra_se_mode, bool, const uint8_t *, unsigned, uint8_t *, const void *, void *, size_t)
 {
+    ++aes_test::gTegraSeAesCalls;
     return -1;
+}
+
+size_t tegra_se_aes_min_bytes(tegra_se_mode)
+{
+    return aes_test::gTegraSeMinBytes;
+}
+
+int tegra_se_aes_sg(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t *iv,
+                    const tegra_se_sg_run *inRuns, unsigned inCount, const tegra_se_sg_run *outRuns, unsigned outCount,
+                    size_t totalBytes)
+{
+    ++aes_test::gTegraSeSgCalls;
+    if (!aes_test::gTegraSeSgAccept || mode != TEGRA_SE_CBC)
+        return -1;
+    std::vector<uint8_t> flatIn(totalBytes);
+    std::vector<uint8_t> flatOut(totalBytes);
+    size_t pos = 0;
+    for (unsigned i = 0; i < inCount; ++i) {
+        memcpy(flatIn.data() + pos, inRuns[i].va, inRuns[i].len);
+        pos += inRuns[i].len;
+    }
+    if (pos != totalBytes)
+        return -1;
+    if (encrypt) {
+        aes_encrypt_ctx cx{};
+        aes_encrypt_key(key, static_cast<int>(keyBytes), &cx);
+        aes_encrypt_cbc(flatIn.data(), iv, static_cast<unsigned>(totalBytes / 16), flatOut.data(), &cx);
+        memcpy(iv, flatOut.data() + totalBytes - 16, 16);
+    } else {
+        aes_decrypt_ctx cx{};
+        aes_decrypt_key(key, static_cast<int>(keyBytes), &cx);
+        aes_decrypt_cbc(flatIn.data(), iv, static_cast<unsigned>(totalBytes / 16), flatOut.data(), &cx);
+        memcpy(iv, flatIn.data() + totalBytes - 16, 16);
+    }
+    pos = 0;
+    for (unsigned i = 0; i < outCount; ++i) {
+        memcpy(const_cast<void *>(outRuns[i].va), flatOut.data() + pos, outRuns[i].len);
+        pos += outRuns[i].len;
+    }
+    return pos == totalBytes ? 0 : -1;
 }
 
 void native_aks_device_key_start(void)
@@ -711,5 +760,72 @@ TEST(NativeAESTest, StopAbortsQueuedAsyncWipesDeviceKeysAndFreesLock)
     aes2.stop(&provider);
     aes2.free();
     EXPECT_EQ(__atomic_load_n(&gDeviceKeyLock, __ATOMIC_ACQUIRE), nullptr);
+}
+
+TEST(NativeAESTest, MultiPageDescriptorUsesZeroCopySeScatterGatherAboveCutoverAndSkipsSeBelow)
+{
+    aes_test::resetCounters();
+    aes_test::gRegions.clear();
+    alignas(4096) uint8_t inA[PAGE_SIZE];
+    alignas(4096) uint8_t inB[PAGE_SIZE];
+    alignas(4096) uint8_t outA[PAGE_SIZE];
+    alignas(4096) uint8_t outB[PAGE_SIZE];
+    aes_test::gRegions.push_back({inA, 0x80800000ULL, PAGE_SIZE, 0x2});
+    aes_test::gRegions.push_back({inB, 0x80900000ULL, PAGE_SIZE, 0x2});
+    aes_test::gRegions.push_back({outA, 0x80a00000ULL, PAGE_SIZE, 0x2});
+    aes_test::gRegions.push_back({outB, 0x80b00000ULL, PAGE_SIZE, 0x2});
+
+    std::vector<uint8_t> plain(2 * PAGE_SIZE);
+    for (size_t i = 0; i < plain.size(); ++i)
+        plain[i] = static_cast<uint8_t>((i * 41 + 9) & 0xff);
+    memcpy(inA, plain.data(), PAGE_SIZE);
+    memcpy(inB, plain.data() + PAGE_SIZE, PAGE_SIZE);
+    memset(outA, 0, PAGE_SIZE);
+    memset(outB, 0, PAGE_SIZE);
+
+    IOMemoryDescriptor inDesc({{inA, 0x80800000ULL, PAGE_SIZE}, {inB, 0x80900000ULL, PAGE_SIZE}});
+    IOMemoryDescriptor outDesc({{outA, 0x80a00000ULL, PAGE_SIZE}, {outB, 0x80b00000ULL, PAGE_SIZE}});
+    NativeAES aes;
+    IOAESKeyData key = makeSoftKey(256);
+    IOAESIV iv0{};
+    for (unsigned i = 0; i < 16; ++i)
+        iv0.bytes[i] = static_cast<uint8_t>(0x21 + i);
+
+    // Below cutover: zero calls to tegra_se_aes or tegra_se_aes_sg across both segments.
+    aes_test::gTegraSeMinBytes = 4 * PAGE_SIZE;
+    aes_test::gTegraSeSgAccept = true;
+    IOAESIV cpuIv = iv0;
+    ASSERT_EQ(aes.performAES(&inDesc, &outDesc, 2 * PAGE_SIZE, &cpuIv, IOAESEncrypt, &key, 0, 0, nullptr, nullptr),
+              kIOReturnSuccess);
+    EXPECT_EQ(aes_test::gTegraSeAesCalls, 0u);
+    EXPECT_EQ(aes_test::gTegraSeSgCalls, 0u);
+
+    std::vector<uint8_t> expectedCipher(2 * PAGE_SIZE);
+    memcpy(expectedCipher.data(), outA, PAGE_SIZE);
+    memcpy(expectedCipher.data() + PAGE_SIZE, outB, PAGE_SIZE);
+
+    // At/above cutover: single zero-copy tegra_se_aes_sg offload across both non-contiguous pages.
+    memset(outA, 0, PAGE_SIZE);
+    memset(outB, 0, PAGE_SIZE);
+    aes_test::gTegraSeMinBytes = 2 * PAGE_SIZE;
+    IOAESIV seIv = iv0;
+    ASSERT_EQ(aes.performAES(&inDesc, &outDesc, 2 * PAGE_SIZE, &seIv, IOAESEncrypt, &key, 0, 0, nullptr, nullptr),
+              kIOReturnSuccess);
+    EXPECT_EQ(aes_test::gTegraSeSgCalls, 1u);
+    EXPECT_EQ(aes_test::gTegraSeAesCalls, 0u);
+    EXPECT_EQ(memcmp(seIv.bytes, cpuIv.bytes, 16), 0);
+    EXPECT_EQ(memcmp(outA, expectedCipher.data(), PAGE_SIZE), 0);
+    EXPECT_EQ(memcmp(outB, expectedCipher.data() + PAGE_SIZE, PAGE_SIZE), 0);
+
+    // Decrypt back through tegra_se_aes_sg (outDesc -> inDesc) and verify bit-identical plaintext & IV.
+    memset(inA, 0, PAGE_SIZE);
+    memset(inB, 0, PAGE_SIZE);
+    IOAESIV decIv = iv0;
+    ASSERT_EQ(aes.performAES(&outDesc, &inDesc, 2 * PAGE_SIZE, &decIv, IOAESDecrypt, &key, 0, 0, nullptr, nullptr),
+              kIOReturnSuccess);
+    EXPECT_EQ(aes_test::gTegraSeSgCalls, 2u);
+    EXPECT_EQ(memcmp(decIv.bytes, cpuIv.bytes, 16), 0);
+    EXPECT_EQ(memcmp(inA, plain.data(), PAGE_SIZE), 0);
+    EXPECT_EQ(memcmp(inB, plain.data() + PAGE_SIZE, PAGE_SIZE), 0);
 }
 }  // namespace

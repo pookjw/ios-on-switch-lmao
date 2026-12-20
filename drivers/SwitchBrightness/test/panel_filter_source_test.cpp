@@ -58,8 +58,15 @@ TEST(PanelFilterSource, AsyncSequencesNoShutdownPollingAndAtomicLevelOrdering)
     const CodeText shutdown = Block(panel(), "extern \"C\" int tegra_panel_shutdown_off(void)");
     EXPECT_FALSE(shutdown.has("IOLockTryLock"));
     EXPECT_FALSE(shutdown.has("IOSleep"));
+    EXPECT_FALSE(shutdown.has("thread_call_cancel("));
+    EXPECT_TRUE(shutdown.has("gShuttingDown = true;"));
+    EXPECT_TRUE(shutdown.has("while (gSeq.active || !drained)"));
+    EXPECT_TRUE(shutdown.has("drainSeqCalls("));
     EXPECT_TRUE(shutdown.has("cancelPacketLocked()"));
     EXPECT_TRUE(shutdown.has("IOLockSleepDeadline("));
+    const CodeText drain = Block(panel(), "void drainSeqCalls(");
+    EXPECT_TRUE(drain.has("thread_call_cancel_wait(watchdog)"));
+    EXPECT_TRUE(drain.has("thread_call_cancel_wait(seq)"));
 
     EXPECT_TRUE(Block(panel(), "void publishLevel(unsigned level)")
                     .has("__atomic_store_n(&gHaveLevel, true, __ATOMIC_RELEASE);"));

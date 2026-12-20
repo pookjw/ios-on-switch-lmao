@@ -13,34 +13,10 @@ namespace {
 std::map<uint32_t, uint32_t> twodMethods(size_t first)
 {
     std::map<uint32_t, uint32_t> out;
-    const auto &jobs = kernel_model::model.jobs;
-    for (size_t j = first; j < jobs.size(); j++) {
-        uint32_t op = 0, subc = 0, m = 0, left = 0;
-        const auto method = [&](uint32_t v) {
-            if (subc == gm20b::SUBC_2D)
-                out[m] = v;
-        };
-        for (const uint32_t w : jobs[j].words) {
-            if (left) {
-                method(w);
-                left--;
-                if (op == 1 || op == 5)
-                    m += 4;
-                if (op == 5)
-                    op = 3;
-                continue;
-            }
-            if (!w)
-                continue;
-            op = w >> 29;
-            subc = w >> 13 & 7;
-            m = (w & 0xfff) << 2;
-            if (op == 4)
-                method(w >> 16 & 0x1fff);
-            else
-                left = w >> 16 & 0x1fff;
-        }
-    }
+    kernel_model::forEachJobMethod(first, [&](uint32_t subc, uint32_t m, uint32_t v) {
+        if (subc == gm20b::SUBC_2D)
+            out[m] = v;
+    });
     return out;
 }
 

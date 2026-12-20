@@ -81,18 +81,22 @@ TextureTransferResult Device::transferTexture(const Texture &texture, uint32_t l
     const Texture &t = *selected;
     ZetaCpuCopy zeta;
     fx::MipChain grid;
+    const bool blocks = t.blockW > 1 || t.blockH > 1;
     if (!t.va || (texture.zeta && !zetaCpuCopy(texture.format, zeta)) ||
         (t.samples > 1 && (!texture.zeta || !fx::msLayout(t.width, t.height, t.samples, t.bpp, grid))) ||
-        t.converted() || t.blockW > 1 || t.blockH > 1 || xrForm(t.format) != XrForm::None || !size[0] || !size[1] ||
-        !size[2] || origin[0] > t.width || size[0] > t.width - origin[0] || origin[1] > t.height ||
-        size[1] > t.height - origin[1])
+        t.converted() || (blocks && (texture.zeta || t.samples > 1)) || xrForm(t.format) != XrForm::None || !size[0] ||
+        !size[1] || !size[2] || size[0] > UINT32_MAX - (t.blockW - 1) || size[1] > UINT32_MAX - (t.blockH - 1))
+        return TextureTransferResult::Unsupported;
+    uint32_t ex = origin[0], ey = origin[1], ew = size[0], eh = size[1];
+    if (!toElements(t, ex, ey, ew, eh) || !ew || !eh || ex > t.width || ew > t.width - ex || ey > t.height ||
+        eh > t.height - ey)
         return TextureTransferResult::Unsupported;
     const bool volume = t.type == fx::kTexThreeD;
     if (volume ? (slice || origin[2] > t.depth || size[2] > t.depth - origin[2])
                : (slice >= std::max(1u, t.layers) || origin[2] || size[2] != 1))
         return TextureTransferResult::Unsupported;
     TextureTransfer region;
-    region.texture = sideOf(t, origin[0], origin[1], volume ? origin[2] : slice);
+    region.texture = sideOf(t, ex, ey, volume ? origin[2] : slice);
     if (t.samples > 1) {  // the pixels' cells of the sample grid
         region.texture = {
             t.va, t.pitch,      origin[0] << grid.sxLog2, origin[1] << grid.syLog2, t.height << grid.syLog2,
@@ -101,14 +105,16 @@ TextureTransferResult Device::transferTexture(const Texture &texture, uint32_t l
         region.sxLog2 = grid.sxLog2;
         region.syLog2 = grid.syLog2;
     }
-    region.width = size[0];
-    region.height = size[1];
+    region.width = ew;
+    region.height = eh;
     region.planes = size[2];
     region.bpp = texture.zeta ? zeta.bytes : t.bpp;
     region.remapIn = zeta.remapIn;
     region.remapOut = zeta.remapOut;
     if (!transfers_.copy(k_, set_, lock_, region, bytes, row, image, write, std::move(owner)))
         return TextureTransferResult::Failed;
+    if (write)
+        texture.noteWrite();
     SWITCH_METAL_DIAGNOSTIC(
         (write ? stats.textureUploads : stats.textureReadbacks).fetch_add(1, std::memory_order_relaxed));
     return TextureTransferResult::Complete;
@@ -147,18 +153,23 @@ void BlitEncoder::room(uint32_t words)
 void BlitEncoder::copyBytes(uint64_t src, uint64_t dst, uint64_t bytes)
 {
     cb_->scratch_->bufferWrites.note(dst, bytes);
+    constexpr uint32_t kCopyMaxLines = 1u << 15;
     for (uint64_t done = 0; done < bytes;) {
         room();
-        const uint32_t n = uint32_t(std::min<uint64_t>(bytes - done, 1u << 17));
+        const uint64_t left = bytes - done;
+        const uint32_t line = left >= kCopyLineBytes ? kCopyLineBytes : uint32_t(left);
+        const uint32_t lines =
+            left >= kCopyLineBytes ? uint32_t(std::min<uint64_t>(left / kCopyLineBytes, kCopyMaxLines)) : 1u;
+        const uint64_t chunk = uint64_t(line) * lines;
         p_.inc(CE_OFFSET_IN_UPPER,
-               {uint32_t((src + done) >> 32), uint32_t(src + done), uint32_t((dst + done) >> 32), uint32_t(dst + done)},
+               {uint32_t((src + done) >> 32), uint32_t(src + done), uint32_t((dst + done) >> 32), uint32_t(dst + done),
+                line, line, line, lines},
                SUBC_COPY);
-        p_.inc(CE_LINE_LENGTH_IN, {n, 1}, SUBC_COPY);
         p_.m(CE_LAUNCH_DMA, kLaunchPitch, SUBC_COPY);
         ceMark_ = p_.at;
         SWITCH_METAL_DIAGNOSTIC(dev_->stats.ceOps++);
-        SWITCH_METAL_DIAGNOSTIC(dev_->stats.ceBytes += n);
-        done += n;
+        SWITCH_METAL_DIAGNOSTIC(dev_->stats.ceBytes += chunk);
+        done += chunk;
     }
 }
 
@@ -351,6 +362,17 @@ void BlitEncoder::end()
         cb_->computeReleased_ = beforeComputeReleased_;
         cb_->pendingShaderFlush_ = beforePendingShaderFlush_;
     }
+#if SWITCH_METAL_DIAGNOSTICS
+    if (p_.at != opened_ && cb_->drawTimes_) {
+        TimedLabel l;
+        l.kind = TimedKind::Blit;
+        const uint32_t index = dev_->drawTimes_.reserve(*cb_->drawTimes_, l);
+        if (index != kNoMark) {
+            room(kTimedMarkWords);
+            dev_->emitDrawTime(p_, index);
+        }
+    }
+#endif
     checkRoom(p_, "a blit encoder");
     cb_->loops_.closeSegment(stream());
     dev_->push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_->push_.bo.cpu);

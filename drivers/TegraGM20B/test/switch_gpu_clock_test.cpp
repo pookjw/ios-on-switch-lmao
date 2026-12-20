@@ -11,7 +11,11 @@ constexpr u32 GPCPLL_COEFF_R = 0x137004, GPCPLL_CFG_R = 0x137000, SEL_VCO_R = 0x
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
 
-enum tgm_gate_entry { TGM_GATE_IN = 0, TGM_GATE_SHUT = 1, TGM_GATE_SHUT_WAKE = 2 };
+enum tgm_gate_entry {
+	TGM_GATE_IN = 0,
+	TGM_GATE_SHUT = 1,
+	TGM_GATE_SHUT_WAKE = 2
+};
 
 namespace
 {
@@ -343,5 +347,21 @@ TEST_F(GpuClock, RejectsMissingStorageAndUnavailableControl)
 	EXPECT_EQ(switch_gpu_clock_get(&state), -ENODEV);
 	EXPECT_EQ(switch_gpu_clock_ceiling(1, &applied), -ENODEV);
 	EXPECT_EQ(applied, 0u);
+}
+
+TEST_F(GpuClock, WakeClockFloorAcceptsPolicyAndNapllFallbackCeilings)
+{
+	EXPECT_EQ(tgm_wake_clock_floor_khz(921600, 921600, 921600, 76800), 921600);
+	EXPECT_EQ(tgm_wake_clock_floor_khz(921600, 921600, 384000, 76800), 384000);
+	EXPECT_EQ(tgm_wake_clock_floor_khz(921600, 768000, 0, 76800), 768000);
+	EXPECT_EQ(tgm_wake_clock_floor_khz(768000, 76800, 384000, 76800), 76800);
+	EXPECT_EQ(tgm_wake_clock_floor_khz(384000, 768000, 768000, 76800), 384000);
+	EXPECT_EQ(tgm_wake_clock_floor_khz(0, 0, 0, 76800), 76800);
+
+	u32 applied = 0;
+	ASSERT_EQ(switch_gpu_clock_ceiling(400000, &applied), 0);
+	EXPECT_EQ(tgm_clock_policy_ceiling_khz(), 384000);
+	tgm_idle.clk = nullptr;
+	EXPECT_EQ(tgm_clock_policy_ceiling_khz(), 0);
 }
 }

@@ -15,10 +15,12 @@
 #include "TegraMipiCal.h"
 #include "../SwitchSuspend/SwitchSleepSteps.h"
 #include "../TegraGPIO/TegraGPIO.h"
+#include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOWords.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr vm_offset_t kDisplayAPA = 0x54200000, kDsiPA = 0x54300000, kMipiCalPA = 0x700E3000;
@@ -33,6 +35,7 @@ enum : uint32_t {
     PLLD_BASE = 0x0D0,
     PLLD_MISC1 = 0x0D8,
     PLLD_MISC = 0x0DC,
+    CLK_LVL2_CLK_GATE_OVRA = 0x0F8,
     CLK_SOURCE_DISP1 = 0x138,
     CLK_SOURCE_HOST1X = 0x180,
     CLK_SOURCE_DSIA_LP = 0x620,
@@ -41,17 +44,25 @@ enum : uint32_t {
 
 constexpr unsigned kClkDisp1 = 27, kClkHost1x = 28, kClkDsi = 32 + 16, kClkMipiCal = 32 + 24;
 constexpr unsigned kClkDsiaLp = 4 * 32 + 19, kClkUartFstMipiCal = 5 * 32 + 17;
+constexpr unsigned kPartitionDis = 18;
+constexpr uint32_t kLvl2OvraDisa = 1u << 1;
 constexpr uint32_t kDiv6 = 10, kDiv2p5 = 3;  // CLK_SRC_DIV(6), CLK_SRC_DIV(2.5)
-constexpr uint32_t kPllEnable = 1u << 30, kPllLock = 1u << 27;
+constexpr uint32_t kPllEnable = 1u << 30, kPllLock = 1u << 27, kPlldClkEnable = 1u << 21;
+constexpr uint32_t kMcHotResetControl = 0x200, kMcHotResetStatus = 0x204, kMcHotResetDc = 1u << 2;
+constexpr uint32_t kReadMuxActive = 1u << 0, kWriteMuxActive = 1u << 2, kDcModeMask = 3u << 5;
 
 // PMC (bytes from 0x7000E400). IO_DPD*_REQ code 1 = DPD off; DSI is DPD bit 2, DSIB DPD2 bit 7 (Linux tegra210_io_pads).
 enum : uint32_t {
+    PMC_CLAMP_STATUS = 0x02C,
+    PMC_REMOVE_CLAMPING = 0x034,
+    PMC_PWRGATE_STATUS = 0x038,
     IO_DPD_STATUS = 0x1BC,
     IO_DPD2_STATUS = 0x1C4,
     SECURE_SCRATCH113 = 0xB1C
 };
 
-constexpr unsigned kDpdDsiPad = 2, kDpdDsibPad = 32 + 7;  // Linux tegra210 io_pads dsi, dsib .dpd
+constexpr unsigned kDpdDsiPad = 2, kDpdMipiBiasPad = 3,
+                   kDpdDsibPad = 32 + 7;  // Linux tegra210 io_pads dsi, mipi-bias, dsib .dpd
 
 // APB_MISC (bytes): GP_DSI_PAD_CONTROL (T210B01 only), PINMUX_AUX_LCD_RST (pull-down, function 0).
 constexpr uint32_t kGpDsiPadControl = 0xAC0, kPinmuxLcdRst = 0x3000 + 0x204, kPinmuxPullDown = 1u << 2;
@@ -370,20 +381,10 @@ template <size_t N> void write(SwitchMMIOWords base, const Reg (&table)[N])
 
 IOLock *mapLock()
 {
-    IOLock *value = __atomic_load_n(&gMapLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(value != nullptr, 1))
-        return value;
-    IOLock *made = IOLockAlloc();
-    if (!made) {
-        value = __atomic_load_n(&gMapLock, __ATOMIC_ACQUIRE);
-        if (value)
-            return value;
+    IOLock *lock = switch_lazy_lock(gMapLock);
+    if (__builtin_expect(!lock, 0))
         panic("TegraDisplay: no memory for map lock");
-    }
-    if (__atomic_compare_exchange_n(&gMapLock, &value, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return made;
-    IOLockFree(made);
-    return value;
+    return lock;
 }
 
 void map()
@@ -450,6 +451,33 @@ void sendLp(const uint32_t *words, unsigned count)
     gDsi[DSI_TRIGGER] = kDsiTriggerHost;
     waitLpTrigger();
 }
+
+bool dcScanningActive()
+{
+    const uint32_t access = gDc[DC_CMD_STATE_ACCESS];
+    gDc[DC_CMD_STATE_ACCESS] = (access & ~kWriteMuxActive) | kReadMuxActive;
+    const bool active = (gDc[DC_CMD_DISPLAY_COMMAND] & kDcModeMask) != 0u;
+    gDc[DC_CMD_STATE_ACCESS] = access;
+    return active;
+}
+
+void flushDcMcHotReset()
+{
+    tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, true);
+    unsigned settled = 0;
+    for (unsigned poll = 0; poll < 50 && settled < 5; ++poll) {
+        if (!(tegra_smmu_read(kMcHotResetControl) & kMcHotResetDc)) {
+            IOLog("TegraDisplay: DC A MC hot reset request cleared during flush\n");
+            return;
+        }
+        settled = (tegra_smmu_read(kMcHotResetStatus) & kMcHotResetDc) ? settled + 1u : 0u;
+        if (settled < 5)
+            IODelay(10);
+    }
+    if (settled < 5) {
+        IOLog("TegraDisplay: DC A MC hot reset flush timed out (STATUS %#x)\n", tegra_smmu_read(kMcHotResetStatus));
+    }
+}
 }  // namespace
 
 extern "C" uint32_t tegra_display_panel_id(void)
@@ -460,7 +488,10 @@ extern "C" uint32_t tegra_display_panel_id(void)
 extern "C" void tegra_display_power_down(void)
 {
     map();
+    const bool stillScanning = dcScanningActive();
     write(gDc, kDcDisable);
+    if (stillScanning || dcScanningActive())
+        flushDcMcHotReset();
     switch_sleep_mark(SWITCH_STEP_DISPLAY_DC_OFF);
     // DSI off (hekate _display_dsi_soft_reset) and its pads powered down, while its clock still runs: a gated block stalls the bus.
     gDsi[DSI_VIDEO_MODE_CONTROL] = 0;
@@ -474,8 +505,15 @@ extern "C" void tegra_display_power_down(void)
     switch_car_reset_assert(kClkDsi);
     switch_car_clock_disable(kClkMipiCal);
     switch_car_clock_disable(kClkDsi);
+    switch_car_clock_disable(kClkUartFstMipiCal);
+    switch_car_clock_disable(kClkDsiaLp);
     switch_car_reset_assert(kClkDisp1);
     switch_car_clock_disable(kClkDisp1);
+    switch_car_rmw(PLLD_BASE, kPllEnable, 0);
+    switch_car_rmw(PLLD_MISC, kPlldClkEnable, 0);
+    (void)switch_pmc_io_pad_off(kDpdDsiPad);
+    (void)switch_pmc_io_pad_off(kDpdDsibPad);
+    (void)switch_pmc_io_pad_off(kDpdMipiBiasPad);
     switch_sleep_mark(SWITCH_STEP_DISPLAY_CLOCKS_OFF);
 }
 
@@ -493,19 +531,47 @@ extern "C" void tegra_display_power_up(void)
         switch_car_reset_deassert(kClkHost1x);
         (void)switch_car_reset_asserted(kClkHost1x);
     }
-    // display_init: DSI, MIPI-cal and DISP1 out of reset and clocked; MIPI-cal 17 MHz and DSIA LP 68 MHz from PLLP.
-    switch_car_reset_deassert(kClkMipiCal);
-    switch_car_reset_deassert(kClkDsi);
+    // TRM 12.2.7 / 5.1.7: ungate DIS if SC7 left it off, configure sources and enable clocks while resets stay
+    // asserted, unclamp before releasing resets, and release MC hot-reset last.
+    const bool disWasOff = !switch_pmc_partition_is_on(kPartitionDis);
+    if (disWasOff) {
+        if (!switch_pmc_partition_on(kPartitionDis)) {
+            panic("TegraDisplay: DIS partition stays gated (PWRGATE_STATUS %#x)", switch_pmc_read(PMC_PWRGATE_STATUS));
+        }
+        IODelay(10);
+        switch_car_reset_assert(kClkMipiCal);
+        switch_car_reset_assert(kClkDsi);
+        switch_car_reset_assert(kClkDisp1);
+    }
+    switch_car_write(CLK_SOURCE_UART_FST_MIPI_CAL, kDiv6);
+    switch_car_write(CLK_SOURCE_DSIA_LP, kDiv6);
     switch_car_clock_enable(kClkMipiCal);
     switch_car_clock_enable(kClkDsi);
-    switch_car_reset_deassert(kClkDisp1);
     switch_car_clock_enable(kClkDisp1);
     switch_car_clock_enable(kClkUartFstMipiCal);
-    switch_car_write(CLK_SOURCE_UART_FST_MIPI_CAL, kDiv6);
     switch_car_clock_enable(kClkDsiaLp);
-    switch_car_write(CLK_SOURCE_DSIA_LP, kDiv6);
-    // The DSI A pads (DSI and DSIB, 4 lanes) out of deep power down; a bounded handshake, as Linux tegra_io_pad_power_enable.
-    if (!switch_pmc_io_pad_on(kDpdDsiPad) || !switch_pmc_io_pad_on(kDpdDsibPad)) {
+    IODelay(disWasOff ? 10 : 2);
+    if (disWasOff) {
+        if (!switch_pmc_unclamp(kPartitionDis)) {
+            panic("TegraDisplay: DIS partition stays clamped (REMOVE_CLAMPING %#x CLAMP_STATUS %#x)",
+                  switch_pmc_read(PMC_REMOVE_CLAMPING), switch_pmc_read(PMC_CLAMP_STATUS));
+        }
+        IODelay(10);
+        if (!switch_car_soc_t210b01()) {
+            switch_car_rmw(CLK_LVL2_CLK_GATE_OVRA, 0, kLvl2OvraDisa);
+            IODelay(1);
+            switch_car_rmw(CLK_LVL2_CLK_GATE_OVRA, kLvl2OvraDisa, 0);
+            IODelay(1);
+        }
+    }
+    switch_car_reset_deassert(kClkMipiCal);
+    switch_car_reset_deassert(kClkDsi);
+    switch_car_reset_deassert(kClkDisp1);
+    IODelay(2);
+    tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, false);
+    // MIPI_BIAS out of deep power down before the DSI lanes and MIPI_CAL bias writes.
+    if (!switch_pmc_io_pad_on(kDpdMipiBiasPad) || !switch_pmc_io_pad_on(kDpdDsiPad) ||
+        !switch_pmc_io_pad_on(kDpdDsibPad)) {
         panic("TegraDisplay: DSI pads stay in deep power down: DPD_STATUS %#x DPD2_STATUS %#x",
               switch_pmc_read(IO_DPD_STATUS), switch_pmc_read(IO_DPD2_STATUS));
     }

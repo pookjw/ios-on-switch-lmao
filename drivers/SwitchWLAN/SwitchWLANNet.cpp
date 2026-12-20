@@ -15,6 +15,7 @@
 #include "SwitchWLANAddrMonitor.h"
 #include "SwitchWLANNet.h"
 #include "SwitchWLANStation.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" void ifnet_enqueue_multi_setup(ifnet_t ifp, uint16_t delay_qlen, uint16_t delay_timeout);
 
@@ -83,17 +84,7 @@ uint32_t gTcpKaTail;
 
 IOLock *tcpka_lock()
 {
-    IOLock *lock = __atomic_load_n(&gTcpKaLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gTcpKaLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return switch_lazy_lock(gTcpKaLock);
 }
 
 void drain_tcp_keepalive_timeouts()
@@ -189,19 +180,16 @@ void push_multicast()
     switch_wlan_multicast(gGroups, all ? 0 : gGroupCount, all ? 1 : 0);
 }
 
-void on_host_ipv4(const uint32_t *ips_be, unsigned count)
-{
-    switch_wlan_host_ipv4(ips_be, count);
-}
-
-void on_host_ipv6(const uint8_t (*ips)[16], unsigned count)
-{
-    switch_wlan_host_ipv6(ips, count);
-}
-
 void on_addr_wake()
 {
     swlan::net::signal_addr_sync();
+}
+
+void notify_link_props()
+{
+    __atomic_fetch_add(&gLinkGen, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLinkRatePending, 1u, __ATOMIC_RELEASE);
+    (void)swlan::net::signal_en0_events();
 }
 
 constexpr unsigned kRxLoanSlots = 2048;
@@ -438,7 +426,7 @@ void swlan::net::attached(ifnet_t ifp)
     if (!ifp)
         return;
     ifnet_enqueue_multi_setup(ifp, 16, 400);
-    const int err = switch_wlan_addr_monitor_start(ifp, on_host_ipv4, on_host_ipv6, on_addr_wake);
+    const int err = switch_wlan_addr_monitor_start(ifp, switch_wlan_host_ipv4, switch_wlan_host_ipv6, on_addr_wake);
     if (err)
         IOLog("SwitchWLAN: en0 address monitor failed to start (%d)\n", err);
 }
@@ -740,9 +728,7 @@ extern "C" void switch_wlan_net_rates(uint64_t tx_bps, uint64_t rx_bps, uint64_t
     const uint64_t pRxMax = __atomic_exchange_n(&gLinkRxMaxBps, rxMax, __ATOMIC_ACQ_REL);
     if (pTx == tx_bps && pRx == rx_bps && pTxMax == txMax && pRxMax == rxMax)
         return;
-    __atomic_fetch_add(&gLinkGen, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gLinkRatePending, 1u, __ATOMIC_RELEASE);
-    (void)swlan::net::signal_en0_events();
+    notify_link_props();
 }
 
 extern "C" void switch_wlan_net_rate(uint64_t bps)
@@ -759,9 +745,7 @@ extern "C" void switch_wlan_net_lqm(int32_t rssi_dbm)
                              : (rssi_dbm >= -65 ? kIfnetLqmGood : (rssi_dbm >= -80 ? kIfnetLqmPoor : kIfnetLqmBad));
     if (__atomic_exchange_n(&gLinkLqm, next, __ATOMIC_ACQ_REL) == next)
         return;
-    __atomic_fetch_add(&gLinkGen, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gLinkRatePending, 1u, __ATOMIC_RELEASE);
-    (void)swlan::net::signal_en0_events();
+    notify_link_props();
 }
 
 void switch_wlan_net_start(IOService *radio, IOWorkLoop *loop, const uint8_t mac[6])

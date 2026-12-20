@@ -17,6 +17,7 @@ host_shims(
         "mach/vm_param.h",
     ],
     stubs = "native_aes_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_test(
@@ -26,6 +27,9 @@ host_test(
         "//drivers/TegraSE:TegraSE.h",
         "//kits/SwitchRefusal:SwitchRefusal.h",
     ],
-    additional_compiler_inputs = ["//drivers/NativeAES:NativeAES.cpp"],
+    additional_compiler_inputs = [
+        "//drivers/NativeAES:NativeAES.cpp",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+    ],
     deps = [":kernel"],
 )

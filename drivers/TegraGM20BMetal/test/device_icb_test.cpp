@@ -156,7 +156,9 @@ struct Channel {
                                                            {mme::kIcbDrawIndexed, mme::kIcbDrawIndexedProgram},
                                                            {mme::kIcbPatches, mme::kIcbPatchesProgram},
                                                            {mme::kAmplify, mme::kAmplifyProgram},
-                                                           {mme::kAmplifyIndexed, mme::kAmplifyIndexedProgram}};
+                                                           {mme::kAmplifyIndexed, mme::kAmplifyIndexedProgram},
+                                                           {SWITCH_GM20B_MACRO_BIND_SET0, mme::kBindSet0Program},
+                                                           {SWITCH_GM20B_MACRO_BIND_CBUF, mme::kBindCbufProgram}};
         const auto found = programs.find(slot);
         ASSERT_NE(found, programs.end()) << "macro " << slot;
         std::vector<mme_fermi_inst> decoded(found->second.size);

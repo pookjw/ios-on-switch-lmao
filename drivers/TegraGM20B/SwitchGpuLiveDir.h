@@ -206,3 +206,15 @@ static inline int switch_gpu_live_dir_find_id(const struct switch_gpu_live_dir *
 	}
 	return 0;
 }
+
+static inline int switch_gpu_live_dir_info_done(const struct switch_gpu_live_info *info,
+						const void *fence_base, size_t fence_bytes,
+						uint32_t seqno)
+{
+	const volatile uint32_t *fc;
+
+	if (info->error)
+		return 1;
+	fc = switch_gpu_live_dir_fence_cpu(info, fence_base, fence_bytes);
+	return !fc || (int32_t)(__atomic_load_n(fc, __ATOMIC_RELAXED) - seqno) >= 0;
+}

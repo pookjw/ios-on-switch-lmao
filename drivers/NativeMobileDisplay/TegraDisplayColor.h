@@ -87,6 +87,10 @@ private:
     bool stageGammaTable(const void *table);
     void publishPending();
     template <typename Change> IOReturn change(Change body);
+    IOReturn applyMatrix(const char *caller, uint32_t location, switch_color::Matrix &target,
+                         const switch_color::Matrix &value);
+    IOReturn updateCachedU32(uint32_t &field, uint32_t &cached, uint32_t value, uint32_t *previousOut = nullptr,
+                             bool *changedOut = nullptr);
     void noteLock();
 
     // Short spinlock protecting inputs, gammaTable, palette staging, and publication handoff;

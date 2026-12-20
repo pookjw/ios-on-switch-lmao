@@ -6,17 +6,23 @@
 
 namespace gm20b {
 
-uint32_t nvnEmitPassEnd(Push &p, const PassDesc &pass, ZcullPass &zcull)
+uint32_t nvnEmitColorDiscards(Push &p, const PassDesc &pass)
 {
-    const DepthStencilAttachment &zs = pass.depthStencil;
-    zcull.stencilOn = zcull.candidate && zs.texture && zetaHasStencil(zs.texture->format) && zs.stencilEnabled;
     uint32_t discards = 0;
     for (uint32_t j = 0; j < pass.count && j < 8; j++)
         if (pass.color[j].texture && pass.color[j].discard) {
             p.m(kDiscardRenderTarget, discardColour(j));
             discards++;
         }
-    if (zs.texture && !zs.stored && !zs.resolved && !zcull.store) {
+    return discards;
+}
+
+uint32_t nvnEmitZetaEnd(Push &p, const PassDesc &pass, ZcullPass &zcull, bool allowDiscard)
+{
+    const DepthStencilAttachment &zs = pass.depthStencil;
+    zcull.stencilOn = zcull.candidate && zs.texture && zetaHasStencil(zs.texture->format) && zs.stencilEnabled;
+    uint32_t discards = 0;
+    if (allowDiscard && zs.texture && !zs.stored && !zs.resolved && !zcull.store) {
         p.m(kDiscardRenderTarget, kDiscardDepthStencil);
         discards++;
     }
@@ -27,6 +33,11 @@ uint32_t nvnEmitPassEnd(Push &p, const PassDesc &pass, ZcullPass &zcull)
     if (zcull.stencilOn)
         p.m(NVB197_SET_ZCULL, kZcullDepth);
     return discards;
+}
+
+uint32_t nvnEmitPassEnd(Push &p, const PassDesc &pass, ZcullPass &zcull)
+{
+    return nvnEmitColorDiscards(p, pass) + nvnEmitZetaEnd(p, pass, zcull, true);
 }
 
 bool nvnEmitZcullFormats(Push &p, const DepthStencilAttachment &zs, bool stencilOn, uint32_t &regionFormat,

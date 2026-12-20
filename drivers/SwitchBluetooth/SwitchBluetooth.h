@@ -48,6 +48,7 @@ void switch_bluetooth_data_mounted(void);
 #include <stdint.h>
 bool switch_bluetooth_suspend(void);
 void switch_bluetooth_resume(void);
+void switch_bluetooth_shutdown(void);
 
 // SwitchJoyConRail, once a rail pairing saves a fresh link key: display-order controller address and HCI-order 16-byte
 // link key. Used to substitute the current rail key if bluetoothd answers HCI_Link_Key_Request with a stale key before

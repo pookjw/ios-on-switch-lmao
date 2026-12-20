@@ -288,7 +288,7 @@ IOReturn SwitchXUDC::activateEndpoint(int address, int type, int maxPacketSize, 
     ep.mps = packet;
     ep.pendingOp = PendingEpOp::None;
     if (isoch)
-        nanoseconds_to_absolutetime(isocIntervalNs(speed == kSpeedFull, period), &ep.isocInterval);
+        ep.isocInterval = switch_abs_from_ns(isocIntervalNs(speed == kSpeedFull, period));
     // Every other data endpoint that is not isochronous, interrupt endpoints too, is paused while an isochronous one
     // is set up, so that the controller has the resources for it (T210 TRM 22.9.5.4, "Enabling ISO Endpoints"; both
     // Linux tegra-xudc copies pause the bulk ones only).

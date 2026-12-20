@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 #include "../SwitchEngineGate.h"
+#include "../SwitchSharedPartition.h"
 
 namespace {
 
@@ -56,6 +57,13 @@ struct Model {
         cancels++;
     }
 
+    void cancelWait()
+    {
+        EXPECT_FALSE(locked);
+        cancelWaits++;
+        onCancelWait();
+    }
+
     void stop()
     {
         EXPECT_FALSE(locked);
@@ -89,14 +97,15 @@ struct Model {
     void (*fire_)(void *) = nullptr;
     void *context_ = nullptr;
     bool locked = false, stopped = false;
-    uint32_t armedMs = 0, wakes = 0, locks = 0, arms = 0, cancels = 0, stops = 0;
+    uint32_t armedMs = 0, wakes = 0, locks = 0, arms = 0, cancels = 0, cancelWaits = 0, stops = 0;
     uint64_t now = 1000000;
     std::function<void()> meanwhile = [] {};
+    std::function<void()> onCancelWait = [] {};
     std::vector<std::string> lines;
 };
 
 struct Engine {
-    int onResult = 0, offResult = SWITCH_ENGINE_GATE_OFF;
+    int onResult = 0, offResult = SWITCH_ENGINE_GATE_OFF, drainOffResult = SWITCH_ENGINE_GATE_OFF;
     uint32_t ons = 0, offs = 0, drains = 0;
     uint64_t *clock = nullptr;
     std::function<void()> duringOff = [] {};
@@ -116,7 +125,7 @@ struct Engine {
         e->offs++;
         e->drains += drain;
         e->duringOff();
-        return drain ? SWITCH_ENGINE_GATE_OFF : e->offResult;
+        return drain ? e->drainOffResult : e->offResult;
     }
 };
 
@@ -140,7 +149,7 @@ struct Fixture {
 TEST(SwitchEngineGate, AnIdleEngineIsPoweredOffWhenTheArmedTimerFires)
 {
     Fixture f;
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.model().fire();
     EXPECT_EQ(f.engine.offs, 1u);
     EXPECT_FALSE(f.gate.powered());
@@ -160,7 +169,7 @@ TEST(SwitchEngineGate, TheNextUsePowersItOnAndItsLeavingArmsTheTimer)
     EXPECT_EQ(f.gate.stats().lastResumeUs, 250u);
     EXPECT_EQ(f.model().armedMs, 0u);
     f.gate.done();
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.model().fire();
     EXPECT_EQ(f.model().lines.back(), "TegraTest: idle power off: gates=2 ungates=1 resume=250us max=250us");
 }
@@ -172,7 +181,7 @@ TEST(SwitchEngineGate, APoweredEngineIsNotPoweredOnAgain)
     ASSERT_EQ(f.gate.use(), 0);
     EXPECT_EQ(f.engine.ons, 0u);
     f.gate.done();
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.model().fire();
     EXPECT_EQ(f.engine.offs, 0u) << "a user still holds it";
     f.gate.done();
@@ -189,7 +198,7 @@ TEST(SwitchEngineGate, QueuedWorkKeepsItOnUntilTheQueueDrains)
     EXPECT_TRUE(f.model().lines.empty());
     EXPECT_EQ(f.model().armedMs, 0u) << "a busy engine is not polled";
     f.gate.idle();
-    EXPECT_EQ(f.model().armedMs, 500u);
+    EXPECT_EQ(f.model().armedMs, SwitchEngineGate<Model>::kIdleMs);
     f.engine.offResult = SWITCH_ENGINE_GATE_OFF;
     f.model().fire();
     EXPECT_FALSE(f.gate.powered());
@@ -358,7 +367,8 @@ TEST(SwitchEngineGate, PoweredHotPathTakesNoLockAndDoesNotRearmTimer)
 TEST(SwitchEngineGate, IdleTimerChecksLastActivityLazilyAndRearmsForRemainingTime)
 {
     Fixture f;
-    EXPECT_EQ(f.model().armedMs, 500u);
+    constexpr uint32_t kIdle = SwitchEngineGate<Model>::kIdleMs;
+    EXPECT_EQ(f.model().armedMs, kIdle);
     const uint32_t armsAtStart = f.model().arms;
 
     f.model().advanceUs(300000);
@@ -366,7 +376,7 @@ TEST(SwitchEngineGate, IdleTimerChecksLastActivityLazilyAndRearmsForRemainingTim
     f.gate.done();
     EXPECT_EQ(f.model().arms, armsAtStart);
 
-    f.model().advanceUs(200000);
+    f.model().advanceUs(static_cast<uint64_t>(kIdle - 300) * 1000);
     f.model().armedMs = 0;
     f.gate.expire();
     EXPECT_TRUE(f.gate.powered());
@@ -453,6 +463,12 @@ struct ThreadedModel {
         lastArmedMs.store(0, std::memory_order_relaxed);
     }
 
+    void cancelWait()
+    {
+        cancelWaitCount.fetch_add(1, std::memory_order_relaxed);
+        lastArmedMs.store(0, std::memory_order_relaxed);
+    }
+
     void stop()
     {
         stopCount.fetch_add(1, std::memory_order_relaxed);
@@ -472,7 +488,7 @@ struct ThreadedModel {
     std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<uint64_t> clockUs{1000000};
-    std::atomic<uint32_t> armedCount{0}, lastArmedMs{0}, cancelCount{0}, stopCount{0};
+    std::atomic<uint32_t> armedCount{0}, lastArmedMs{0}, cancelCount{0}, cancelWaitCount{0}, stopCount{0};
 };
 }  // namespace
 
@@ -632,4 +648,79 @@ TEST(SwitchEngineGate, ConcurrentDrainAndSuspendWaitsForUsers)
     sleeper.join();
     gate.stop();
     EXPECT_EQ(gate.platform().stopCount.load(std::memory_order_relaxed), 1u);
+}
+TEST(SwitchEngineGate, SuspendCallsCancelWaitUnlockedSoInFlightExpireExitsBeforeSuspendReturns)
+{
+    Fixture f;
+    f.model().onCancelWait = [&] {
+        f.gate.expire();
+    };
+    EXPECT_EQ(f.gate.suspend(), 0);
+    EXPECT_EQ(f.model().cancelWaits, 1u);
+    EXPECT_EQ(f.engine.offs, 1u);
+    EXPECT_EQ(f.engine.drains, 1u);
+    EXPECT_FALSE(f.gate.powered());
+    f.gate.resume();
+    EXPECT_FALSE(f.gate.powered());
+}
+
+TEST(SwitchEngineGate, SuspendPropagatesOffErrorAndKeepsEngineMarkedPowered)
+{
+    Fixture f;
+    f.engine.drainOffResult = -5;
+    EXPECT_EQ(f.gate.drainAndSuspend(), -5);
+    EXPECT_TRUE(f.gate.powered());
+    ASSERT_EQ(f.model().lines.size(), 1u);
+    EXPECT_NE(f.model().lines[0].find("suspend power-off failed (-5)"), std::string::npos);
+
+    f.engine.drainOffResult = SWITCH_ENGINE_GATE_BUSY;
+    f.gate.resume();
+    EXPECT_TRUE(f.gate.powered());
+    EXPECT_EQ(f.gate.suspend(), SWITCH_ENGINE_GATE_BUSY);
+    EXPECT_TRUE(f.gate.powered());
+}
+
+TEST(SwitchSharedPartition, PowersOffOnlyWhenLastOwnerReleasesInAnyOrder)
+{
+    constexpr uint32_t kNvdec = 1u << 0;
+    constexpr uint32_t kNvjpg = 1u << 1;
+
+    SwitchSharedPartition p;
+    EXPECT_FALSE(p.any());
+    EXPECT_TRUE(p.acquire(kNvdec));
+    EXPECT_FALSE(p.acquire(kNvjpg));
+    EXPECT_TRUE(p.heldBy(kNvdec));
+    EXPECT_TRUE(p.heldBy(kNvjpg));
+
+    EXPECT_FALSE(p.release(kNvjpg));
+    EXPECT_TRUE(p.any());
+    EXPECT_TRUE(p.release(kNvdec));
+    EXPECT_FALSE(p.any());
+    EXPECT_TRUE(p.release(kNvdec));
+
+    EXPECT_TRUE(p.acquire(kNvdec));
+    EXPECT_FALSE(p.acquire(kNvjpg));
+    EXPECT_FALSE(p.release(kNvdec));
+    EXPECT_TRUE(p.any());
+    EXPECT_TRUE(p.release(kNvjpg));
+    EXPECT_FALSE(p.any());
+}
+
+TEST(SwitchEngineGate, HoldIfPoweredHoldsOnlyWhilePoweredAndPreventsIdlePowerOff)
+{
+    Fixture f;
+    EXPECT_TRUE(f.gate.holdIfPowered());
+    f.model().fire();
+    EXPECT_TRUE(f.gate.powered());
+    EXPECT_EQ(f.engine.offs, 0u);
+
+    f.gate.release();
+    f.model().advanceUs(static_cast<uint64_t>(SwitchEngineGate<Model>::kIdleMs) * 1000);
+    f.model().fire();
+    EXPECT_FALSE(f.gate.powered());
+    EXPECT_EQ(f.engine.offs, 1u);
+
+    EXPECT_FALSE(f.gate.holdIfPowered());
+    EXPECT_FALSE(f.gate.powered());
+    EXPECT_EQ(f.engine.ons, 0u);
 }

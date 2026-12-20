@@ -38,6 +38,47 @@ void Device::growRing(Ring &r, uint64_t most)
     r.inflight.clear();
 }
 
+void Device::shrinkIdleRings()
+{
+    if (!channel_.load(std::memory_order_relaxed))
+        return;
+    learnCompleted();
+    for (auto it = grownOut_.begin(); it != grownOut_.end();)
+        if (it->unused(channelGeneration(), [this](uint32_t seqno) {
+                return done(seqno);
+            })) {
+            k_.free(it->bo);
+            it = grownOut_.erase(it);
+        } else {
+            ++it;
+        }
+    if (!movedPlain_.empty())
+        freeMovedPlain();
+    if (role_ != Role::Client)
+        return;
+    auto shrink = [&](Ring &r, uint64_t baseline, uint32_t access) {
+        if (!r.bo.handle || r.bo.bytes <= baseline || !r.outgrown.empty() || r.head != r.since)
+            return;
+        while (!r.inflight.empty() && r.inflight.front().submitted && done(r.inflight.front().seqno))
+            r.inflight.pop_front();
+        if (!r.inflight.empty())
+            return;
+        Bo smaller;
+        if (!k_.allocControl(baseline, smaller, ControlUse::Ring))
+            return;
+        set_.add(k_, smaller, access);
+        k_.free(r.bo);
+        r.bo = smaller;
+        r.head = r.since = 0;
+        r.clear = smaller.bytes;
+        r.waited = false;
+    };
+    shrink(push_, sizes_.push, TegraGM20BSurfaceRead);
+    shrink(upload_, sizes_.upload, TegraGM20BSurfaceWrite);
+    if (!cbOpen_)
+        cb_.scratch_.reset();
+}
+
 void Device::reapAtBegin()
 {
     if (!trimmedPending_.load(std::memory_order_acquire) && !nativeStale_.load(std::memory_order_acquire) &&
@@ -99,8 +140,15 @@ CommandBuffer *Device::begin()
         freeMovedPlain();
     growRing(push_, kSizes[0].push);
     growRing(upload_, kSizes[0].upload);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    rawOpened();
+#endif
+    cbOpen_ = true;
     CommandBuffer &cb = cb_;
+    if (__builtin_expect(!cb.scratch_, 0))
+        cb.scratch_ = std::make_unique<CommandBufferScratch>();
     cb.dev_ = this;
+    clearCommandBufferZbc(&cb);
     cb.segments_.clear();
     cb.batchWork_ = {};
     cb.scratch_->dirty.clear();
@@ -110,11 +158,14 @@ CommandBuffer *Device::begin()
     cb.scratch_->zcullPlanes.clear();
     cb.scratch_->splitPlan.clear();
     cb.scratch_->splitPlanScannedTo = 0;
-    if (cb.scratch_->zcullChannelGen != channelGeneration()) {
-        cb.scratch_->zcullChannelGen = channelGeneration();
-        cb.scratch_->zcullRegionCommitted = 0;
+    if (cb.zcullChannelGen_ != channelGeneration()) {
+        cb.zcullChannelGen_ = channelGeneration();
+        cb.zcullRegionCommitted_ = 0;
+        for (uint32_t &f : cb.zcullSlotZFormatCommitted_)
+            f = ~0u;
     }
-    cb.zcullRegion_ = cb.scratch_->zcullRegionCommitted;
+    cb.zcullRegion_ = cb.zcullRegionCommitted_;
+    memcpy(cb.scratch_->zcullSlotZFormat, cb.zcullSlotZFormatCommitted_, sizeof cb.scratch_->zcullSlotZFormat);
     cb.zcullOwner_ = ++zcullOwners_;
     cb.zcullTo_ = nullptr;
     cb.zcullKept_ = 0;
@@ -197,12 +248,15 @@ CommandBuffer *Device::begin()
     cb.alphaHeld_ = alphaHeld_;
     cb.sampleMaskHeld_ = sampleMaskHeld_;
     cb.clampRangeHeld_ = clampRangeHeld_;
+    cb.dsDefaultOff_ = dsDefaultOff_;
     memcpy(cb.clampRange_, clampRange_, sizeof clampRange_);
     cb.tiledCacheSize_ = tiledCacheSize_;
     cb.ds_ = ds_;
     cb.rasterHeld_ = rasterHeld_;
     cb.extrasLive_ = extrasLive_;
     cb.heldSegment_ = heldSegment_;
+    cb.scratch_->heldSegmentAtBegin = heldSegment_;
+    cb.scratch_->scrubBlits = 0;
     cb.segmentBinds_ = 0;
     cb.drawn_ = false;
     reapAtBegin();
@@ -265,21 +319,17 @@ CommandBuffer *Device::begin()
     cb.geometryBudget_ = {};
     cb.scratch_->geometryPool.clear();
     cb.geometryRevision_ = 0;
+    const HeldSegment heldBeforeScrub = cb.heldSegment_;
+    const uint32_t blitsBeforeScrub = cb.blits;
     scrubInto(cb);
+    cb.scratch_->scrubBlits = cb.blits - blitsBeforeScrub;
+    cb.heldSegment_ = heldBeforeScrub;
     return &cb;
 }
 
 LoopStream CommandBuffer::loopStream(Push &p, uint32_t *&start)
 {
     return {p, start, segments_, dev_->push_.bo.cpu, dev_->push_.bo.va};
-}
-
-void CommandBuffer::segment(uint32_t *from, uint32_t *to)
-{
-    if (to == from)
-        return;
-    const uint64_t va = dev_->push_.bo.va + (reinterpret_cast<uint8_t *>(from) - dev_->push_.bo.cpu);
-    segments_.append({va, uint32_t(to - from), 0});
 }
 
 void CommandBuffer::timestamps(const counters::Stamp *stamps, size_t count)
@@ -664,8 +714,12 @@ bool CommandBuffer::commit(uint32_t &seqno)
     const uint64_t admission = multiple ? d.k_.nextAdmission() : 0;
     bool admissionHeld = false;
     uint32_t seq = 0;
+    TegraGM20BAbiJobZbcEntry zbcEntries[TegraGM20BMaxJobZbc];
+    uint32_t zbcCount = 0;
+    const bool zbcTracked =
+        d.k_.supportsJobZbc() && takeCommandBufferZbc(this, zbcEntries, TegraGM20BMaxJobZbc, zbcCount);
     auto submit = [&](const TegraGM20BAbiPush *pushes, uint32_t count, SurfaceList &resources, JobVisibility visibility,
-                      const JobEvents &events, bool last) {
+                      const JobEvents &events, bool last, bool attachZbc = false) {
         int result = KERN_SUCCESS;
         SurfaceList &uses = admission ? scratch_->surfaces : resources;
         const uint32_t admissionFlags =
@@ -675,11 +729,15 @@ bool CommandBuffer::commit(uint32_t &seqno)
         SWITCH_METAL_PROFD(noteExecUses(uses.uses().size()));
         SWITCH_METAL_PROFD(noteExecPushes(count));
         SWITCH_METAL_ENCODE_BEGIN(execSpan, Exec);
-        const bool executed =
-            d.job(d.setView_, d.channel_, pushes, count, uses, visibility, seq, &result, events, &memberUses_,
-                  memberRemovals_,
-                  invalidates || memberHostWritten_ || tablesInvalidate || controlL2Invalidate || arenaKindInvalidate_,
-                  admission, admissionFlags, !last || quietEnd, last && !promises.empty() ? &promises : nullptr);
+        const bool executed = [&] {
+            ScopedJobZbc zbcScope(count > 0 && zbcTracked, attachZbc ? zbcEntries : nullptr,
+                                  attachZbc ? zbcCount : 0u);
+            return d.job(d.setView_, d.channel_, pushes, count, uses, visibility, seq, &result, events, &memberUses_,
+                         memberRemovals_,
+                         invalidates || memberHostWritten_ || tablesInvalidate || controlL2Invalidate ||
+                             arenaKindInvalidate_,
+                         admission, admissionFlags, !last || quietEnd, last && !promises.empty() ? &promises : nullptr);
+        }();
         SWITCH_METAL_ENCODE_END(execSpan);
         if (executed && last && quietEnd && gm20b::jobKeptLoud())
             quietEnd = false;
@@ -740,7 +798,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
                                signalCount ? sharedReleases_.data() : nullptr};
         const bool last =
             closing && waited + waitCount == sharedWaits_.size() && signaled + signalCount == sharedSignals_.size();
-        if (!submit(segments_.data() + at, uint32_t(n), scratch_->surfaces, visibility, events, last))
+        if (!submit(segments_.data() + at, uint32_t(n), scratch_->surfaces, visibility, events, last, closing))
             return false;
         waited += waitCount;
         signaled += signalCount;
@@ -803,6 +861,7 @@ bool CommandBuffer::commit(uint32_t &seqno)
         entryNeedsShaderData_ = true;
         entryNeedsTexData_ = true;
     }
+    const bool ranCompute = computeHeaderUpdated_;
     computeHeaderUpdated_ = false;
     if (slmGiven)
         d.slmChannel_ = slmGiven;
@@ -814,14 +873,21 @@ bool CommandBuffer::commit(uint32_t &seqno)
     d.alphaHeld_ = alphaHeld_;
     d.sampleMaskHeld_ = sampleMaskHeld_;
     d.clampRangeHeld_ = clampRangeHeld_;
+    d.dsDefaultOff_ = dsDefaultOff_;
     memcpy(d.clampRange_, clampRange_, sizeof clampRange_);
     d.tiledCacheSize_ = tiledCacheSize_;
     d.ds_ = ds_;
     d.rasterHeld_ = rasterHeld_;
     d.extrasLive_ = extrasLive_;
-    d.heldSegment_ = heldSegment_;
-    scratch_->zcullChannelGen = d.channelGeneration();
-    scratch_->zcullRegionCommitted = zcullRegion_;
+    // Pure copy-engine submissions (e.g. private compressed moves, fresh fills, CE readbacks) touch only SUBC_COPY and
+    // never alter 3D state registers, so the channel keeps its held state segment across them.
+    const bool pureCopyBlit = !passes && !ranCompute && blits > 0 && encodersOpened_ == blits &&
+                              lastEngine_ == BarrierEngine::Copy && (blits <= scratch_->scrubBlits + 1) &&
+                              !scratch_->blit.usedTwoD_;
+    d.heldSegment_ = pureCopyBlit ? scratch_->heldSegmentAtBegin : heldSegment_;
+    zcullChannelGen_ = d.channelGeneration();
+    zcullRegionCommitted_ = zcullRegion_;
+    memcpy(zcullSlotZFormatCommitted_, scratch_->zcullSlotZFormat, sizeof zcullSlotZFormatCommitted_);
     const uint64_t now = backings_.empty() ? 0 : compClock();
     for (Texture *b : backings_) {
         Device::Backing &k = Device::backingOf(*b);
@@ -830,6 +896,10 @@ bool CommandBuffer::commit(uint32_t &seqno)
         k.usedNs.store(now, std::memory_order_relaxed);
     }
     d.commitCount_.store(d.commitCount_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    d.rawClosing();
+#endif
+    d.cbOpen_ = false;
     d.closedCount_.store(d.closedCount_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     for (const auto &[id, gen] : cbCrossSeen_) {
         uint64_t &seen = d.arenaCrossSeen_[id];
@@ -971,10 +1041,15 @@ void CommandBuffer::abandonForRetry()
 
 void CommandBuffer::abandon()
 {
+    clearCommandBufferZbc(this);
     endResumedCarry(false);
     releaseNativeReads();
     Device &d = *dev_;
     d.scrubsReturned(*this);
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    d.rawClosing();
+#endif
+    d.cbOpen_ = false;
     d.closedCount_.store(d.closedCount_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     d.overflowing_ = false;
     d.wouldBlock_ = false;
@@ -1017,5 +1092,25 @@ void CommandBuffer::abandon()
         computeHeaderUpdated_ = false;
     }
 }
+
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+void Device::rawOpened()
+{
+    if (closedAtBegin_ != kNotOpen) {
+        os_log_fault(gm20b::log(), "SwitchMetal: a raw command buffer begun while another is open");
+        abort();
+    }
+    closedAtBegin_ = closedCount_.load(std::memory_order_relaxed);
+}
+
+void Device::rawClosing()
+{
+    if (closedAtBegin_ != closedCount_.load(std::memory_order_relaxed)) {
+        os_log_fault(gm20b::log(), "SwitchMetal: command buffers closed while a raw one was open");
+        abort();
+    }
+    closedAtBegin_ = kNotOpen;
+}
+#endif
 
 }  // namespace gm20b

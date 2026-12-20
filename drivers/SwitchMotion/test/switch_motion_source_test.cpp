@@ -210,3 +210,18 @@ TEST(SwitchMotionSource, AsyncSpiProgramTimerAndLifecycleGuards)
     ASSERT_FALSE(cmd.empty());
     EXPECT_THAT(cmd, HasSubstr("!args->scalarInput"));
 }
+
+TEST(SwitchMotionSource, GiveUpDuringSuspendCompletesWaitAndAvoidsPostSuspendSpi)
+{
+    const std::string motion = SourceText("../SwitchMotion.cpp");
+    const std::string giveUp = Body(motion, "void SwitchMotion::giveUp()");
+    ASSERT_FALSE(giveUp.empty());
+    EXPECT_THAT(giveUp, HasSubstr("if (suspended)"));
+    EXPECT_THAT(giveUp, HasSubstr("if (suspending)"));
+    EXPECT_THAT(giveUp, HasSubstr("finishAsyncIdle();"));
+    EXPECT_LT(giveUp.find("if (suspended)"), giveUp.find("startSeq(SeqDone::ApplyOff)"));
+    EXPECT_LT(giveUp.find("if (suspending)"), giveUp.find("startSeq(SeqDone::ApplyOff)"));
+    const std::string idle = Body(motion, "void SwitchMotion::finishAsyncIdle()");
+    ASSERT_FALSE(idle.empty());
+    EXPECT_THAT(idle, HasSubstr("if (!busError && !suspended && !suspending)"));
+}

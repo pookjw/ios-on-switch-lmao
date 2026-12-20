@@ -80,6 +80,7 @@ host_test(
     name = "switch_shutdown_source_test",
     srcs = ["switch_shutdown_source_test.cpp"],
     data = [
+        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
         "//drivers/SwitchBrightness:TegraPanel.cpp",
         "//drivers/SwitchNVRAM:SwitchNVRAM.cpp",
         "//drivers/SwitchPower:SwitchPMIC.cpp",
@@ -98,6 +99,7 @@ host_test(
         "//drivers/ArmCpu:ArmCpu.cpp",
         "//drivers/ArmGIC:ArmGIC.cpp",
         "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+        "//drivers/NativeMobileDisplay:TegraDisplayPower.cpp",
         "//drivers/SwitchAudio:SwitchAudio.cpp",
         "//drivers/SwitchAudio:SwitchAudioClocks.cpp",
         "//drivers/SwitchBrightness:SwitchBacklight.cpp",
@@ -106,6 +108,7 @@ host_test(
         "//drivers/SwitchPower:SwitchThermal.cpp",
         "//drivers/SwitchSuspend:SwitchSleepDevices.cpp",
         "//drivers/SwitchSuspend:SwitchSuspend.cpp",
+        "//drivers/SwitchSuspend:SwitchSuspendTimers.cpp",
         "//drivers/TegraBPMP:TegraBPMP.c",
         "//drivers/TegraI2C:TegraI2C.cpp",
         "//drivers/TegraSE:TegraSE.cpp",

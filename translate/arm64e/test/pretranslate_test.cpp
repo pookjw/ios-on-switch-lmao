@@ -73,6 +73,48 @@ void name16(std::vector<uint8_t> &b, size_t at, const char *n)
 
 // __TEXT (0x4000: __text, and __fips_hmacs before it with s.fips), __LINKEDIT (function starts, then an ad hoc
 // SHA-256 signature).
+void write_linkedit_cmd(std::vector<uint8_t> &b, size_t &at)
+{
+    put32(b, at, 0x19);
+    put32(b, at + 4, 72);
+    name16(b, at + 8, "__LINKEDIT");
+    put64(b, at + 24, kBase + kSeg);
+    put64(b, at + 32, kSeg);
+    put64(b, at + 40, kSeg);
+    put64(b, at + 48, b.size() - kSeg);
+    put32(b, at + 56, 1);
+    put32(b, at + 60, 1);
+    at += 72;
+}
+
+void write_adhoc_sig(std::vector<uint8_t> &b, size_t at, uint32_t sig_off, uint32_t sig_len, uint32_t cd_len,
+                     uint32_t hash_off, uint32_t ident_off, uint32_t pages, char ident_ch)
+{
+    put32(b, at, 0x1D);
+    put32(b, at + 4, 16);
+    put32(b, at + 8, sig_off);
+    put32(b, at + 12, sig_len);
+    putbe32(b, sig_off, 0xFADE0CC0);
+    putbe32(b, sig_off + 4, sig_len);
+    putbe32(b, sig_off + 8, 1);
+    putbe32(b, sig_off + 16, 20);
+    const size_t cd = sig_off + 20;
+    putbe32(b, cd, 0xFADE0C02);
+    putbe32(b, cd + 4, cd_len);
+    putbe32(b, cd + 8, 0x20400);
+    putbe32(b, cd + 12, 2);
+    putbe32(b, cd + 16, hash_off);
+    putbe32(b, cd + 20, ident_off);
+    putbe32(b, cd + 28, pages);
+    putbe32(b, cd + 32, sig_off);
+    b[cd + 36] = 32;
+    b[cd + 37] = 2;
+    b[cd + 39] = 12;
+    b[cd + ident_off] = static_cast<uint8_t>(ident_ch);
+    uint8_t h[A64X_CDHASH_SIZE];
+    EXPECT_EQ(a64x_cs_rehash(b.data(), b.size(), sig_off, sig_len, h, nullptr, 0), 0);
+}
+
 std::vector<uint8_t> build(const Spec &s)
 {
     const uint32_t text_cmd = s.fips ? 232 : 152;
@@ -114,16 +156,7 @@ std::vector<uint8_t> build(const Spec &s)
     put32(b, at + 124, 2);
     put32(b, at + 136, 0x80000400);
     at += 152;
-    put32(b, at, 0x19);
-    put32(b, at + 4, 72);
-    name16(b, at + 8, "__LINKEDIT");
-    put64(b, at + 24, kBase + kSeg);
-    put64(b, at + 32, kSeg);
-    put64(b, at + 40, kSeg);
-    put64(b, at + 48, b.size() - kSeg);
-    put32(b, at + 56, 1);
-    put32(b, at + 60, 1);
-    at += 72;
+    write_linkedit_cmd(b, at);
     std::vector<uint8_t> fs;
     uint64_t last = kBase;
     for (uint32_t k : s.starts) {
@@ -149,29 +182,7 @@ std::vector<uint8_t> build(const Spec &s)
         b[kFipsOff] ^= 1;
     if (!s.sign)
         return b;
-    put32(b, at, 0x1D);
-    put32(b, at + 4, 16);
-    put32(b, at + 8, sig_off);
-    put32(b, at + 12, sig_len);
-    putbe32(b, sig_off, 0xFADE0CC0);
-    putbe32(b, sig_off + 4, sig_len);
-    putbe32(b, sig_off + 8, 1);
-    putbe32(b, sig_off + 16, 20);
-    const size_t cd = sig_off + 20;
-    putbe32(b, cd, 0xFADE0C02);
-    putbe32(b, cd + 4, cd_len);
-    putbe32(b, cd + 8, 0x20400);
-    putbe32(b, cd + 12, 2);
-    putbe32(b, cd + 16, hash_off);
-    putbe32(b, cd + 20, ident_off);
-    putbe32(b, cd + 28, pages);
-    putbe32(b, cd + 32, sig_off);
-    b[cd + 36] = 32;
-    b[cd + 37] = 2;
-    b[cd + 39] = 12;
-    b[cd + ident_off] = 't';
-    uint8_t h[A64X_CDHASH_SIZE];
-    EXPECT_EQ(a64x_cs_rehash(b.data(), b.size(), sig_off, sig_len, h, nullptr, 0), 0);
+    write_adhoc_sig(b, at, sig_off, sig_len, cd_len, hash_off, ident_off, pages, 't');
     return b;
 }
 
@@ -179,6 +190,7 @@ struct Result {
     std::vector<uint8_t> in, out;
     a64x_macho m{};
     a64x_pt_result r{};
+    a64x_pt_check v{};
     long verified = -2;
     char err[256] = {};
 };
@@ -189,10 +201,22 @@ void run(const Spec &s, Result &x)
     x.out.assign(x.in.size(), 0);
     ASSERT_EQ(a64x_macho_parse(x.in.data(), x.in.size(), &x.m, x.err, sizeof(x.err)), 0) << x.err;
     ASSERT_EQ(a64x_pretranslate(&x.m, x.out.data(), &x.r, x.err, sizeof(x.err)), 0) << x.err;
-    if (x.r.status == A64X_PT_TRANSLATED) {
-        a64x_pt_check v;
-        x.verified = a64x_pt_verify(&x.m, x.out.data(), &v, x.err, sizeof(x.err));
-    }
+    if (x.r.status == A64X_PT_TRANSLATED)
+        x.verified = a64x_pt_verify(&x.m, x.out.data(), &x.v, x.err, sizeof(x.err));
+}
+
+void run_opt(const Spec &s, Result &x, uint64_t clone_budget_bytes = 0)
+{
+    x.in = build(s);
+    x.out.assign(x.in.size(), 0);
+    ASSERT_EQ(a64x_macho_parse(x.in.data(), x.in.size(), &x.m, x.err, sizeof(x.err)), 0) << x.err;
+    a64x_pt_opts opts{};
+    opts.optimize = true;
+    opts.require_adhoc_cs = true;
+    opts.clone_budget_bytes = clone_budget_bytes;
+    ASSERT_EQ(a64x_pretranslate_opts(&x.m, x.out.data(), &opts, &x.r, x.err, sizeof(x.err)), 0) << x.err;
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    x.verified = a64x_pt_verify(&x.m, x.out.data(), &x.v, x.err, sizeof(x.err));
 }
 
 uint32_t text(const Result &x, size_t k)
@@ -236,7 +260,7 @@ TEST(Pretranslate, PlacesStubsInTheTailAndMarksAndSigns)
         EXPECT_GE(t, tail_lo);
         EXPECT_LT(t, tail_hi);
     }
-    EXPECT_EQ(text(x, 7), 0x14000004u) << "the LR check passes by construction";
+    EXPECT_EQ(text(x, 7), kRet) << "dead LR check before RET hoists RET into slot 0";
     EXPECT_EQ(text(x, 12), 0x1FFFFFFFu) << "a table between zero words is data";
     EXPECT_EQ(x.r.shared_sites, 1u);
     EXPECT_EQ(x.r.dead_checks, 1u);
@@ -825,32 +849,33 @@ TEST(Pretranslate, CompetingLseSitesAndPlainArm64AndZeroTailRetry)
         EXPECT_EQ(x.r.inline_sites, 0u);
         EXPECT_EQ(text(x, 1), kPacda);
     }
-    // Zero-tail binary with two 5-word ptr checks and 3 identical SWP xzr sites (x30 dead, x16 live -> shared 6-word
-    // variant-0 stub splits across two 5-word holes): consuming f0's ptr check leaves one 5-word hole, which fits f1's
-    // 4-word unique stub but starves f2, so retry preserves both holes for one shared BL stub serving all 3 sites.
+    // Zero-tail binary with two 5-word ptr checks and 3 identical LDADD sites (x30 dead, x16 live -> 2-scratch shared
+    // 7-word variant-0 stub splits across two 5-word holes): consuming f0's ptr check leaves one 5-word hole, which
+    // cannot fit f1's 7-word stub, so retry preserves both holes for one shared BL stub serving all 3 sites.
     {
         Spec s;
         s.code.assign((kSeg - kTextOff) / 4, kAdd);
         const uint32_t ptr_chk[] = {0xDAC11230, 0xAA1003F1, 0xDAC143F1, 0xEB11021F, 0x54000040, 0xD4388E00};
         s.code[0] = kStpFp;
-        s.code[1] = kSwpXzr;
+        s.code[1] = kLdadd;
         memcpy(&s.code[2], ptr_chk, sizeof(ptr_chk));
         s.code[8] = kLdpFp;
         s.code[9] = kRet;
         s.code[10] = kStpFp;
-        s.code[11] = kSwpXzr;
+        s.code[11] = kLdadd;
         s.code[12] = 0xAA1003E9;  // mov x9, x16 (keeps x16 live so all 3 sites match variant 0)
         s.code[13] = kLdpFp;
         s.code[14] = kRet;
         s.code[15] = kStpFp;
-        s.code[16] = kSwpXzr;
+        s.code[16] = kLdadd;
         s.code[17] = 0xAA1003E9;
         s.code[18] = kLdpFp;
         s.code[19] = kRet;
         memcpy(&s.code[20], ptr_chk, sizeof(ptr_chk));
-        s.code[26] = kRet;
+        s.code[26] = kAdd;
+        s.code[27] = kRet;
         s.code.back() = kRet;
-        s.starts = {0, 10, 15, 20, 27};
+        s.starts = {0, 10, 15, 20, 28};
         Result x;
         run(s, x);
         ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
@@ -909,16 +934,7 @@ TEST(Pretranslate, UnwindInfoLandingPadBlocksInlineOverwrite)
     put32(b, sc + 52, 2);
     put32(b, sc + 64, 0x80000400);
     at += text_cmd;
-    put32(b, at, 0x19);
-    put32(b, at + 4, 72);
-    name16(b, at + 8, "__LINKEDIT");
-    put64(b, at + 24, kBase + kSeg);
-    put64(b, at + 32, kSeg);
-    put64(b, at + 40, kSeg);
-    put64(b, at + 48, b.size() - kSeg);
-    put32(b, at + 56, 1);
-    put32(b, at + 60, 1);
-    at += 72;
+    write_linkedit_cmd(b, at);
     // LC_FUNCTION_STARTS: single function at kTextOff (0x1000 -> ULEB128 0x80 0x20)
     b[fs_off] = 0x80;
     b[fs_off + 1] = 0x20;
@@ -927,10 +943,6 @@ TEST(Pretranslate, UnwindInfoLandingPadBlocksInlineOverwrite)
     put32(b, at + 8, fs_off);
     put32(b, at + 12, 3);
     at += 16;
-    put32(b, at, 0x1D);
-    put32(b, at + 4, 16);
-    put32(b, at + 8, sig_off);
-    put32(b, at + 12, sig_len);
     // __unwind_info v1: index at +28 (2 entries = 24 bytes), LSDA table at +52 (1 entry = 8 bytes)
     put32(b, kUiOff + 0, 1);
     put32(b, kUiOff + 20, 28);
@@ -945,26 +957,7 @@ TEST(Pretranslate, UnwindInfoLandingPadBlocksInlineOverwrite)
     const uint8_t lsda[] = {0xFF, 0xFF, 0x01, 0x04, 0x00, 0x04, 0x08, 0x00};
     memcpy(&b[kLsdaOff], lsda, sizeof(lsda));
     memcpy(&b[kTextOff], code, sizeof(code));
-    // Ad hoc SHA-256 signature
-    putbe32(b, sig_off, 0xFADE0CC0);
-    putbe32(b, sig_off + 4, sig_len);
-    putbe32(b, sig_off + 8, 1);
-    putbe32(b, sig_off + 16, 20);
-    const size_t cd = sig_off + 20;
-    putbe32(b, cd, 0xFADE0C02);
-    putbe32(b, cd + 4, cd_len);
-    putbe32(b, cd + 8, 0x20400);
-    putbe32(b, cd + 12, 2);
-    putbe32(b, cd + 16, hash_off);
-    putbe32(b, cd + 20, ident_off);
-    putbe32(b, cd + 28, pages);
-    putbe32(b, cd + 32, sig_off);
-    b[cd + 36] = 32;
-    b[cd + 37] = 2;
-    b[cd + 39] = 12;
-    b[cd + ident_off] = 'u';
-    uint8_t h[A64X_CDHASH_SIZE];
-    ASSERT_EQ(a64x_cs_rehash(b.data(), b.size(), sig_off, sig_len, h, nullptr, 0), 0);
+    write_adhoc_sig(b, at, sig_off, sig_len, cd_len, hash_off, ident_off, pages, 'u');
 
     a64x_macho m{};
     char err[256] = {};
@@ -1049,6 +1042,316 @@ TEST(Pretranslate, AStubCanSplitAcrossMixedFiveAndThreeWordHoles)
     EXPECT_EQ(x.verified, 1) << x.err;
     EXPECT_EQ(x.r.tail_words, 0u);
     EXPECT_EQ(text(x, 0) & 0xFC000000u, 0x14000000u);
+}
+
+TEST(Pretranslate, DeadCheckTerminatorHoistingWidensHolesAndStaysSafe)
+{
+    const uint32_t check4[] = {kAutibsp, 0xCA1E07D0, 0xB6F00050, 0xD4388E20};
+    const uint32_t check6[] = {0xDAC11230, 0xAA1003F1, 0xDAC143F1, 0xEB11021F, 0x54000040, 0xD4388E00};
+    Spec s;
+    s.code = {
+        // f0 (0..5): dead check before non-terminator kAdd -> must stay B +16 (0x14000004)
+        check4[0],
+        check4[1],
+        check4[2],
+        check4[3],
+        kAdd,
+        kRet,
+        // f1 (6..11): dead check before entered kRet -> must stay B +16
+        check4[0],
+        check4[1],
+        check4[2],
+        check4[3],
+        kRet,
+        // f2 (11..15): dead check before unentered B f0 (-15 words from word 15 -> -11 words from word 11)
+        check4[0],
+        check4[1],
+        check4[2],
+        check4[3],
+        0x17FFFFF1u,
+        // f3 (16..22): 6-word dead check before unentered BR x16 -> hoists BR x16 and widens to 6-word hole
+        check6[0],
+        check6[1],
+        check6[2],
+        check6[3],
+        check6[4],
+        check6[5],
+        0xD61F0200u,
+        // f4 (23..25): LDADDAL with x30 live -> 6-word per-site stub fits into f3's hoisted 6-word hole!
+        kLdaddal,
+        kRet,
+    };
+    s.starts = {0, 6, 10, 11, 16, 23};
+    Result x;
+    run(s, x);
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.verified, 1) << x.err;
+    EXPECT_EQ(text(x, 0), 0x14000004u) << "non-terminator after check must not hoist";
+    EXPECT_EQ(text(x, 6), 0x14000004u) << "entered RET after check must not hoist";
+    // B f0 at word 15 had target 0; hoisted to word 11 targets 0 (-11 words = 0x17FFFFF5).
+    EXPECT_EQ(text(x, 11), 0x17FFFFF5u) << "B terminator hoisted with adjusted displacement";
+    EXPECT_EQ(text(x, 16), 0xD61F0200u) << "BR x16 hoisted into slot 0 of 6-word check";
+    // Verifier must catch a corrupted hoisted terminator.
+    std::vector<uint8_t> bad = x.out;
+    put32(bad, kTextOff + 16 * 4, 0xD61F0220u);  // br x17 instead of br x16
+    uint64_t so, ss;
+    uint8_t h[A64X_CDHASH_SIZE];
+    ASSERT_EQ(a64x_cs_find(bad.data(), bad.size(), &so, &ss), 0);
+    ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, x.err, sizeof(x.err)), 0);
+    a64x_pt_check v{};
+    EXPECT_LT(a64x_pt_verify(&x.m, bad.data(), &v, x.err, sizeof(x.err)), 0);
+}
+
+TEST(Pretranslate, SplitFailPathInlineCasAndTinyNonLseInlineAndSingleScratchShared)
+{
+    const uint32_t check4[] = {kAutibsp, 0xCA1E07D0, 0xB6F00050, 0xD4388E20};
+    // 1. Split-fail-path inline CAS: CAS x1, x2, [x0] (0xC8A17C02, needs 5w fast + 3w cold fail)
+    // adjacent to a 4w dead check (5w window: too small for 7w full inline CAS) plus a 2nd dead check for cold fail.
+    {
+        constexpr uint32_t kCas64 = 0xC8A17C02u;
+        Spec s;
+        s.code = {
+            kCas64,    check4[0], check4[1], check4[2], check4[3], kAdd, kRet,
+            check4[0], check4[1], check4[2], check4[3], kAdd,      kRet,
+        };
+        s.starts = {0, 7};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 1) << x.err;
+        EXPECT_EQ(x.r.inline_sites, 1u);
+        // Decode the cbnz fail branch at word 2 of the fast path to locate the cold fail stub and corrupt its return.
+        bool isb = false;
+        const int64_t foff = a64x_branch_offset(text(x, 2), &isb);
+        ASSERT_TRUE(isb);
+        const uint64_t fail_off = static_cast<uint64_t>(static_cast<int64_t>(kTextOff + 8) + foff);
+        std::vector<uint8_t> bad = x.out;
+        put32(bad, fail_off + 8, 0x14000001u);  // wrong target instead of win_hi
+        uint64_t so, ss;
+        uint8_t h[A64X_CDHASH_SIZE];
+        ASSERT_EQ(a64x_cs_find(bad.data(), bad.size(), &so, &ss), 0);
+        ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, x.err, sizeof(x.err)), 0);
+        a64x_pt_check v{};
+        EXPECT_LT(a64x_pt_verify(&x.m, bad.data(), &v, x.err, sizeof(x.err)), 0);
+    }
+    // 2. Tiny non-LSE inline: SB (2w) next to 1 PAC NOP + far LDRA (2w) next to 1 PAC NOP.
+    {
+        constexpr uint32_t kSb = 0xD50330FFu;
+        constexpr uint32_t kFarLdra = 0xF87C1C20u;  // ldraa x0, [x1, #-504]!
+        Spec s;
+        s.code = {kSb, kPacda, kFarLdra, kPacda, kRet};
+        s.starts = {0};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 2) << x.err;
+        EXPECT_EQ(x.r.inline_sites, 2u);
+        EXPECT_EQ(text(x, 0), 0xD503379Fu);  // dsb sy
+        EXPECT_EQ(text(x, 1), 0xD5033FDFu);  // isb
+        uint64_t tail_lo = 0, tail_hi = 0;
+        a64x_pt_tail(&x.m, &tail_lo, &tail_hi);
+        EXPECT_EQ(get32(x.out.data() + tail_lo), 0u) << "both tiny sites inlined without touching tail";
+    }
+    // 3. Single-scratch shared BL variant: SWP with x16 live & x17 dead uses 4-word spill-free shared stub.
+    {
+        Spec s;
+        s.code = {
+            kStpFp, kSwpXzr, 0xAA1003E9u /* mov x9, x16 */, kLdpFp, kRet,
+            kStpFp, kSwpXzr, 0xAA1003E9u /* mov x9, x16 */, kLdpFp, kRet,
+        };
+        s.starts = {0, 5};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 2) << x.err;
+        EXPECT_EQ(x.r.shared_sites, 2u);
+        uint64_t t = target(text(x, 1), kTextOff + 4);
+        EXPECT_FALSE(a64x_stub_spills(reinterpret_cast<const uint32_t *>(x.out.data() + t), 1));
+    }
+    // 4. Spill-free local LSE overrides spilling shared BL stub when an extra dead GPR (x9) exists.
+    {
+        constexpr uint32_t kLdaddalAlias = 0xF8E80008u;  // ldaddal x8, x8, [x0] (needs 3 scratch regs)
+        Spec s;
+        s.code = {kStpFp, kLdaddalAlias, 0xD2800009u /* mov x9, #0 */, kLdpFp, kRet};
+        s.starts = {0};
+        Result x;
+        run(s, x);
+        ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+        EXPECT_EQ(x.verified, 1) << x.err;
+        // Took local spill-free B stub instead of spilling shared BL stub.
+        EXPECT_EQ(text(x, 1) & 0xFC000000u, 0x14000000u);
+        uint64_t t = target(text(x, 1), kTextOff + 4);
+        EXPECT_FALSE(a64x_stub_spills(reinterpret_cast<const uint32_t *>(x.out.data() + t), 1));
+    }
+}
+
+TEST(Pretranslate, OptInPlaceTailCloneCallerRedirectAndVerifierRejection)
+{
+    Spec s;
+    s.code = {
+        kPacibsp,
+        kPacda,
+        kAutda,
+        kAdd,
+        kAutibsp,
+        kRetab,
+        kLdaddal,
+        kAdd,
+        kRet,
+        kStpFp,
+        0x94000000u | (static_cast<uint32_t>(6 - 10) & 0x3FFFFFFu),  // bl f1
+        kLdpFp,
+        kRet,
+    };
+    s.starts = {0, 6, 9};
+
+    Result x;
+    run_opt(s, x);
+    EXPECT_EQ(x.r.opt_fns, 2u);
+    EXPECT_EQ(x.r.opt_inplace_fns, 1u);
+    EXPECT_EQ(x.r.opt_clone_fns, 1u);
+    EXPECT_GT(x.r.opt_clone_words, 0u);
+    EXPECT_EQ(x.r.opt_inlined_sites, 1u);
+    EXPECT_EQ(x.r.opt_callers_redirected, 1u);
+    ASSERT_EQ(x.verified, 1) << x.err;
+    EXPECT_EQ(x.v.opt_fns, 2u);
+    EXPECT_EQ(x.v.left_baseline, 0u);
+    EXPECT_EQ(x.v.entered_stub_words, 0u);
+
+    EXPECT_EQ(text(x, 0), kAdd);
+    EXPECT_EQ(text(x, 1), kRet);
+    EXPECT_EQ(text(x, 2), kNop);
+
+    uint64_t tail_lo = 0, tail_hi = 0;
+    a64x_pt_tail(&x.m, &tail_lo, &tail_hi);
+    const uint32_t f1_br = text(x, 6);
+    ASSERT_EQ(f1_br & 0xFC000000u, 0x14000000u);
+    const uint64_t clone_off = target(f1_br, kTextOff + 6 * 4);
+    EXPECT_GE(clone_off, tail_lo);
+    EXPECT_LT(clone_off, tail_hi);
+    EXPECT_EQ(text(x, 7), kNop);
+    EXPECT_EQ(text(x, 8), kNop);
+    const uint32_t caller_bl = text(x, 10);
+    ASSERT_EQ(caller_bl & 0xFC000000u, 0x94000000u);
+    EXPECT_EQ(target(caller_bl, kTextOff + 10 * 4), clone_off);
+
+    uint64_t so = 0, ss = 0;
+    ASSERT_EQ(a64x_cs_find(x.out.data(), x.out.size(), &so, &ss), 0);
+    auto rehash_and_fail = [&](std::vector<uint8_t> bad) {
+        uint8_t h[A64X_CDHASH_SIZE];
+        ASSERT_EQ(a64x_cs_rehash(bad.data(), bad.size(), so, ss, h, x.err, sizeof(x.err)), 0);
+        a64x_pt_check bv{};
+        EXPECT_LT(a64x_pt_verify(&x.m, bad.data(), &bv, x.err, sizeof(x.err)), 0);
+    };
+
+    const uint64_t bad_offs[] = {clone_off, kTextOff + 0, kTextOff + 7 * 4, kTextOff + 10 * 4};
+    const int64_t bad_diff = static_cast<int64_t>((clone_off + 4) - (kTextOff + 10 * 4));
+    const uint32_t bad_words[] = {kNop, kNop, kAdd, 0x94000000u | (static_cast<uint32_t>(bad_diff >> 2) & 0x3FFFFFFu)};
+    for (size_t i = 0; i < 4; i++) {
+        std::vector<uint8_t> bad = x.out;
+        put32(bad, bad_offs[i], bad_words[i]);
+        rehash_and_fail(std::move(bad));
+    }
+}
+
+TEST(Pretranslate, OptCloneBudgetCapAndExternalEntryGuardAndZeroTailRetry)
+{
+    {
+        Spec s;
+        s.code = {
+            kLdaddal, kAdd, kRet, kLdaddal, kAdd, kRet, kLdaddal, kAdd, kRet,
+        };
+        s.starts = {0, 3, 6};
+        Result x;
+        run_opt(s, x, 36);
+        EXPECT_EQ(x.r.opt_clone_fns, 1u);
+        EXPECT_LE(x.r.opt_clone_words * 4u, 36u);
+        ASSERT_EQ(x.verified, 3) << x.err;
+        EXPECT_EQ(x.v.opt_fns, 1u);
+        EXPECT_EQ(x.v.left_baseline, 0u);
+    }
+
+    {
+        Spec s;
+        s.code = {
+            kPacibsp,    kPacda, kAutda, kAdd, kAutibsp, kRetab,
+            0x17FFFFFDu,  // b f0+3
+            kRet,
+        };
+        s.starts = {0, 6};
+        Result x;
+        run_opt(s, x);
+        EXPECT_EQ(x.r.opt_fns, 0u) << "externally entered interior word must block a64opt";
+        EXPECT_EQ(text(x, 3), kAdd);
+        ASSERT_GE(x.verified, 0) << x.err;
+    }
+
+    {
+        Result x;
+        run_opt(split_casal(), x);
+        ASSERT_EQ(x.verified, 1) << x.err;
+        EXPECT_EQ(x.v.left_baseline, 0u);
+    }
+}
+
+TEST(Pretranslate, CheckedEditsWithOptOptimizeNonEditedFunctionsAndVerify)
+{
+    Spec s;
+    s.code = {
+        kPacibsp,
+        kPacda,
+        kAutda,
+        kAdd,
+        kAutibsp,
+        kRetab,
+        kLdaddal,
+        kAdd,
+        kRet,
+        kStpFp,
+        0x94000000u | (static_cast<uint32_t>(6 - 10) & 0x3FFFFFFu),  // bl f1
+        kLdpFp,
+        kRet,
+    };
+    const uint32_t edit_base = static_cast<uint32_t>(s.code.size());
+    // Edited function with PAC words + a patched range and a check-only suffix: a64opt must skip it.
+    const std::vector<uint32_t> edited_fn = {
+        kPacibsp,    0xD2800013u, 0xD2917E55u, 0xF2A28C35u, 0xF2C00275u, 0x14000005u,
+        0xD2800013u, 0xD2800255u, 0xD503201Fu, 0xF2C00035u, kRet,
+    };
+    s.code.insert(s.code.end(), edited_fn.begin(), edited_fn.end());
+    s.starts = {0, 6, 9, edit_base};
+
+    const uint8_t stock0[20] = {0x13, 0x00, 0x80, 0xd2, 0x55, 0x7e, 0x91, 0xd2, 0x35, 0x8c,
+                                0xa2, 0xf2, 0x75, 0x02, 0xc0, 0xf2, 0x05, 0x00, 0x00, 0x14};
+    const uint8_t patched0[12] = {0x15, 0x20, 0x80, 0xd2, 0x15, 0x04, 0xa2, 0xf2, 0x05, 0x00, 0x00, 0x14};
+    const uint8_t stock1[8] = {0x35, 0x00, 0xc0, 0xf2, 0xc0, 0x03, 0x5f, 0xd6};
+    const uint64_t off0 = kTextOff + 4ull * (edit_base + 1);
+    const a64x_pt_edit edits[2] = {
+        {off0, stock0, sizeof(stock0), 0, patched0, sizeof(patched0)},
+        {off0 + 0x20, stock1, sizeof(stock1), 0, nullptr, 0},
+    };
+
+    Result x;
+    x.in = build(s);
+    x.out.assign(x.in.size(), 0);
+    ASSERT_EQ(a64x_macho_parse(x.in.data(), x.in.size(), &x.m, x.err, sizeof(x.err)), 0) << x.err;
+    const a64x_pt_opts opts = {.optimize = true, .require_adhoc_cs = true, .clone_budget_bytes = 0};
+    ASSERT_EQ(a64x_pretranslate_edits_opts(&x.m, x.out.data(), edits, 2, &opts, &x.r, x.err, sizeof(x.err)), 0)
+        << x.err;
+    ASSERT_EQ(x.r.status, A64X_PT_TRANSLATED) << x.r.why;
+    EXPECT_EQ(x.r.opt_fns, 2u);
+    EXPECT_EQ(x.r.opt_inplace_fns, 1u);
+    EXPECT_EQ(x.r.opt_clone_fns, 1u);
+    EXPECT_EQ(x.r.opt_callers_redirected, 1u);
+    EXPECT_EQ(text(x, edit_base), kPacibsp) << "a64opt must skip functions overlapping edits";
+    EXPECT_EQ(memcmp(x.out.data() + off0, patched0, sizeof(patched0)), 0);
+    EXPECT_EQ(memcmp(x.out.data() + off0 + 0x20, stock1, sizeof(stock1)), 0);
+
+    a64x_pt_check v{};
+    EXPECT_EQ(a64x_pt_verify_edits(&x.m, x.out.data(), edits, 2, &v, x.err, sizeof(x.err)), 1) << x.err;
+    EXPECT_EQ(v.opt_fns, 2u);
+    EXPECT_EQ(v.left_baseline, 0u);
+    EXPECT_EQ(v.entered_stub_words, 0u);
 }
 
 }  // namespace

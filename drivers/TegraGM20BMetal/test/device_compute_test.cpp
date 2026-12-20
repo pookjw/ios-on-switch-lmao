@@ -829,18 +829,10 @@ TEST_F(DeviceComputeTables, ComputeUboCbufBinds256ByteAlignedVaAndSize)
         uint32_t seqno = 0;
         ASSERT_TRUE(cb->commit(seqno));
         uint64_t qmdVa = 0;
-        for (size_t j = before; j < kernel_model::model.jobs.size(); j++) {
-            const auto &w = kernel_model::model.jobs[j].words;
-            for (size_t i = 0; i < w.size();) {
-                const uint32_t h = w[i++], op = h >> 29, count = h >> 16 & 0x1fff, subc = h >> 13 & 7,
-                               m = (h & 0xfff) << 2;
-                if (op == 4)
-                    continue;
-                if (subc == gm20b::SUBC_COMPUTE && m == NVB1C0_SEND_PCAS_A && count)
-                    qmdVa = uint64_t(w[i]) << 8;
-                i += count;
-            }
-        }
+        kernel_model::forEachJobMethod(before, [&](uint32_t subc, uint32_t m, uint32_t v) {
+            if (subc == gm20b::SUBC_COMPUTE && m == NVB1C0_SEND_PCAS_A)
+                qmdVa = uint64_t(v) << 8;
+        });
         ASSERT_NE(qmdVa, 0u);
         const uint8_t *host = kernel_model::model.host(qmdVa, 256);
         ASSERT_NE(host, nullptr);

@@ -413,8 +413,18 @@ TEST(SwitchXudcSource, SleepPowersOnWholeBeforeTheBus)
     EXPECT_LT(power, lift);
     EXPECT_LT(lift, unmasked);
     EXPECT_LT(unmasked, on);
-    EXPECT_THAT(source, HasSubstr("if (on && (lostToSleep || asleep ||"));
-    EXPECT_THAT(switch_ios::test::Body(source, "void SwitchXUDC::setBus("), HasSubstr("&gLaneReady"));
+    EXPECT_THAT(sleep, HasSubstr("thread_call_cancel_wait(idleHoldCall);"));
+    EXPECT_THAT(sleep, HasSubstr("root->releasePMAssertion(idleHold);"));
+    const std::string bus = switch_ios::test::Body(source, "void SwitchXUDC::setBus(");
+    EXPECT_THAT(bus, HasSubstr("if (on && !cableAttached())"));
+    EXPECT_THAT(bus, Not(HasSubstr("gLaneReady")))
+        << "USB 2.0 device mode must not wait on UPHY SuperSpeed calibration";
+    const std::string cable = switch_ios::test::Body(source, "bool SwitchXUDC::cableAttached(");
+    EXPECT_THAT(cable, HasSubstr("&gHostVbus"));
+    EXPECT_THAT(cable, HasSubstr("&hostOwnsPort"));
+    EXPECT_THAT(cable, HasSubstr("&asleep"));
+    EXPECT_THAT(cable, HasSubstr("&lostToSleep"));
+    EXPECT_THAT(cable, HasSubstr("&stopping"));
 }
 
 // An attached host holds idle sleep off as an iPad's powerd does in USB device mode: every change of hostPresent goes
@@ -424,20 +434,65 @@ TEST(SwitchXudcSource, AttachedHostHoldsIdleSleep)
     const std::string source = DriverText();
     EXPECT_EQ(Count(source, "hostPresent = "), 1u) << "only setHostPresent writes it";
     EXPECT_EQ(Count(source, "setHostPresent(true);"), 2u);   // bus reset with a host, resume from a bus suspend
-    EXPECT_EQ(Count(source, "setHostPresent(false);"), 4u);  // disconnect, bus suspend, off the bus, emergency quiesce
+    EXPECT_EQ(Count(source, "setHostPresent(false);"), 5u);  // disconnect, bus suspend, off the bus, emergency, sleep
     const std::string set = switch_ios::test::Between(source, "void SwitchXUDC::setHostPresent(bool present)", "\n}\n");
     EXPECT_THAT(set, HasSubstr("thread_call_enter(idleHoldCall);"));
+    EXPECT_THAT(set, HasSubstr("!__atomic_load_n(&asleep, __ATOMIC_ACQUIRE)"));
     EXPECT_THAT(set, Not(HasSubstr("PMAssertion"))) << "never on the work loop";
     const std::string hold =
         switch_ios::test::Between(source, "void SwitchXUDC::applyIdleHold(thread_call_param_t owner", "\n}\n");
     EXPECT_THAT(hold, HasSubstr("kIOPMDriverAssertionPreventSystemIdleSleepBit"));
     EXPECT_THAT(hold, HasSubstr("releasePMAssertion(self->idleHold);"));
+    EXPECT_THAT(hold, HasSubstr("!__atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE)"));
     EXPECT_THAT(hold, Not(HasSubstr("kIOPMDriverAssertionCPUBit")));
     EXPECT_THAT(switch_ios::test::Body(source, "void SwitchXUDC::stop("),
                 HasSubstr("thread_call_cancel_wait(idleHoldCall);"));
     const std::string freeBody = switch_ios::test::Body(source, "void SwitchXUDC::free(");
     EXPECT_THAT(freeBody, HasSubstr("thread_call_cancel_wait(idleHoldCall);"));
     EXPECT_THAT(freeBody, HasSubstr("thread_call_free(idleHoldCall);"));
+}
+
+// Cable detach drops IOUSBDeviceController out of IOPMrootDomain's Idle Sleep Preventers on 24B119 (kPowerStateOff)
+// and calls handleUSBCableDisconnect on 21H461; USB 2.0 never waits on SwitchWLAN/UPHY calibration.
+TEST(SwitchXudcSource, CableDisconnectDropsIdleSleepPreventerOnBothVersions)
+{
+    const std::string header = SourceText("../SwitchXUDC.h");
+    const std::string speed = switch_ios::test::Between(header, "int getConnectionSpeed() override", "\n    }\n");
+    ASSERT_FALSE(speed.empty());
+    EXPECT_THAT(speed, HasSubstr("if (!cableAttached())"));
+    EXPECT_THAT(speed, HasSubstr("return kSpeedNone;"));
+    EXPECT_THAT(speed, HasSubstr("__atomic_load_n(&speed, __ATOMIC_ACQUIRE)"));
+
+    const std::string xudc = SourceText("../SwitchXUDC.cpp");
+    const std::string sync = switch_ios::test::Body(xudc, "void SwitchXUDC::syncCableState(");
+    ASSERT_FALSE(sync.empty());
+    const std::string sync27 = switch_ios::test::Configured(sync, "XNU_12377_121_6", true);
+    EXPECT_THAT(sync27, HasSubstr("kPowerStateOff = 0"));
+    EXPECT_THAT(sync27, HasSubstr("kPowerStateOn = 4"));
+    EXPECT_THAT(sync27, HasSubstr("changePowerStateTo(attached ? kPowerStateOn : kPowerStateOff)"));
+    EXPECT_THAT(sync27, HasSubstr("handleUSBCableConnect()"));
+    EXPECT_THAT(sync27, HasSubstr("handleUSBCableDisconnect()"));
+    const std::string sync17 = switch_ios::test::Configured(sync, "XNU_12377_121_6", false);
+    EXPECT_THAT(sync17, Not(HasSubstr("changePowerStateTo")));
+    EXPECT_THAT(sync17, HasSubstr("if (!controlRequest())"));
+    EXPECT_THAT(sync17, HasSubstr("handleUSBCableConnect()"));
+    EXPECT_THAT(sync17, HasSubstr("handleUSBCableDisconnect()"));
+
+    EXPECT_THAT(switch_ios::test::Body(xudc, "void SwitchXUDC::vbusChanged("), HasSubstr("syncCableState();"));
+    EXPECT_THAT(switch_ios::test::Body(xudc, "IOReturn SwitchXUDC::portOwner("), HasSubstr("syncCableState();"));
+    EXPECT_THAT(switch_ios::test::Body(xudc, "IOReturn SwitchXUDC::systemSleep("), HasSubstr("syncCableState();"));
+    EXPECT_THAT(xudc, Not(HasSubstr("gLaneReady")));
+    EXPECT_THAT(SourceText("../SwitchUSB.cpp"), Not(HasSubstr("deviceLaneReady")));
+
+    const std::string iface = SourceText("../../../kits/SwitchABI/interface/IOUSBDeviceController.json");
+    EXPECT_THAT(iface, HasSubstr("\"handleUSBCableDisconnect\""));
+    EXPECT_THAT(iface, HasSubstr("\"__ZN21IOUSBDeviceController24handleUSBCableDisconnectEv\""));
+    const std::string ios17 = SourceText("../../../kits/SwitchABI/kinds/21H461/IOUSBDeviceController.json");
+    EXPECT_THAT(ios17, HasSubstr("\"205\": \"handleUSBCableDisconnect\""));
+    EXPECT_THAT(ios17, HasSubstr("\"handleUSBCableDisconnect\": \"0xfffffff006181f14\""));
+    const std::string ios27 = SourceText("../../../kits/SwitchABI/kinds/24B119/IOUSBDeviceController.json");
+    EXPECT_THAT(ios27, HasSubstr("\"207\": \"handleUSBCableDisconnect\""));
+    EXPECT_THAT(ios27, HasSubstr("\"handleUSBCableDisconnect\": \"0xfffffff009b69b44\""));
 }
 
 // Isochronous requests keep their frame list where the family put it (completeEndpointIO hands it to the client): no
@@ -533,7 +588,7 @@ TEST(SwitchXudcSource, VbusFollowsThePdController)
     EXPECT_THAT(switch_ios::test::Body(usb, "void pdChanged("),
                 HasSubstr("switch_pd_usb_device_vbus(sourcing, state->status1)"));
     EXPECT_THAT(switch_ios::test::Body(usb, "void applyRole("),
-                HasSubstr("switchxudc_set_vbus(deviceVbus && !gHostRole, deviceLaneReady());"));
+                HasSubstr("switchxudc_set_vbus(deviceVbus && !gHostRole);"));
 }
 
 TEST(SwitchXudcSource, QuiesceFailureHaltsControllerBeforeReleasingMemory)

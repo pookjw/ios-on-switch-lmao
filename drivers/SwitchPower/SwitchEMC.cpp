@@ -25,6 +25,7 @@
 #include "../../kits/SwitchIdle/switch_idle.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOWords.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "SwitchClocks.h"
 #include "SwitchDisplayMemoryState.h"
 #include "SwitchGpuMcLa.h"
@@ -36,6 +37,9 @@
 #include "SwitchDisplayBandwidth.h"
 #include "SwitchPower.h"
 #include "SwitchSocTherm.h"
+#if SWITCH_RECORDER
+#include "../../kernel/switch/include/switch/recorder_clock.h"
+#endif
 
 namespace {
 uint64_t gDisplayBytes = 78000000ULL * 4;
@@ -57,6 +61,36 @@ volatile uint8_t *mapEmcMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
     if (!*cache)
         *cache = switch_mmio_map(pa, size);
     return *cache;
+}
+
+unsigned queryBpmpLatency(const uint32_t *khz, unsigned count, uint32_t *maxNs)
+{
+    tegra_bpmp_emc_latency pairs[TEGRA_BPMP_EMC_LATENCY_MAX] = {};
+    const int rows = tegra_bpmp_emc_dvfs_latency(pairs, TEGRA_BPMP_EMC_LATENCY_MAX);
+    if (rows <= 0) {
+        *maxNs = 0;
+        return 0;
+    }
+    uint32_t activeMax = 0;
+    uint32_t allMax = 0;
+    for (unsigned i = 0; i < static_cast<unsigned>(rows); ++i) {
+        if (pairs[i].latency_ns > allMax)
+            allMax = pairs[i].latency_ns;
+        if (switch_emc_row(khz, count, pairs[i].freq_khz) < count && pairs[i].latency_ns > activeMax)
+            activeMax = pairs[i].latency_ns;
+    }
+    *maxNs = activeMax ? activeMax : allMax;
+    return static_cast<unsigned>(rows);
+}
+
+void emcHoldTimingNs(uint32_t latencyMaxNs, uint64_t *hintHoldNs, uint64_t *busyFloorNs)
+{
+    constexpr uint64_t kMaxLatencyAdjustNs = 5000000ULL;
+    constexpr uint64_t kMaxBusyFloorNs = 4000000ULL;
+    const uint64_t latencyNs = latencyMaxNs < kMaxLatencyAdjustNs ? latencyMaxNs : kMaxLatencyAdjustNs;
+    const uint64_t baseBusyNs = uint64_t{SWITCH_EMC_BUSY_FLOOR_US} * NSEC_PER_USEC;
+    *hintHoldNs = uint64_t{SWITCH_EMC_HINT_HOLD_US} * NSEC_PER_USEC + latencyNs;
+    *busyFloorNs = latencyNs > baseBusyNs ? (latencyNs < kMaxBusyFloorNs ? latencyNs : kMaxBusyFloorNs) : baseBusyNs;
 }
 }  // namespace
 
@@ -98,6 +132,8 @@ class SwitchEMC : public OSObject {
     volatile uint8_t *car = nullptr;
     uint32_t khz[SWITCH_EMC_MAX_RATES] = {};
     unsigned count = 0, cur = 0, curPublished = 0;
+    uint32_t emcLatencyMaxNs = 0;
+    unsigned emcLatencyCount = 0;
     bool governing = false, refusalLogged = false, planRefusalLogged = false, thermalBoostAllowed = true,
          batteryBoostAllowed = true;
     // From SC7 entry's pause to the resume's govern: no rate change, so none of this loop's MRQs is still out when
@@ -226,6 +262,16 @@ public:
     {
         return __atomic_load_n(&memoryQualified, __ATOMIC_ACQUIRE);
     }
+
+    uint32_t latencyMaxNs() const
+    {
+        return emcLatencyMaxNs;
+    }
+
+    unsigned latencyCount() const
+    {
+        return emcLatencyCount;
+    }
 #if SWITCH_STATS_POWER
     static IOReturn statsAction(OSObject *owner, void *line, void *size, void *written, void *);
     size_t stats(char *line, size_t size);
@@ -240,9 +286,7 @@ public:
 #if DEVELOPMENT || DEBUG
     uint32_t holdUs() const
     {
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(__atomic_load_n(&activeHoldTicks, __ATOMIC_ACQUIRE), &ns);
-        return static_cast<uint32_t>(ns / 1000u);
+        return static_cast<uint32_t>(switch_abs_to_us(__atomic_load_n(&activeHoldTicks, __ATOMIC_ACQUIRE)));
     }
 
     uint32_t currentKhz() const
@@ -251,6 +295,14 @@ public:
         return idx < count ? khz[idx] : 0u;
     }
 #endif
+
+    // After each publish of cur: the flight recorder's EMC clock (<switch/recorder_clock.h>).
+    void noteRate() const
+    {
+#if SWITCH_RECORDER
+        switch_recorder_clock(SWITCH_RECORDER_CLOCK_EMC, cur < count ? khz[cur] : 0u);
+#endif
+    }
 };
 
 namespace {
@@ -356,8 +408,12 @@ bool SwitchEMC::setup(char *why, size_t size)
             return false;
         }
         int socMillic = 0;
+        int32_t bpmpMillic = 0;
         if (!switch_soctherm_read(SWITCH_SOCTHERM_PLLX, &socMillic))
             thermalBoostAllowed = switch_emc_thermal_safe(true, socMillic);
+        else if (!tegra_bpmp_thermal_get_temp(0, &bpmpMillic))
+            thermalBoostAllowed = switch_emc_thermal_safe(true, bpmpMillic);
+        emcLatencyCount = queryBpmpLatency(khz, count, &emcLatencyMaxNs);
     }
     publishMemorySnapshot();
     if (!memoryQualified) {
@@ -394,10 +450,13 @@ bool SwitchEMC::setup(char *why, size_t size)
         }
         source->enable();
     }
-    nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_HINT_HOLD_US} * NSEC_PER_USEC, &holdTicks);
+    uint64_t hintHoldNs = 0;
+    uint64_t busyFloorNs = 0;
+    emcHoldTimingNs(emcLatencyMaxNs, &hintHoldNs, &busyFloorNs);
+    holdTicks = switch_abs_from_ns(hintHoldNs);
     activeHoldTicks = holdTicks;
-    nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_FRAME_HOLD_MS} * NSEC_PER_MSEC, &holdState.frame_ticks);
-    nanoseconds_to_absolutetime(uint64_t{SWITCH_EMC_BUSY_FLOOR_US} * NSEC_PER_USEC, &holdState.busy_floor);
+    holdState.frame_ticks = switch_abs_from_ms(SWITCH_EMC_FRAME_HOLD_MS);
+    holdState.busy_floor = switch_abs_from_ns(busyFloorNs);
     return true;
 }
 
@@ -710,7 +769,13 @@ extern "C" void switch_emc_start(void)
     __atomic_store_n(&gTopHeld, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gEMC, emc, __ATOMIC_RELEASE);
     switch_idle_set_frames_started(framesStarted);
-    IOLog("SwitchEMC: on demand from System Boot Complete (ACTMON MC_ALL, INTID %u)\n", kActmonIntid);
+    if (emc->latencyCount()) {
+        IOLog("SwitchEMC: on demand from System Boot Complete (ACTMON MC_ALL, INTID %u; BPMP DVFS latency %u us max "
+              "across %u rates)\n",
+              kActmonIntid, (emc->latencyMaxNs() + 999u) / 1000u, emc->latencyCount());
+    } else {
+        IOLog("SwitchEMC: on demand from System Boot Complete (ACTMON MC_ALL, INTID %u)\n", kActmonIntid);
+    }
 }
 
 extern "C" void switch_emc_tick(uint64_t now, uint64_t busy)
@@ -740,6 +805,14 @@ extern "C" void switch_emc_hint(unsigned int hint)
 // TegraGM20B and TegraHost1x, before each channel's doorbell: work for the GPU or a host1x engine, so the EMC goes to
 // its top rate ahead of that work's traffic, as for a hint. One load while it is already there and held; never blocks.
 extern "C" void switch_emc_gpu_submit(void)
+{
+    if (__atomic_load_n(&gTopHeld, __ATOMIC_RELAXED) || __atomic_load_n(&gRaisePending, __ATOMIC_RELAXED))
+        return;
+    if (SwitchEMC *emc = __atomic_load_n(&gEMC, __ATOMIC_ACQUIRE))
+        emc->hint();
+}
+
+extern "C" void switch_emc_io_burst(void)
 {
     if (__atomic_load_n(&gTopHeld, __ATOMIC_RELAXED) || __atomic_load_n(&gRaisePending, __ATOMIC_RELAXED))
         return;

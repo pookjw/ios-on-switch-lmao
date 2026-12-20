@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "rx.h"
+#include "test_support.h"
 #include "../../awdl/test/switch_apple_frames.h"
 #if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
 #include "awdl_fullmac.h"
@@ -47,42 +48,10 @@ uint32_t switch_rx_test_results[31];
 volatile uint32_t switch_rx_test_done;
 extern uint32_t switch_rx_test_registers(void *wlc, void *packet);
 
-static void switch_copy(void *output, const void *input, size_t count)
-{
-    uint8_t *out = output;
-    const uint8_t *in = input;
-    for (size_t index = 0; index < count; ++index)
-        out[index] = in[index];
-}
-
-static void switch_zero(void *output, size_t count)
-{
-    uint8_t *out = output;
-    for (size_t index = 0; index < count; ++index)
-        out[index] = 0;
-}
-
-static int switch_equal(const void *left, const void *right, size_t count)
-{
-    const uint8_t *a = left, *b = right;
-    for (size_t index = 0; index < count; ++index)
-        if (a[index] != b[index])
-            return 0;
-    return 1;
-}
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
-static void switch_put16(void *address, uint16_t value)
-{
-    uint8_t *bytes = address;
-    bytes[0] = value;
-    bytes[1] = value >> 8;
-}
+#define switch_copy  switch_test_copy
+#define switch_zero  switch_test_zero
+#define switch_equal switch_test_equal
+#define switch_put16 switch_a3_wr16
 
 static void switch_reset(uint16_t prefix, uint16_t body)
 {

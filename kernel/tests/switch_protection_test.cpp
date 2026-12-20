@@ -6,32 +6,19 @@
 
 #include <cerrno>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
+
+#include "kernel/tests/test_text.h"
 
 #include <switch/protection.h>
 #include <switch/protection_rules.h>
 
+using switch_ios::test::Body;
+using switch_ios::test::ReadRunfile;
 using testing::HasSubstr;
 using testing::Not;
 
 namespace {
-
-std::string Text(const char *path)
-{
-    std::ifstream file(path, std::ios::binary);
-    std::stringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
-
-std::string Body(const std::string &source, const std::string &signature)
-{
-    const size_t start = source.find(signature);
-    EXPECT_NE(start, std::string::npos) << signature;
-    return source.substr(start, source.find("\n}\n", start) - start);
-}
 
 size_t Hide(std::string *names)
 {
@@ -96,17 +83,17 @@ TEST(SwitchProtection, ListxattrLosesOnlyTheLabel)
 TEST(SwitchProtection, TheLabelIsInTheNamespaceUserlandCannotTouch)
 {
     EXPECT_EQ(strncmp(SWITCH_PROTECTION_XATTR, "com.apple.system.", 17), 0);
-    const std::string xattr = Text(VFS_XATTR_12377);
+    const std::string xattr = ReadRunfile(VFS_XATTR_12377);
     EXPECT_THAT(Body(xattr, "\nxattr_protected(const char *attrname)\n"),
                 HasSubstr("return !strncmp(attrname, \"com.apple.system.\", 17);"));
-    const std::string check = Body(Text(VFS_SYSCALLS_12377), "\nxattr_entitlement_check(");
+    const std::string check = Body(ReadRunfile(VFS_SYSCALLS_12377), "\nxattr_entitlement_check(");
     EXPECT_THAT(check, HasSubstr("if (strcmp(attrname, KAUTH_FILESEC_XATTR) == 0) {"));
     EXPECT_THAT(check, HasSubstr("return EPERM;"));
 }
 
 TEST(SwitchProtection, SetattrlistLabelsAfterAuthorizationAndTheMacCheck)
 {
-    const std::string body = Body(Text(VFS_ATTRLIST_12377), "\nsetattrlist_internal(vnode_t vp,");
+    const std::string body = Body(ReadRunfile(VFS_ATTRLIST_12377), "\nsetattrlist_internal(vnode_t vp,");
     const size_t unpack =
         body.find("ATTR_UNPACK(va.va_dataprotect_class);\n"
                   "\t\tVATTR_SET_ACTIVE(&va, va_dataprotect_class);\n"
@@ -127,7 +114,7 @@ TEST(SwitchProtection, SetattrlistLabelsAfterAuthorizationAndTheMacCheck)
 
 TEST(SwitchProtection, FcntlLabelsAfterTheWriteRightAndTheMacCheck)
 {
-    const std::string source = Text(KERN_DESCRIP_12377);
+    const std::string source = ReadRunfile(KERN_DESCRIP_12377);
     const size_t set = source.find("\tcase F_SETPROTECTIONCLASS: {");
     ASSERT_NE(set, std::string::npos);
     const std::string body = source.substr(set, source.find("\tcase F_TRANSCODEKEY: {", set) - set);
@@ -141,7 +128,7 @@ TEST(SwitchProtection, FcntlLabelsAfterTheWriteRightAndTheMacCheck)
 
 TEST(SwitchProtection, ACreateWhoseLabelFailsFails)
 {
-    const std::string body = Body(Text(VFS_SUBR_12377), "\nvn_create(vnode_t dvp,");
+    const std::string body = Body(ReadRunfile(VFS_SUBR_12377), "\nvn_create(vnode_t dvp,");
     const size_t begin = body.find("if ((error = switch_protection_create_begin(dvp, vap, &switch_class)) != 0) {");
     const size_t create = body.find("error = vn_create_reg(");
     const size_t end = body.find("error = switch_protection_create_end(dvp, *vpp, switch_class, ctx);");
@@ -154,7 +141,7 @@ TEST(SwitchProtection, ACreateWhoseLabelFailsFails)
 
 TEST(SwitchProtection, BulkClassRequestsKeepNativeGetattrlistbulkAndPatchUncachedEntries)
 {
-    const std::string source = Text(VFS_ATTRLIST_12377);
+    const std::string source = ReadRunfile(VFS_ATTRLIST_12377);
     const std::string body = Body(source, "\ngetattrlistbulk(proc_t p,");
     EXPECT_THAT(body, Not(HasSubstr("switch_protection_bulk_by_entry")));
     const size_t begin = body.find("switch_protection_bulk_begin(dvp, al.commonattr, va, auio,");
@@ -237,7 +224,7 @@ TEST(SwitchProtection, InodeSeqlockCacheStoresInvalidatesAndRejectsOddSeq)
 
 TEST(SwitchProtection, ListxattrAndStatfsGoThroughTheHooks)
 {
-    const std::string syscalls = Text(VFS_SYSCALLS_12377);
+    const std::string syscalls = ReadRunfile(VFS_SYSCALLS_12377);
     for (const char *signature : {"\nlistxattr(proc_t p,", "\nflistxattr(proc_t p,"}) {
         const std::string body = Body(syscalls, signature);
         EXPECT_THAT(body, HasSubstr("error = switch_protection_listxattr(vp, auio, &attrsize, uap->options,"))
@@ -246,7 +233,7 @@ TEST(SwitchProtection, ListxattrAndStatfsGoThroughTheHooks)
     }
     const std::string flags = "f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | switch_protection_mount_flags(mp);";
     for (const char *path : {VFS_SYSCALLS_12377, VFS_SUBR_12377}) {
-        const std::string source = Text(path);
+        const std::string source = ReadRunfile(path);
         EXPECT_THAT(source, Not(HasSubstr("f_flags = mp->mnt_flag & MNT_VISFLAGMASK;"))) << path;
         EXPECT_THAT(source, HasSubstr(flags)) << path;
     }
@@ -254,7 +241,7 @@ TEST(SwitchProtection, ListxattrAndStatfsGoThroughTheHooks)
 
 TEST(SwitchProtection, RawEncryptedOpenClearsEncryptedModeOnData)
 {
-    const std::string open = Body(Text(VFS_VNOPS_12377), "\nvn_open_auth(struct nameidata *ndp,");
+    const std::string open = Body(ReadRunfile(VFS_VNOPS_12377), "\nvn_open_auth(struct nameidata *ndp,");
     const size_t compound_strip = open.find("int open_fmode = switch_protection_open_mode(dvp, fmode);\n"
                                             "\t\t\t\tuint32_t stripped_cn = (open_fmode != fmode) ? "
                                             "(ndp->ni_cnd.cn_flags & CN_RAW_ENCRYPTED) : 0;");
@@ -271,11 +258,11 @@ TEST(SwitchProtection, RawEncryptedOpenClearsEncryptedModeOnData)
     EXPECT_LT(compound_open, restore_cn);
     EXPECT_LT(direct_strip, direct_open);
 
-    const std::string lookup = Text(VFS_LOOKUP_12377);
+    const std::string lookup = ReadRunfile(VFS_LOOKUP_12377);
     EXPECT_THAT(lookup, HasSubstr("if ((cnp->cn_flags & CN_RAW_ENCRYPTED) && !switch_protection_volume(dp)) {\n"
                                   "\t\tnsflags |= NS_GETRAWENCRYPTED;"));
 
-    const std::string vnop_lookup = Body(Text(KPI_VFS_12377), "\nVNOP_LOOKUP(vnode_t dvp,");
+    const std::string vnop_lookup = Body(ReadRunfile(KPI_VFS_12377), "\nVNOP_LOOKUP(vnode_t dvp,");
     const size_t lookup_strip =
         vnop_lookup.find("if (cnp != NULL && (cnp->cn_flags & CN_RAW_ENCRYPTED) && switch_protection_volume(dvp)) {\n"
                          "\t\tstripped_cn = CN_RAW_ENCRYPTED;\n"
@@ -327,7 +314,7 @@ TEST(SwitchProtection, ClassKeybagFsctlSucceedsForUnlockedAndReturnsEnotsupOther
                                                 ENOTSUP, EINVAL, &error));
     EXPECT_EQ(error, -1);
 
-    const std::string fsctl = Body(Text(VFS_SYSCALLS_12377), "\nfsctl_internal(proc_t p,");
+    const std::string fsctl = Body(ReadRunfile(VFS_SYSCALLS_12377), "\nfsctl_internal(proc_t p,");
     const size_t copyin = fsctl.find("error = copyin(udata, data, size);");
     const size_t reject = fsctl.find("case F_RELEASE_BG_ACCESS:");
     const size_t hook = fsctl.find("if (switch_protection_fsctl(vp, cmd, data, &error)) {\n\t\t\tbreak;");
@@ -354,7 +341,7 @@ TEST(SwitchProtection, BackgroundAccessFcntlRunsAfterAuthorizationAndCopyinOnDat
     EXPECT_FALSE(switch_protection_bg_access_decide(false, &error));
     EXPECT_EQ(error, -1);
 
-    const std::string source = Text(KERN_DESCRIP_12377);
+    const std::string source = ReadRunfile(KERN_DESCRIP_12377);
     const size_t start = source.find("\tcase F_ASSERT_BG_ACCESS:");
     ASSERT_NE(start, std::string::npos);
     const std::string body = source.substr(start, source.find("\tcase F_DIRLSEEK: {", start) - start);

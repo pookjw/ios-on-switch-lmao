@@ -77,7 +77,7 @@ struct CompactRowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            badge.frame(width: 52)
+            RowBadge(running: row.running, verdict: row.verdict).frame(width: 52)
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.name).font(.body).lineLimit(1)
                 Text(row.id + (row.interactive ? " · interactive" : ""))
@@ -94,27 +94,5 @@ struct CompactRowView: View {
         }
         .frame(height: TestRowView.compactHeight, alignment: .topLeading)
         .padding(.vertical, 2)
-    }
-
-    @ViewBuilder private var badge: some View {
-        if row.running {
-            Text("RUN").font(.caption2.bold().monospaced()).foregroundStyle(.secondary)
-        } else if let verdict = row.verdict {
-            Text(verdict.rawValue)
-                .font(.caption.bold().monospaced())
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .background(color(verdict).opacity(0.2), in: RoundedRectangle(cornerRadius: 5))
-                .foregroundStyle(color(verdict))
-        } else {
-            Text("—").foregroundStyle(.secondary)
-        }
-    }
-
-    private func color(_ verdict: Verdict) -> Color {
-        switch verdict {
-        case .pass: return .green
-        case .fail: return .red
-        case .skip: return .orange
-        }
     }
 }

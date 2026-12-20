@@ -18,6 +18,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -47,6 +48,7 @@ public:
                            const std::shared_ptr<const MappedClientLibrary> &mapped = nullptr);
 
 private:
+    static constexpr size_t kSystemLibraries = 8;
     static constexpr size_t kDataLibraries = 16;
     static constexpr size_t kClientScopes = 1024;
 
@@ -54,6 +56,11 @@ private:
     struct Slot {
         std::mutex making;
         id<MTLLibrary> made = nil;
+    };
+
+    struct SystemEntry {
+        std::shared_ptr<Slot> slot;
+        std::list<std::string>::iterator lru;
     };
 
     // A data library: a registered one by its client's handle (no bytes), a request's own by its bytes
@@ -98,9 +105,10 @@ private:
     uint32_t timersScheduled_ = 0;
     bool releaseArmed_ = false;
     uint64_t idleSinceNs_ = 0;
-    std::map<std::string, std::shared_ptr<Slot>> system_;
+    std::map<std::string, SystemEntry> system_;
+    std::list<std::string> systemOrder_;
     std::map<DataKey, std::shared_ptr<Slot>, DataOrder> data_;
-    std::deque<DataKey> dataOrder_;
+    std::list<DataKey> dataOrder_;
     std::map<uint64_t, uint64_t> scopes_;
     std::deque<uint64_t> scopeOrder_;
 

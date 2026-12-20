@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <vector>
 #include "../../TegraSMMU/TegraSMMU.h"
+#include "../SwitchDisplayCde.h"
 #include "../SwitchDisplayMemoryTiming.h"
 
 struct {
@@ -44,6 +45,8 @@ struct Display {
         kWinKind,
         kWinStride,
         kWinHOffset,
+        kWinbufCdeControl,
+        kWinbufCdeCgSwOvr,
         kWinbufMemfetchControl,
         kDcDispWinOptions,
         kDcRegActControl,
@@ -56,7 +59,8 @@ struct Display {
 
     static constexpr uint32_t kWinbufStartAddr = kWinStart, kWinbufSurfaceKind = kWinKind, kWinLineStride = kWinStride,
                               kWinbufHOffset = kWinHOffset;
-    static constexpr uint32_t kWindowAState[] = {kWinStart, kWinKind, kWinStride, kWinHOffset, kWinOptions};
+    static constexpr uint32_t kWindowAState[] = {kWinStart,        kWinKind,          kWinStride, kWinHOffset,
+                                                 kWinbufCdeCgSwOvr, kWinbufCdeControl, kWinOptions};
     static constexpr uint32_t kBlockSurfaceKind = 0x42, kBlockLineStride = 0x3000, kBlockHOffset = 0xb3f;
     static constexpr uint32_t kWindowASelect = 0x10, kGeneralUpdate = 1 << 8, kWinAUpdate = 1 << 9;
     static constexpr uint32_t kGeneralActReq = 1, kWinAActReq = 2, kVblankInt = 2, kFrameEndInt = 4;
@@ -116,7 +120,7 @@ struct Display {
     } ring;
 
     std::array<uint32_t, kCount> dc{};
-    uint32_t savedWindow[5] = {0x10000000, 0x7, 0x8, 0x9, 0x40000000};
+    uint32_t savedWindow[7] = {0x10000000, 0x7, 0x8, 0x9, 1u, 1u, 0x40000000};
     uint32_t savedDispWinOptions = 1, savedActControl = 2, savedScratchB = 3, savedIntEnable = 7, savedIntMask = 6;
     uint32_t dropped = 0, underflowRun = 3;
     uint64_t frameEnds = 100, rotationRequested = 0;
@@ -126,7 +130,7 @@ struct Display {
     bool scanoutStopped = true, rotated = true, rotationLatched = true, resumeLit = true;
     bool presentDeferred = true, gpuPresentDeferred = true, kickDeferred = true;
     bool timingValid = true, planesRestored = false;
-    unsigned started = 0, callbacks = 0, underflowClears = 0;
+    unsigned started = 0, callbacks = 0, underflowClears = 0, memoryPlans = 0;
     std::vector<int> order;
 
     Display()
@@ -200,6 +204,14 @@ struct Display {
         planesRestored = true;
     }
 
+    void applyUiMemoryPlan()
+    {
+        EXPECT_TRUE(planesRestored);
+        EXPECT_TRUE(scanoutStopped);
+        EXPECT_EQ(asyncResumes, 1u);
+        ++memoryPlans;
+    }
+
     void setScanout(bool on)
     {
         EXPECT_TRUE(planesRestored);
@@ -238,6 +250,9 @@ struct Display {
         callback();
     }
 
+    void publishDirectSlotPins()
+    {}
+
 #include "../SwitchDisplayResume.h"
 };
 
@@ -257,6 +272,7 @@ TEST(DisplayResume, RestoresCompleteImageBeforeAnyDeferredPresentationOrStart)
     EXPECT_EQ(d.intMaskResumes, 1u);
     EXPECT_EQ(d.resumedIntMask, d.savedIntMask);
     EXPECT_EQ(d.asyncResumes, 1u);
+    EXPECT_EQ(d.memoryPlans, 1u);
     EXPECT_EQ(d.directSlotsDropped, 0u);
 }
 
@@ -273,6 +289,8 @@ TEST(DisplayResume, DomainThatDoesNotComeBackPutsWindowABackOnItsScanBuffers)
     EXPECT_EQ(d.dc[Display::kWinKind], Display::kBlockSurfaceKind);
     EXPECT_EQ(d.dc[Display::kWinStride], Display::kBlockLineStride);
     EXPECT_EQ(d.dc[Display::kWinHOffset], Display::kBlockHOffset);
+    EXPECT_EQ(d.dc[Display::kWinbufCdeControl], 0u);
+    EXPECT_EQ(d.dc[Display::kWinbufCdeCgSwOvr], switch_display_cde::kCgEnable);
     EXPECT_EQ(d.started, 1u);
     EXPECT_TRUE(d.source.enabled);
 }

@@ -66,11 +66,6 @@ using namespace harness;
 constexpr MTLPixelFormat kPacked = MTLPixelFormatBGRA8Unorm;
 constexpr float kTriangle[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
 
-inline std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 struct Opened {
     id<MTLDevice> device;
     id<MTLRenderPipelineState> state;
@@ -156,6 +151,14 @@ inline size_t jobsOfDrawn(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRen
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
     return jobCount() - before;
+}
+
+inline size_t warmChannel(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRenderPipelineState> state)
+{
+    const size_t jobs = jobsOfDrawn(queue, t, state, nil);
+    std::lock_guard<std::mutex> l(kernel_model::callLock);
+    kernel_model::model.promiseCalls.clear();
+    return jobs;
 }
 
 // Pauses the first `n` accepted SubmitJob calls after kernel_model::callLock is released so concurrent recording or

@@ -5,6 +5,7 @@
 #include "timer.h"
 #include "diagnostic.h"
 #include "control.h"
+#include "test_support.h"
 
 static uint32_t switch_wlc[512], switch_band[8], switch_pi, switch_bsscfg[128];
 static uint64_t switch_now, switch_tbtt, switch_timer_due;
@@ -22,42 +23,10 @@ static struct switch_a3_timer *switch_due;
 static struct switch_a3_excursion_request switch_request;
 static switch_a3_excursion_callback switch_callback;
 static void *switch_context;
-uint32_t switch_control_test_results[41];
-volatile uint32_t switch_control_test_done;
+SWITCH_A3_CONTROL_RESULTS(41);
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
-void *memset(void *destination, int value, size_t bytes)
-{
-    for (size_t index = 0; index < bytes; ++index)
-        ((uint8_t *)destination)[index] = value;
-    return destination;
-}
-
-void *memcpy(void *destination, const void *source, size_t bytes)
-{
-    for (size_t index = 0; index < bytes; ++index)
-        ((uint8_t *)destination)[index] = ((const uint8_t *)source)[index];
-    return destination;
-}
-
-static uint64_t switch_test_heap[128];
-static size_t switch_test_heap_used;
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    const size_t words = (length + 7u) / 8u;
-    if (switch_test_heap_used + words > sizeof switch_test_heap / sizeof switch_test_heap[0])
-        return 0;
-    void *result = &switch_test_heap[switch_test_heap_used];
-    switch_test_heap_used += words;
-    memset(result, 0, length);
-    return result;
-}
+SWITCH_A3_DEFINE_MEM_FUNCS()
+SWITCH_A3_DEFINE_TEST_HEAP(1024)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {

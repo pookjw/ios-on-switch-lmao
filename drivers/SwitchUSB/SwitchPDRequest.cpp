@@ -3,6 +3,7 @@
 // INIT_STATE/NEW_PDO/PS_RDY_SENT steps and bm92t_power_work, bm92t_check_pdo/bm92t_send_rdo through
 // SwitchBattery/SwitchChargePolicy.h; its msleep()s are one-shot timers here.
 #include "SwitchPDService.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 using namespace switchpd;
 
@@ -20,8 +21,7 @@ bool dockPower(uint32_t milliwatts)
 
 uint32_t le32(const uint8_t *b)
 {
-    return static_cast<uint32_t>(b[0]) | static_cast<uint32_t>(b[1]) << 8 | static_cast<uint32_t>(b[2]) << 16 |
-           static_cast<uint32_t>(b[3]) << 24;
+    return switch_le32(b);
 }
 
 // "15", "1.2", "2.25": milli-units as units without trailing zeros.

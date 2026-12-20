@@ -140,6 +140,7 @@ struct image_params {
 	bool            ip_switch_tweaks;
 	const char      *ip_switch_compat;
 	bool            ip_switch_package_exec;
+	uint64_t        ip_switch_app_key;
 };
 
 /*

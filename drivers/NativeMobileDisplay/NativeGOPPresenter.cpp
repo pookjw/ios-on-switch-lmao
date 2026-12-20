@@ -12,6 +12,8 @@
 #include <pexpert/pexpert.h>
 #include "NativeGOPWire.h"
 #include "../TegraGM20B/TegraGM20BLayout.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 extern "C" {
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 volatile uint32_t native_gop_ready, native_gop_failures;
@@ -36,19 +38,9 @@ static IOSimpleLock *gHandoffLock = nullptr;
 
 static IOSimpleLock *handoffLock()
 {
-    IOSimpleLock *lock = __atomic_load_n(&gHandoffLock, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(lock != nullptr, 1))
-        return lock;
-    IOSimpleLock *made = IOSimpleLockAlloc();
-    if (!made) {
-        lock = __atomic_load_n(&gHandoffLock, __ATOMIC_ACQUIRE);
-        if (lock)
-            return lock;
+    IOSimpleLock *lock = switch_lazy_simple_lock(gHandoffLock);
+    if (__builtin_expect(!lock, 0))
         panic("NativeGOPPresenter: no memory for handoff lock");
-    }
-    if (__atomic_compare_exchange_n(&gHandoffLock, &lock, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return made;
-    IOSimpleLockFree(made);
     return lock;
 }
 
@@ -93,6 +85,9 @@ class NativeGOPPresenter : public IOService {
     static void completeAsyncEntry(thread_call_param_t param0, thread_call_param_t param1);
     void dispatchCompletion(void *display, int status);
     void drainCompletions(bool releaseRetain);
+    static void releaseSwap(const Swap &s);
+    void releaseResources();
+    IOReturn retainScanoutMemory(bool requireGpuMode, IOMemoryDescriptor **out);
     IOReturn waitSwap(task_t, uint64_t timeoutMs, NGPSwap *);
     IOReturn completeSwap(uint64_t sequence, int status);
     void abandonSwap();
@@ -144,6 +139,8 @@ class NativeGOPClient : public IOUserClient {
     task_t task = TASK_NULL;
     bool opened = false;
     NativeGOPPresenter *retainController();
+    template <typename Fn>
+    static IOReturn withClient(OSObject *target, IOExternalMethodArguments *a, bool needIn, bool needOut, Fn &&fn);
     static IOReturn modeAction(OSObject *, void *, IOExternalMethodArguments *);
     static IOReturn presentAction(OSObject *, void *, IOExternalMethodArguments *);
     static IOReturn waitAction(OSObject *, void *, IOExternalMethodArguments *);
@@ -238,28 +235,64 @@ void NativeGOPPresenter::dispatchCompletion(void *display, int status)
         native_legacy_gpu_complete(display, status);
 }
 
+void NativeGOPPresenter::releaseSwap(const Swap &s)
+{
+    if (s.map)
+        s.map->release();
+    if (s.memory)
+        s.memory->release();
+}
+
+void NativeGOPPresenter::releaseResources()
+{
+    if (completionCall) {
+        thread_call_free(completionCall);
+        completionCall = nullptr;
+    }
+    if (completionLock) {
+        IOSimpleLockFree(completionLock);
+        completionLock = nullptr;
+    }
+    if (transferLock) {
+        IOLockFree(transferLock);
+        transferLock = nullptr;
+    }
+    if (gate) {
+        IOLockFree(gate);
+        gate = nullptr;
+    }
+    OSSafeReleaseNULL(mapping);
+}
+
+IOReturn NativeGOPPresenter::retainScanoutMemory(bool requireGpuMode, IOMemoryDescriptor **out)
+{
+    IOReturn status = kIOReturnNotReady;
+    if (gate) {
+        IOLockLock(gate);
+        if (online && !isInactive() && mapping) {
+            if (requireGpuMode && !gpuMode) {
+                status = kIOReturnUnsupported;
+            } else {
+                *out = mapping->getMemoryDescriptor();
+                if (!*out) {
+                    status = kIOReturnNoMemory;
+                } else {
+                    (*out)->retain();
+                    status = kIOReturnSuccess;
+                }
+            }
+        }
+        IOLockUnlock(gate);
+    }
+    return status;
+}
+
 bool NativeGOPPresenter::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
     const auto fail = [&] {
-        if (completionCall) {
-            thread_call_free(completionCall);
-            completionCall = nullptr;
-        }
-        if (completionLock) {
-            IOSimpleLockFree(completionLock);
-            completionLock = nullptr;
-        }
-        if (transferLock) {
-            IOLockFree(transferLock);
-            transferLock = nullptr;
-        }
-        if (gate) {
-            IOLockFree(gate);
-            gate = nullptr;
-        }
-        OSSafeReleaseNULL(mapping);
+        releaseResources();
         IOService::stop(provider);
         return false;
     };
@@ -336,23 +369,7 @@ void NativeGOPPresenter::stop(IOService *provider)
 
 void NativeGOPPresenter::free()
 {
-    if (completionCall) {
-        thread_call_free(completionCall);
-        completionCall = nullptr;
-    }
-    if (completionLock) {
-        IOSimpleLockFree(completionLock);
-        completionLock = nullptr;
-    }
-    OSSafeReleaseNULL(mapping);
-    if (transferLock) {
-        IOLockFree(transferLock);
-        transferLock = nullptr;
-    }
-    if (gate) {
-        IOLockFree(gate);
-        gate = nullptr;
-    }
+    releaseResources();
     IOService::free();
 }
 
@@ -452,8 +469,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task, uint64_t timeoutMs, NGPSwap *
         return kIOReturnUnsupported;
     if (timeoutMs > 1000)
         timeoutMs = 1000;
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(static_cast<uint32_t>(timeoutMs), kMillisecondScale, &deadline);
+    const uint64_t deadline = switch_deadline_ms(static_cast<uint32_t>(timeoutMs));
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     const uint64_t began = mach_absolute_time();
     native_gop_wait_stats[0] = native_gop_wait_stats[0] + 1;
@@ -467,8 +483,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task, uint64_t timeoutMs, NGPSwap *
             IOLockUnlock(gate);
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
             if (waitResult == THREAD_TIMED_OUT) {
-                uint64_t ns = 0;
-                absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+                const uint64_t ns = switch_ns_since(began);
                 native_gop_wait_stats[1] = native_gop_wait_stats[1] + 1;
                 native_gop_wait_stats[3] = ns;
                 if (!native_gop_wait_stats[4] || ns < native_gop_wait_stats[4])
@@ -509,9 +524,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task, uint64_t timeoutMs, NGPSwap *
         IOLockUnlock(gate);
         OSSafeReleaseNULL(map);
         if (ownedFailure) {
-            OSSafeReleaseNULL(failed.map);
-            if (failed.memory)
-                failed.memory->release();
+            releaseSwap(failed);
             dispatchCompletion(failed.display, offline ? kIOReturnAborted : kIOReturnNoMemory);
         }
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -543,10 +556,7 @@ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence, int status)
     swap = {};
     IOLockWakeup(gate, &swap, false);
     IOLockUnlock(gate);
-    if (done.map)
-        done.map->release();
-    if (done.memory)
-        done.memory->release();
+    releaseSwap(done);
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     if (status) {
         __atomic_fetch_add(&native_gop_gpu_failures, 1, __ATOMIC_RELAXED);
@@ -571,10 +581,7 @@ void NativeGOPPresenter::abandonSwap()
     IOLockUnlock(gate);
     if (!done.offered)
         return;
-    if (done.map)
-        done.map->release();
-    if (done.memory)
-        done.memory->release();
+    releaseSwap(done);
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     __atomic_fetch_add(&native_gop_gpu_abandoned, 1, __ATOMIC_RELAXED);
 #endif
@@ -651,15 +658,7 @@ IOMemoryDescriptor *NativeGOPPresenter::handoffMemory()
     if (!p)
         return nullptr;
     IOMemoryDescriptor *memory = nullptr;
-    if (p->gate) {
-        IOLockLock(p->gate);
-        if (p->gpuMode && p->online && !p->isInactive() && p->mapping) {
-            memory = p->mapping->getMemoryDescriptor();
-            if (memory)
-                memory->retain();
-        }
-        IOLockUnlock(p->gate);
-    }
+    (void)p->retainScanoutMemory(true, &memory);
     p->release();
     return memory;
 }
@@ -780,76 +779,65 @@ void NativeGOPClient::free()
     IOUserClient::free();
 }
 
-IOReturn NativeGOPClient::modeAction(OSObject *target, void *, IOExternalMethodArguments *a)
+template <typename Fn>
+IOReturn NativeGOPClient::withClient(OSObject *target, IOExternalMethodArguments *a, bool needIn, bool needOut, Fn &&fn)
 {
     NativeGOPClient *client = OSDynamicCast(NativeGOPClient, target);
     if (!client)
         return kIOReturnNotOpen;
-    if (a->structureOutputDescriptor || !a->structureOutput)
+    if ((needIn && (a->structureInputDescriptor || !a->structureInput)) ||
+        (needOut && (a->structureOutputDescriptor || !a->structureOutput)) ||
+        (!needOut && a->structureOutputDescriptor))
         return kIOReturnUnsupported;
     NativeGOPPresenter *presenter = client->retainController();
     if (!presenter)
         return kIOReturnNotOpen;
-    memcpy(a->structureOutput, &presenter->mode, sizeof(NGPMode));
+    const IOReturn status = fn(client, presenter);
     presenter->release();
-    return kIOReturnSuccess;
+    return status;
+}
+
+IOReturn NativeGOPClient::modeAction(OSObject *target, void *, IOExternalMethodArguments *a)
+{
+    return withClient(target, a, false, true, [&](NativeGOPClient *, NativeGOPPresenter *presenter) {
+        memcpy(a->structureOutput, &presenter->mode, sizeof(NGPMode));
+        return kIOReturnSuccess;
+    });
 }
 
 IOReturn NativeGOPClient::presentAction(OSObject *target, void *, IOExternalMethodArguments *a)
 {
-    NativeGOPClient *client = OSDynamicCast(NativeGOPClient, target);
-    if (!client)
-        return kIOReturnNotOpen;
-    if (a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput || !a->structureOutput)
-        return kIOReturnUnsupported;
-    NativeGOPPresenter *presenter = client->retainController();
-    if (!presenter)
-        return kIOReturnNotOpen;
-    NGPPresent q = {};
-    NGPTransfer result = {};
-    memcpy(&q, a->structureInput, sizeof(q));
-    const IOReturn status = presenter->transfer(client->task, q, &result);
-    presenter->release();
-    if (status == kIOReturnSuccess)
-        memcpy(a->structureOutput, &result, sizeof(result));
-    return status;
+    return withClient(target, a, true, true, [&](NativeGOPClient *client, NativeGOPPresenter *presenter) {
+        NGPPresent q = {};
+        NGPTransfer result = {};
+        memcpy(&q, a->structureInput, sizeof(q));
+        const IOReturn status = presenter->transfer(client->task, q, &result);
+        if (status == kIOReturnSuccess)
+            memcpy(a->structureOutput, &result, sizeof(result));
+        return status;
+    });
 }
 
 IOReturn NativeGOPClient::waitAction(OSObject *target, void *, IOExternalMethodArguments *a)
 {
-    NativeGOPClient *client = OSDynamicCast(NativeGOPClient, target);
-    if (!client)
-        return kIOReturnNotOpen;
-    if (a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput || !a->structureOutput)
-        return kIOReturnUnsupported;
-    NativeGOPPresenter *presenter = client->retainController();
-    if (!presenter)
-        return kIOReturnNotOpen;
-    NGPWait q = {};
-    NGPSwap swap = {};
-    memcpy(&q, a->structureInput, sizeof(q));
-    const IOReturn status = presenter->waitSwap(client->task, q.timeout_ms, &swap);
-    presenter->release();
-    if (status == kIOReturnSuccess)
-        memcpy(a->structureOutput, &swap, sizeof(swap));
-    return status;
+    return withClient(target, a, true, true, [&](NativeGOPClient *client, NativeGOPPresenter *presenter) {
+        NGPWait q = {};
+        NGPSwap swap = {};
+        memcpy(&q, a->structureInput, sizeof(q));
+        const IOReturn status = presenter->waitSwap(client->task, q.timeout_ms, &swap);
+        if (status == kIOReturnSuccess)
+            memcpy(a->structureOutput, &swap, sizeof(swap));
+        return status;
+    });
 }
 
 IOReturn NativeGOPClient::completeAction(OSObject *target, void *, IOExternalMethodArguments *a)
 {
-    NativeGOPClient *client = OSDynamicCast(NativeGOPClient, target);
-    if (!client)
-        return kIOReturnNotOpen;
-    if (a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput)
-        return kIOReturnUnsupported;
-    NativeGOPPresenter *presenter = client->retainController();
-    if (!presenter)
-        return kIOReturnNotOpen;
-    NGPComplete q = {};
-    memcpy(&q, a->structureInput, sizeof(q));
-    const IOReturn status = presenter->completeSwap(q.sequence, static_cast<int>(q.status));
-    presenter->release();
-    return status;
+    return withClient(target, a, true, false, [&](NativeGOPClient *, NativeGOPPresenter *presenter) {
+        NGPComplete q = {};
+        memcpy(&q, a->structureInput, sizeof(q));
+        return presenter->completeSwap(q.sequence, static_cast<int>(q.status));
+    });
 }
 
 IOReturn NativeGOPClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
@@ -878,27 +866,9 @@ IOReturn NativeGOPClient::clientMemoryForType(UInt32 type, IOOptionBits *options
     NativeGOPPresenter *presenter = retainController();
     if (!presenter)
         return kIOReturnNotReady;
-    IOReturn status = kIOReturnNotReady;
-    if (presenter->gate) {
-        IOLockLock(presenter->gate);
-        if (presenter->online && !presenter->isInactive() && presenter->mapping) {
-            // Type 1: the scanout itself, writable, for the GPU to write; only in GPU mode, where no CPU copy exists.
-            if (type == NGP_MEMORY_SCANOUT_RW && !presenter->gpuMode) {
-                status = kIOReturnUnsupported;
-            } else {
-                *memory = presenter->mapping->getMemoryDescriptor();
-                if (!*memory) {
-                    status = kIOReturnNoMemory;
-                } else {
-                    (*memory)->retain();
-                    if (type != NGP_MEMORY_SCANOUT_RW)
-                        *options |= kIOMapReadOnly;
-                    status = kIOReturnSuccess;
-                }
-            }
-        }
-        IOLockUnlock(presenter->gate);
-    }
+    const IOReturn status = presenter->retainScanoutMemory(type == NGP_MEMORY_SCANOUT_RW, memory);
+    if (status == kIOReturnSuccess && type != NGP_MEMORY_SCANOUT_RW)
+        *options |= kIOMapReadOnly;
     presenter->release();
     return status;
 }

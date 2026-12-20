@@ -5,7 +5,7 @@
 #include <kern/thread_call.h>
 #include <string.h>
 #include "SwitchVICJobs.h"
-#include "SwitchVICDependencies.h"
+#include "../TegraHost1x/SwitchHost1xDependencies.h"
 #include "SwitchVICEvents.h"
 #include "SwitchVICSemantics.h"
 #include "../TegraHost1x/SwitchHost1xResults.h"
@@ -94,36 +94,6 @@ uint32_t boundPixels(uint64_t pixels, bool acquire)
 }
 
 using Results = SwitchHost1xResults<SWITCH_GPU_ENGINE_VIC>;
-
-int tokenStatus(const switch_gpu_backing_token *token)
-{
-    return Results::status(token);
-}
-
-int tokenFailure(const switch_gpu_backing_token *token)
-{
-    return Results::why(token);
-}
-
-int waitSequence(uint64_t sequence)
-{
-    return Results::waitLegacy(sequence);
-}
-
-int tokenWait(const switch_gpu_backing_token *token)
-{
-    return Results::wait(token);
-}
-
-int tokenRetain(const switch_gpu_backing_token *token)
-{
-    return Results::retain(token);
-}
-
-void tokenRelease(const switch_gpu_backing_token *token)
-{
-    Results::release(token);
-}
 
 struct Retirement;
 using Stages = SwitchHost1xStages<Retirement, SwitchVICQueue::kSlots>;
@@ -332,14 +302,14 @@ bool switch_vic_jobs_start(const TegraVICBuffer &configs, uint32_t syncpt, uint3
     gSyncpt = syncpt;
     gQueue.reset(completed);
     __atomic_store_n(&gCompleted, completed, __ATOMIC_RELEASE);
-    const switch_gpu_backing_engine operations = {tokenStatus, tokenWait, tokenRetain, tokenRelease, 64};
+    const switch_gpu_backing_engine operations = Results::engineOps();
     if (switch_gpu_backing_register_engine(SWITCH_GPU_ENGINE_VIC, &operations) ||
         !switch_vic_semantics_start(syncpt, semanticRetired)) {
         switch_vic_jobs_stop();
         return false;
     }
     (void)switch_gpu_backing_register_filter_status(SWITCH_GPU_ENGINE_VIC, switch_vic_token_filter_status);
-    (void)switch_gpu_backing_register_failure(SWITCH_GPU_ENGINE_VIC, tokenFailure);
+    (void)switch_gpu_backing_register_failure(SWITCH_GPU_ENGINE_VIC, Results::why);
     switch_vic_semantics_physical(completed);
     return true;
 }
@@ -462,7 +432,7 @@ int switch_vic_submit_checked(const TegraVICJob *jobs, uint32_t count, const Teg
 
     if (const int error = power.acquire())
         return error;
-    SwitchVICDependencies dependencies;
+    SwitchHost1xDependencies dependencies;
 
     struct ConfigGuard {
         uint8_t slots[kBatchMax] = {};
@@ -612,12 +582,7 @@ retry:
     for (uint32_t i = 0; i < eventCount; ++i)
         dependencies.tokens[needed++] = eventTokens[i];
     bool capture = false;
-    for (uint32_t i = 0; i < needed && !error; ++i) {
-        const int covered = switch_gpu_event_waits_covers_token(batch.value, &dependencies.tokens[i]);
-        capture |= covered == 0;
-        if (covered < 0)
-            error = covered;
-    }
+    error = dependencies.checkEventWaits(batch.value, needed, &capture);
     if (error) {
         switch_gpu_backing_abort(&transaction);
         IOLockUnlock(gLock);
@@ -632,16 +597,7 @@ retry:
             SWITCH_VIC_REFUSED("holding dependencies");
             return error;
         }
-        switch_gpu_event_waits *inferred = nullptr;
-        error = switch_gpu_event_waits_prepare_tokens(dependencies.tokens, needed, &inferred);
-        dependencies.releaseTokens();
-        if (!error && !batch.value) {
-            error = switch_gpu_event_waits_prepare(nullptr, 0, &batch.value);
-            batch.owned = error == 0;
-        }
-        if (!error && inferred)
-            error = switch_gpu_event_waits_merge_uncommitted(batch.value, inferred);
-        switch_gpu_event_waits_abort(&inferred);
+        error = dependencies.mergeInferredWaits(needed, &batch.value, &batch.owned);
         if (error) {
             SWITCH_VIC_REFUSED("event waits for dependencies");
             return error;
@@ -666,27 +622,8 @@ retry:
     }
     bool bridgeRequired = false;
     SwitchHost1xProducers producers;
-    for (uint32_t i = 0; i < needed; ++i) {
-        auto &dependency = dependencies.tokens[i];
-        const int physical = switch_gpu_backing_token_physical_status(&dependency, 0);
-        const int ready = physical < 0 ? physical : switch_gpu_backing_token_external_status(&dependency);
-        if (ready == 1) {
-            dependency = {};
-            continue;
-        }
-        if (!ready && producers.add(dependency))
-            continue;
-        if (!ready &&
-            (dependency.engine == SWITCH_GPU_ENGINE_GM20B || dependency.engine == SWITCH_GPU_ENGINE_PROMISE)) {
-            const int covered = dependencies.covered(dependency);
-            if (covered >= 0) {
-                bridgeRequired |= covered == 0;
-                continue;
-            }
-            error = covered;
-        } else {
-            error = ready < 0 ? ready : -95;
-        }
+    error = dependencies.classify(needed, producers, &bridgeRequired);
+    if (error) {
         switch_gpu_backing_abort(&transaction);
         IOLockUnlock(gLock);
         SWITCH_VIC_REFUSED("a dependency's engine state");
@@ -856,13 +793,7 @@ extern "C" int switch_vic_token_filter_status(const switch_gpu_backing_token *to
 
 extern "C" int switch_vic_wait(uint32_t fence)
 {
-    if (!gLock)
-        return -19;
-    uint64_t sequence = 0;
-    IOLockLock(gLock);
-    const bool valid = gQueue.legacySequence(fence, &sequence);
-    IOLockUnlock(gLock);
-    return valid ? waitSequence(sequence) : -22;
+    return Results::waitLegacyFence(gLock, gQueue, fence);
 }
 
 bool switch_vic_jobs_park(bool drain)

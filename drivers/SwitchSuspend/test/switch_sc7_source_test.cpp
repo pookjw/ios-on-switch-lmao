@@ -12,162 +12,9 @@ using switch_ios::test::Between;
 using switch_ios::test::Block;
 using switch_ios::test::CodeText;
 using switch_ios::test::Configured;
+using switch_ios::test::CountKeyword;
+using switch_ios::test::RawBlock;
 using switch_ios::test::SourceText;
-
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-
-std::string stripLiteralsAndComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\') {
-                out[i] = ' ';
-                if (i + 1 < out.size() && out[i + 1] != '\n')
-                    out[++i] = ' ';
-            } else if (c == (st == kStr ? '"' : '\'') || c == '\n') {
-                st = kCode;
-            } else {
-                out[i] = ' ';
-            }
-            break;
-        }
-    }
-    return out;
-}
-
-std::string rawBlock(const std::string &src, std::string_view head)
-{
-    const std::string clean = stripLiteralsAndComments(src);
-    const size_t pos = clean.find(head);
-    if (pos == std::string::npos)
-        return {};
-    size_t open = clean.find('{', pos + head.size());
-    if (open == std::string::npos)
-        return {};
-    size_t depth = 0;
-    for (size_t i = open; i < clean.size(); ++i) {
-        if (clean[i] == '{')
-            ++depth;
-        else if (clean[i] == '}' && --depth == 0)
-            return clean.substr(open + 1, i - open - 1);
-    }
-    return {};
-}
-
-size_t countKeyword(const std::string &text, std::string_view kw)
-{
-    size_t count = 0;
-    for (size_t pos = text.find(kw); pos != std::string::npos; pos = text.find(kw, pos + kw.size())) {
-        const bool leftOk =
-            pos == 0 || (!std::isalnum(static_cast<unsigned char>(text[pos - 1])) && text[pos - 1] != '_');
-        const size_t end = pos + kw.size();
-        const bool rightOk =
-            end >= text.size() || (!std::isalnum(static_cast<unsigned char>(text[end])) && text[end] != '_');
-        if (leftOk && rightOk)
-            ++count;
-    }
-    return count;
-}
 
 TEST(SwitchSc7Source, ArmCpuSupportsIos27HaltFastResumeAndSafeSc7Exit)
 {
@@ -180,8 +27,10 @@ TEST(SwitchSc7Source, ArmCpuSupportsIos27HaltFastResumeAndSafeSc7Exit)
     EXPECT_TRUE(start.has("(!resume && !cleanKernelSegments())"));
 
     const CodeText psci(Block(src, "static void psciSleep("));
-    EXPECT_TRUE(
-        psci.before("switch_panic_save_watchdog(0);", "switch_power_trail_mark_now(SWITCH_STEP_SYSTEM_SUSPEND);"));
+    EXPECT_TRUE(psci.before("switch_panic_save_watchdog(0);", "switch_sleep_trail(SWITCH_STEP_SYSTEM_SUSPEND);"));
+    EXPECT_FALSE(psci.has("switch_power_trail_mark_now("));
+    EXPECT_TRUE(psci.has("switch_suspend_sc7_aborted()"));
+    EXPECT_TRUE(psci.has("switch_cpu_abort_sleep()"));
 
     const CodeText exitFn(Block(src, "static void sc7Exit()"));
     EXPECT_TRUE(exitFn.has("switch_sleep_trail(SWITCH_STEP_RESUME);"));
@@ -195,6 +44,9 @@ TEST(SwitchSc7Source, WatchdogRestoresTimerUsecCfgBeforeArming)
     const CodeText panicSave(src);
     const CodeText arm(Block(src, "static void arm_watchdog("));
     EXPECT_TRUE(panicSave.has("TIMERUS_USEC_CFG"));
+    EXPECT_TRUE(arm.before("car[CAR_CLK_ENB_L_SET / 4] = CAR_L_TMR;", "disarm_watchdog();"));
+    EXPECT_TRUE(arm.before("car[CAR_RST_DEV_L_CLR / 4] = CAR_L_TMR;", "disarm_watchdog();"));
+    EXPECT_TRUE(arm.before("disarm_watchdog();", "tmr[WDT0_CFG / 4]"));
     EXPECT_TRUE(arm.before("tmr[TIMERUS_USEC_CFG / 4] = usec_cfg;", "tmr[TMR5_PTV / 4]"));
 }
 
@@ -204,51 +56,114 @@ TEST(SwitchSc7Source, PmicProgramsSlpenAndClearWakeEn0ForSc7)
     const CodeText suspend(Block(pmic, "extern \"C\" void switch_pmic_suspend(void)"));
     EXPECT_TRUE(suspend.has("kSleepEnable"));
     EXPECT_TRUE(suspend.has("kWakeEn0"));
+    EXPECT_TRUE(suspend.has("kWakeAlarm2"));
+    EXPECT_TRUE(suspend.has("LDO0_CFG"));
+    EXPECT_TRUE(suspend.has("LDO1_CFG"));
+    EXPECT_TRUE(suspend.has("kMax77801Config1"));
+    EXPECT_TRUE(suspend.has("kMax77620SleepSdCfgRegs"));
+    EXPECT_TRUE(suspend.has("sd2CanPowerOff"));
+    EXPECT_TRUE(suspend.has("sdSleepClearMask"));
+    EXPECT_TRUE(suspend.has("kMax77812M3Cfg"));
     const CodeText resume(Block(pmic, "extern \"C\" void switch_pmic_resume(void)"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg1"));
     EXPECT_TRUE(resume.has("gSavedOnOffCnfg2"));
+    EXPECT_TRUE(resume.before("sd2NeedsEarlyRestore", "LDO0_CFG"));
+    EXPECT_TRUE(resume.before("kMax77620Sd2Cfg", "LDO0_CFG"));
+    EXPECT_TRUE(resume.before("kMax77620Sd2Cfg", "LDO1_CFG"));
+    EXPECT_TRUE(resume.has("gSavedLdo0"));
+    EXPECT_TRUE(resume.has("gSavedLdo1"));
+    EXPECT_TRUE(resume.has("gSavedMax77801Cfg1"));
+    EXPECT_TRUE(resume.has("gSavedSdCfg"));
+    EXPECT_TRUE(resume.has("gSavedMax77812M3Cfg"));
+    EXPECT_TRUE(resume.has("IOSleep(1)"));
 }
 
 TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
 {
     const std::string suspendSrc = SourceText("../SwitchSuspend.cpp");
+    const CodeText start(Block(suspendSrc, "bool SwitchSuspend::start("));
+    EXPECT_TRUE(start.has("tegra_bpmp_sc7_ready()"));
+
     const CodeText sleep(Block(suspendSrc, "void SwitchSuspend::sleepDevices()"));
     EXPECT_TRUE(sleep.has("switch_idle_set_c7_paused(true);"));
     EXPECT_TRUE(sleep.before("switch_sleep_devices();", "tegra_bpmp_sc7_suspend(line, sizeof(line));"));
+    EXPECT_TRUE(sleep.before("tegra_bpmp_sc7_suspend(line, sizeof(line));",
+                             "__atomic_store_n(&sc7Aborted, true, __ATOMIC_RELEASE);"));
     const std::string thermal = SourceText("../../SwitchPower/SwitchThermal.cpp");
     EXPECT_TRUE(Block(thermal, "extern \"C\" void switch_thermal_suspend(void)").startsWith("switch_emc_suspend();"));
+    const CodeText thermalSuspend(Block(thermal, "void SwitchThermal::suspend()"));
+    const CodeText thermalShutdown(Block(thermal, "void SwitchThermal::shutdown()"));
+    const CodeText thermalQuiesce(Block(thermal, "void SwitchThermal::quiesce(bool forShutdown)"));
+    EXPECT_TRUE(thermalSuspend.has("quiesce(false);"));
+    EXPECT_TRUE(thermalShutdown.has("quiesce(true);"));
+    EXPECT_TRUE(thermalQuiesce.before("setDrive(0);", "restoreCpu("));
+    EXPECT_TRUE(thermalQuiesce.before("drainTmpI2c();", "kConfigShutdown"));
 
-    const CodeText sleepCode(Block(stripComments(suspendSrc), "void SwitchSuspend::sleepDevices()"));
+    const std::string dispPowerSrc = SourceText("../../NativeMobileDisplay/TegraDisplayPower.cpp");
+    const CodeText dispDown(Block(dispPowerSrc, "extern \"C\" void tegra_display_power_down(void)"));
+    EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsiPad)"));
+    EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdDsibPad)"));
+    EXPECT_TRUE(dispDown.has("switch_pmc_io_pad_off(kDpdMipiBiasPad)"));
+    const CodeText dispUp(Block(dispPowerSrc, "extern \"C\" void tegra_display_power_up(void)"));
+    EXPECT_TRUE(dispUp.before("switch_pmc_io_pad_on(kDpdMipiBiasPad)", "switch_pmc_io_pad_on(kDpdDsiPad)"));
+
+    const CodeText sleepCode(Block(switch_ios::test::StripComments(suspendSrc), "void SwitchSuspend::sleepDevices()"));
     EXPECT_EQ(sleepCode.count("tegra_bpmp_sc7_suspend("), 1u);
     EXPECT_EQ(sleepCode.count("tegra_bpmp_sc7_resume("), 0u);
     EXPECT_EQ(sleepCode.count("IOSleep("), 0u);
     const std::string bpmpSource = SourceText("../../TegraBPMP/TegraBPMP.c");
-    const CodeText bpmp(Block(stripComments(bpmpSource), "int tegra_bpmp_sc7_suspend("));
+    const CodeText bpmp(Block(switch_ios::test::StripComments(bpmpSource), "int tegra_bpmp_sc7_suspend("));
     EXPECT_EQ(bpmp.count("tegra_bpmp_semaphore()"), 1u);
-    const std::string bpmpBody = rawBlock(bpmpSource, "int tegra_bpmp_sc7_suspend(");
+    const std::string bpmpBody = RawBlock(bpmpSource, "int tegra_bpmp_sc7_suspend(", true);
     ASSERT_FALSE(bpmpBody.empty());
     for (const char *loop : {"while", "for", "do", "goto"})
-        EXPECT_EQ(countKeyword(bpmpBody, loop), 0u) << loop;
+        EXPECT_EQ(CountKeyword(bpmpBody, loop), 0u) << loop;
 
     EXPECT_TRUE(sleep.before("switch_pd_wake_baseline()", "switch_pd_alert_wake_armable()"));
     for (const char *input : {".usb_pd = switch_pd_alert_wake_armable(),", ".usb_device = switch_usb_remote_wake(),"}) {
         EXPECT_TRUE(sleep.before(input, "switch_wake_pmc_armed(&arming)")) << input;
     }
-    EXPECT_TRUE(sleep.before("switch_wake_pmc_armed(&arming)", "PMC_WAKE_MASK"));
     EXPECT_EQ(sleepCode.count("TEGRA_GPIO_PD_ALERT"), 0u);
-    EXPECT_TRUE(sleep.before("PMC_CNTRL2", "PMC_WAKE_LVL"));
-    EXPECT_TRUE(sleep.before("PMC_WAKE_LVL", "CNTRL_LATCH_WAKEUPS"));
-    EXPECT_TRUE(sleep.before("CNTRL_LATCH_WAKEUPS", "PMC_WAKE_MASK"));
-    EXPECT_TRUE(sleep.before("PMC_WAKE_MASK", "CNTRL2_WAKE_DET_EN | CNTRL2_ALLOW_PULSE_WAKE"));
-    EXPECT_TRUE(sleep.before("switch_sleep_storage();", "switch_pmic_suspend();"));
-    EXPECT_TRUE(sleep.before("switch_pmic_suspend();", "tegra_i2c_suspend();"));
+    EXPECT_EQ(sleepCode.count("PMC_WAKE_MASK"), 0u);
+    EXPECT_TRUE(sleep.before("switch_sleep_storage();", "switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);"));
+    EXPECT_TRUE(sleep.before("switch_sleep_mark(SWITCH_STEP_SLEEP_I2C);", "switch_pmic_suspend();"));
+    EXPECT_TRUE(sleep.before("switch_pmic_suspend();", "tegra_dfll_cpu_sc7_arm("));
+    EXPECT_TRUE(sleep.before("tegra_dfll_cpu_sc7_arm(", "switch_pmic_sleep_report("));
+    EXPECT_TRUE(sleep.before("switch_pmic_sleep_report(", "tegra_i2c_suspend();"));
+    EXPECT_TRUE(sleep.before("tegra_i2c_suspend();", "tegra_apbdma_suspend();"));
+
+    const CodeText checkPmc(Block(suspendSrc, "const char *SwitchSuspend::checkPmc("));
+    EXPECT_TRUE(checkPmc.has("(rd(PMC_COREPWRGOOD_TIMER) & ~0xffffu) | kCorePowerGood"));
+    EXPECT_TRUE(checkPmc.has("wr(PMC_CPUPWRGOOD_TIMER, 0);"));
+    EXPECT_TRUE(checkPmc.has("wr(PMC_CPUPWROFF_TIMER, 0);"));
+    EXPECT_TRUE(CodeText(suspendSrc).has("static_assert(kCorePmu == 0xffu"));
+
+    const CodeText thermalResume(Block(thermal, "void SwitchThermal::resume()"));
+    EXPECT_TRUE(thermalResume.has("self->setDrive(0);"));
+    EXPECT_FALSE(thermalResume.has("self->setDrive(kSafeDrive);"));
+
+    const CodeText quiesce(Block(suspendSrc, "void SwitchSuspend::quiesce()"));
+    EXPECT_TRUE(quiesce.before("PMC_CNTRL2", "PMC_WAKE_LVL"));
+    EXPECT_TRUE(quiesce.before("PMC_WAKE_LVL", "CNTRL_LATCH_WAKEUPS"));
+    EXPECT_TRUE(quiesce.before("CNTRL_LATCH_WAKEUPS", "PMC_WAKE_MASK"));
+    EXPECT_TRUE(quiesce.before("PMC_WAKE_MASK", "(rd(PMC_CNTRL2) & ~CNTRL2_WAKE_DET_EN) | CNTRL2_ALLOW_PULSE_WAKE"));
+    EXPECT_FALSE(quiesce.has("| CNTRL2_WAKE_DET_EN"));
+
+    const std::string timersSrc = SourceText("../SwitchSuspendTimers.cpp");
+    EXPECT_TRUE(Block(timersSrc, "bool SwitchSuspend::rtcWrite(").has("switch_can_sleep_context()"));
 
     const CodeText activate(Block(suspendSrc, "void SwitchSuspend::activate()"));
     EXPECT_TRUE(activate.has("CNTRL2_WAKE_DET_EN"));
 
     const CodeText wake(Block(suspendSrc, "void SwitchSuspend::wakeDevices()"));
+    EXPECT_TRUE(wake.has("switch_power_trail_watch(kWakeWatchSeconds, \"wake action\");"));
+    EXPECT_TRUE(wake.before("tegra_apbdma_resume();", "tegra_i2c_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume();", "switch_pmic_resume();"));
     EXPECT_TRUE(wake.before("tegra_i2c_resume()", "switch_pd_wake_reason()"));
+    EXPECT_TRUE(wake.has("const bool powerKeyPending = switch_wake_str_eq(reason, \"pwrbtn\") && "
+                         "switch_pmic_power_key_pending();"));
+    EXPECT_TRUE(wake.has("if (rtcWake != SWITCH_RTC_WAKE_NONE && switch_wake_rtc_overrides(reason, powerKeyPending)) "
+                         "reason = \"rtc\";"));
     EXPECT_TRUE(wake.has("if (switch_wake_str_eq(reason, \"usb-c\")) reason = switch_pd_wake_reason();"));
     EXPECT_EQ(wake.count("switch_pd_wake_reason()"), 1u);
     for (const char *read :
@@ -258,12 +173,15 @@ TEST(SwitchSc7Source, SuspendSequencesPmcCntrl2C7PauseBpmpAndPmic)
     EXPECT_TRUE(wake.has("switch_wake_type(reason, rtcWake, lowBattery)"));
     EXPECT_TRUE(wake.before("switch_wake_devices(darkWake)", "switch_buttons_bt_click(SWITCH_BT_HOME)"));
     EXPECT_EQ(wake.count("switch_buttons_bt_click(SWITCH_BT_HOME)"), 1u);
+    EXPECT_TRUE(wake.has("else if (strcmp(reason, \"wifi\") == 0) { armWakeHold(5000u); }"));
+    EXPECT_TRUE(wake.has("else if (lowBattery) { armWakeHold(10000u); }"));
     for (const bool lpw : {false, true}) {
         const CodeText arm(Block(Configured(suspendSrc, "XNU_12377_121_6", lpw), "void SwitchSuspend::wakeDevices()"));
         EXPECT_EQ(arm.count("isLPWMode()"), lpw ? 1u : 0u);
-        EXPECT_TRUE(arm.before("switch_wake_full_in_lpw(reason)", "switch_wake_devices(darkWake)"));
+        EXPECT_TRUE(arm.before("switch_wake_full_in_lpw(reason, rtcWake)", "switch_wake_devices(darkWake)"));
     }
-    EXPECT_TRUE(wake.before("switch_pmic_resume();", "switch_sleep_mark(SWITCH_STEP_RESUME);"));
+    EXPECT_TRUE(wake.before("switch_pmic_resume();", "tegra_dfll_cpu_sc7_disarm();"));
+    EXPECT_TRUE(wake.before("tegra_dfll_cpu_sc7_disarm();", "switch_sleep_mark(SWITCH_STEP_RESUME);"));
     EXPECT_TRUE(wake.has("switch_idle_set_c7_paused(false);"));
 }
 
@@ -283,18 +201,33 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
     const std::string devices = SourceText("../SwitchSleepDevices.cpp");
     const CodeText sleepDev(Block(devices, "SwitchSleepWakeFlags switch_sleep_devices()"));
     EXPECT_TRUE(sleepDev.before("switch_backlight_suspend();", "tegra_display_suspend"));
+    EXPECT_TRUE(sleepDev.before("switch_display_audio_suspend();", "switch_displayport_suspend();"));
     EXPECT_TRUE(sleepDev.before("switch_displayport_suspend();", "tegra_display_suspend"));
-    EXPECT_TRUE(sleepDev.before("switch_bluetooth_suspend()", "tegra_apbdma_suspend();"));
+    EXPECT_TRUE(sleepDev.before("tegra_display_suspend", "tegra_media_suspend();"));
+    EXPECT_TRUE(sleepDev.before("tegra_media_suspend();", "tegra_gm20b_suspend"));
+    EXPECT_TRUE(sleepDev.before("tegra_gm20b_suspend", "tegra_host1x_suspend"));
+    EXPECT_TRUE(sleepDev.before("switch_wlan_suspend()", "switch_usb_suspend"));
+    EXPECT_EQ(sleepDev.count("tegra_apbdma_suspend"), 0u);
+    EXPECT_TRUE(sleepDev.before("switch_block_save_trim_cursor();", "switch_nvram_flush()"));
+    EXPECT_TRUE(sleepDev.before("switch_battery_flush_nvram();", "switch_nvram_flush()"));
     const CodeText wakeDev(Block(devices, "void switch_wake_devices(bool darkWake)"));
     EXPECT_TRUE(wakeDev.before("switch_block_resume", "switch_power_journal_resume();"));
     EXPECT_TRUE(wakeDev.before("switch_sensors_resume", "switch_thermal_resume"));
+    EXPECT_TRUE(wakeDev.before("tegra_host1x_resume", "tegra_gm20b_resume"));
+    EXPECT_TRUE(wakeDev.before("tegra_gm20b_resume", "switch_sleep_mark(SWITCH_STEP_WAKE_MEDIA);"));
+    EXPECT_TRUE(wakeDev.before("switch_sleep_mark(SWITCH_STEP_WAKE_MEDIA);", "tegra_media_resume();"));
+    EXPECT_TRUE(wakeDev.before("tegra_media_resume();", "tegra_display_resume_mode(darkWake);"));
+    EXPECT_TRUE(wakeDev.has("switch_audio_resume_mode(darkWake);"));
     EXPECT_TRUE(wakeDev.has("switch_buttons_resume();"));
-    EXPECT_TRUE(wakeDev.before("tegra_apbdma_resume();", "switch_bluetooth_resume"));
+    EXPECT_EQ(wakeDev.count("tegra_apbdma_resume"), 0u);
     EXPECT_TRUE(wakeDev.before("tegra_display_resume_mode(darkWake);", "switch_backlight_resume();"));
     EXPECT_TRUE(sleepDev.has("switch_sensors_suspend();"));
     EXPECT_TRUE(sleepDev.has("switch_buttons_suspend();"));
     const CodeText storage(Block(devices, "void switch_sleep_storage()"));
     EXPECT_TRUE(storage.before("switch_power_journal_suspend();", "switch_block_suspend"));
+    EXPECT_TRUE(storage.before("switch_block_suspend", "emmcPadsDpdOff();"));
+    const CodeText shutdownDev(Block(devices, "bool runShutdownDevices(bool restart)"));
+    EXPECT_TRUE(shutdownDev.before("switch_block_shutdown();", "emmcPadsDpdOn();"));
 
     const std::string suspendSrc = SourceText("../SwitchSuspend.cpp");
     const CodeText suspendWake(Block(suspendSrc, "void SwitchSuspend::wakeDevices()"));
@@ -309,7 +242,7 @@ TEST(SwitchSc7Source, GicI2cApbdmaAndSeQuiesceAndRestoreCleanly)
 
 TEST(SwitchSc7Source, ExternalDisplayResumeCallSites)
 {
-    const std::string devices = stripComments(SourceText("../SwitchSleepDevices.cpp"));
+    const std::string devices = switch_ios::test::StripComments(SourceText("../SwitchSleepDevices.cpp"));
     const CodeText wakeDev(Block(devices, "void switch_wake_devices(bool darkWake)"));
     EXPECT_EQ(wakeDev.count("switch_displayport_resume"), 0u);
     EXPECT_EQ(wakeDev.count("switch_pd_dock_wake"), 0u);
@@ -324,12 +257,14 @@ TEST(SwitchSc7Source, ExternalDisplayResumeCallSites)
     EXPECT_TRUE(Block(devices, "extern \"C\" void switch_suspend_display_on(void)")
                     .startsWith("if (switch_external_resume_on_lighting(&gExternalDeferred)) resumeExternal();"));
 
-    const CodeText resumeMode(Block(stripComments(SourceText("../../NativeMobileDisplay/NativeLegacyDisplay.cpp")),
-                                    "extern \"C\" bool tegra_display_resume_mode(bool darkWake)"));
+    const CodeText resumeMode(
+        Block(switch_ios::test::StripComments(SourceText("../../NativeMobileDisplay/NativeLegacyDisplay.cpp")),
+              "extern \"C\" bool tegra_display_resume_mode(bool darkWake)"));
     EXPECT_TRUE(resumeMode.has("if (defer) return false;"));
     EXPECT_TRUE(resumeMode.endsWith("return true;"));
 
-    const std::string backlight = stripComments(SourceText("../../SwitchBrightness/SwitchBacklight.cpp"));
+    const std::string backlight =
+        switch_ios::test::StripComments(SourceText("../../SwitchBrightness/SwitchBacklight.cpp"));
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::powerOn()")
                     .before("const int err = tegra_panel_power_on(level);", "switch_suspend_display_on();"));
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::suspend()").has("loop->runAction("));
@@ -340,10 +275,11 @@ TEST(SwitchSc7Source, LockedAudioAndRefcounted5vContracts)
     const CodeText apeDown(
         Block(SourceText("../../SwitchAudio/SwitchAudioClocks.cpp"), "bool SwitchAudio::apePartitionOff()"));
     EXPECT_TRUE(apeDown.has("switch_pmc_partition_off(kPartitionAudId)"));
-    const CodeText audioSleep(
-        Block(SourceText("../../SwitchAudio/SwitchAudio.cpp"), "void SwitchAudio::systemSleep(bool entering)"));
-    EXPECT_TRUE(audioSleep.has("apeGate.drainAndSuspend();"));
-    EXPECT_TRUE(audioSleep.has("apeGate.resume();"));
+    const std::string audioSrc = SourceText("../../SwitchAudio/SwitchAudio.cpp");
+    const CodeText audioSuspend(Block(audioSrc, "void SwitchAudio::systemSuspend()"));
+    const CodeText audioResume(Block(audioSrc, "void SwitchAudio::systemResume(bool darkWake)"));
+    EXPECT_TRUE(audioSuspend.has("apeGate.drainAndSuspend();"));
+    EXPECT_TRUE(audioResume.has("apeGate.resume();"));
 
     const std::string backlight = SourceText("../../SwitchBrightness/SwitchBacklight.cpp");
     EXPECT_TRUE(Block(backlight, "void SwitchBacklight::powerOff()").has("switch_wlan_display_power(false);"));
@@ -353,8 +289,9 @@ TEST(SwitchSc7Source, LockedAudioAndRefcounted5vContracts)
     const CodeText jcDisplay(
         Block(SourceText("../../SwitchJoyCon/SwitchJoyConRail.cpp"), "void SwitchJoyConRail::displayPower(bool on)"));
     EXPECT_TRUE(jcDisplay.has("!side->cfg->left"));
-    EXPECT_TRUE(Block(SourceText("../../SwitchJoyCon/SwitchJoyConRail.cpp"), "void SwitchJoyConRail::setCharging(")
-                    .has("switch_5v_rail_vote("));
+    const std::string jcSrc = SourceText("../../SwitchJoyCon/SwitchJoyConRail.cpp");
+    EXPECT_TRUE(CodeText(jcSrc).has("pinWrite(cfg->muxCts, PIN_PULL_UP | PIN_INPUT | PIN_TRISTATE);"));
+    EXPECT_TRUE(Block(jcSrc, "void SwitchJoyConRail::setCharging(").has("switch_5v_rail_vote("));
     EXPECT_TRUE(Block(SourceText("../../SwitchPower/SwitchThermal.cpp"), "void SwitchThermal::setDrive(")
                     .has("switch_5v_rail_vote(SWITCH_5V_FAN"));
 }

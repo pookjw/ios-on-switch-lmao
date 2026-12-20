@@ -153,20 +153,12 @@ TEST_P(DeviceAmplification, EachAmplificationIsADrawOfItsOwn)
     EXPECT_EQ(one.draws, 1u);
 }
 
-// (method, value) of every method a pushed word stream writes (push.h's encodings: 1 incrementing, 3 non-incrementing,
-// 4 immediate, 5 the first word to the method and the rest to the next)
 std::vector<std::pair<uint32_t, uint32_t>> methods(const std::vector<uint32_t> &words)
 {
     std::vector<std::pair<uint32_t, uint32_t>> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, method = (h & 0x1fff) << 2;
-        if (op == 4) {
-            out.emplace_back(method, count);
-            continue;
-        }
-        for (uint32_t k = 0; k < count && i < words.size(); k++)
-            out.emplace_back(op == 1 ? method + 4 * k : op == 5 && k ? method + 4 : method, words[i++]);
-    }
+    kernel_model::forEachPushMethod(words.data(), words.size(), [&](uint32_t, uint32_t m, uint32_t v) {
+        out.emplace_back(m, v);
+    });
     return out;
 }
 

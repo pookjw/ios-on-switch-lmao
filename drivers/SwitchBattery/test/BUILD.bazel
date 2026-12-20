@@ -53,6 +53,7 @@ host_shims(
         "os/log.h",
     ],
     stubs = "switch_charging_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
@@ -80,6 +81,7 @@ host_library(
         "//drivers/SwitchDisplayPort:SwitchDisplayPort.h",
         "//drivers/TegraGPIO:TegraGPIO.h",
         "//drivers/TegraI2C:TegraI2C.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 
@@ -89,6 +91,9 @@ host_library(
         "//drivers/SwitchBattery:SwitchBattery.cpp",
         "//drivers/SwitchBattery:SwitchBatteryPack.cpp",
         "//drivers/SwitchBattery:SwitchBatteryStore.cpp",
+        "//kits/SwitchLock:SwitchAsyncFlight.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
     ],
     additional_compiler_inputs = [":kind_21H461"],
     copts = KIND_21H461 + ["-Wno-unused-parameter"],
@@ -106,6 +111,9 @@ host_library(
         "//drivers/SwitchBattery:SwitchBattery.cpp",
         "//drivers/SwitchBattery:SwitchBatteryPack.cpp",
         "//drivers/SwitchBattery:SwitchBatteryStore.cpp",
+        "//kits/SwitchLock:SwitchAsyncFlight.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
     ],
     additional_compiler_inputs = [":kind_24B119"],
     copts = KIND_24B119 + ["-Wno-unused-parameter"],
@@ -123,6 +131,9 @@ host_library(
         "//drivers/SwitchUSB:SwitchPDRequest.cpp",
         "//drivers/SwitchUSB:SwitchPDService.h",
         "//drivers/SwitchUSB:SwitchPDSettings.cpp",
+        "//kits/SwitchLock:SwitchAsyncFlight.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
     ],
     copts = ["-Wno-unused-parameter"],
     deps = [
@@ -188,5 +199,6 @@ host_test(
         "//drivers/SwitchBattery:SwitchBattery.cpp",
         "//drivers/SwitchUSB:SwitchPDRequest.cpp",
         "//drivers/SwitchUSB:SwitchPDService.h",
+        "//kits/SwitchLock:SwitchAsyncFlight.h",
     ],
 )

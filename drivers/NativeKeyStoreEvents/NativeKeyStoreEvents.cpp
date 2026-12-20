@@ -31,6 +31,7 @@
 #include <pexpert/pexpert.h>
 #include "AKSKeyWrap.h"
 #include "AKSSelectors.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if DEVELOPMENT || DEBUG
 #include <kern/clock.h>
 #include <kern/thread_call.h>
@@ -384,8 +385,7 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
             releaseAsyncReference64(args->asyncReference);
         }
 #if DEVELOPMENT || DEBUG
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+        const uint64_t ns = switch_ns_since(began);
         if (ns >= kSlowCallNs && __atomic_load_n(&gSlowCallLogged, __ATOMIC_RELAXED) < kSlowCallLogCap) {
             if (__atomic_fetch_add(&gSlowCallLogged, 1, __ATOMIC_RELAXED) < kSlowCallLogCap) {
                 char caller[32] = {};

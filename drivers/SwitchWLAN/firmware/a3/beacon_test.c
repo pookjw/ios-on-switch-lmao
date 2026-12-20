@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "beacon.h"
-#include <stddef.h>
+#include "test_support.h"
 
 static union {
     uint64_t alignment;
@@ -18,27 +18,10 @@ volatile uint32_t switch_beacon_test_results[2], switch_beacon_test_done;
         ++switch_beacon_test_results[1];                     \
     } while (0)
 
-static void switch_zero(void *memory, size_t length)
-{
-    for (size_t index = 0; index < length; ++index)
-        ((uint8_t *)memory)[index] = 0;
-}
+#define switch_zero    switch_test_zero
+#define switch_write16 switch_a3_wr16
 
-static uint64_t switch_beacon_heap[16];
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    if (length > sizeof switch_beacon_heap)
-        return NULL;
-    switch_zero(switch_beacon_heap, length);
-    return switch_beacon_heap;
-}
-
-static void switch_write16(void *memory, uint16_t value)
-{
-    ((uint8_t *)memory)[0] = (uint8_t)value;
-    ((uint8_t *)memory)[1] = (uint8_t)(value >> 8);
-}
+SWITCH_A3_DEFINE_SINGLE_HEAP(128)
 
 static void switch_timestamp(uint64_t timestamp)
 {

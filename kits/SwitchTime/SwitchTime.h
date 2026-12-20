@@ -249,6 +249,24 @@ static inline uint64_t switch_deadline_ms(uint32_t ms)
 #endif
 }
 
+typedef struct switch_burst_window {
+    uint64_t start;
+    uint32_t count;
+} switch_burst_window;
+
+static inline bool switch_burst_window_hit(switch_burst_window *window, uint64_t now, uint64_t window_ns,
+                                           uint32_t limit, uint64_t *elapsed_ns_out)
+{
+    const uint64_t elapsed_ns = switch_abs_to_ns(now - window->start);
+    if (elapsed_ns > window_ns) {
+        window->start = now;
+        window->count = 0;
+    }
+    if (elapsed_ns_out)
+        *elapsed_ns_out = elapsed_ns;
+    return ++window->count > limit;
+}
+
 #ifdef __cplusplus
 }
 #endif

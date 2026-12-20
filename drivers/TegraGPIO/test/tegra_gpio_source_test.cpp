@@ -43,4 +43,18 @@ TEST(TegraGPIOSource, ServiceBankReadbacksAtomicInitDebounceAutoStartAndSafeTear
                 HasSubstr("__atomic_store_n(&gController, instance, __ATOMIC_RELEASE)"));
     EXPECT_THAT(gpio, Not(HasSubstr("OSCompareAndSwapPtr")));
     EXPECT_THAT(Body(gpio, "extern \"C\" int tegra_gpio_set_debounce("), HasSubstr("ensureController()"));
+
+    const std::string resume = Body(gpio, "void TegraGPIO::resume()");
+    const size_t enbPos = resume.find("switch_mmio_write32(car, kCarClkEnbLSet, kCarGpio);");
+    const size_t readClkPos = resume.find("(void)switch_mmio_read32(car, kCarClkOutEnbL);");
+    const size_t delayPos = resume.find("IODelay(2);");
+    const size_t rstPos = resume.find("switch_mmio_write32(car, kCarRstDevLClr, kCarGpio);");
+    ASSERT_NE(enbPos, std::string::npos);
+    ASSERT_NE(readClkPos, std::string::npos);
+    ASSERT_NE(delayPos, std::string::npos);
+    ASSERT_NE(rstPos, std::string::npos);
+    EXPECT_LT(enbPos, readClkPos);
+    EXPECT_LT(readClkPos, delayPos);
+    EXPECT_LT(delayPos, rstPos);
+    EXPECT_THAT(resume, Not(HasSubstr("IOSleep(")));
 }

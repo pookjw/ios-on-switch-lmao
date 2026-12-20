@@ -2,6 +2,7 @@
 #include "SwitchLinuxLock.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include "../SwitchTime/SwitchTime.h"
 
 namespace {
 constexpr uint32_t kSpinsPerClockLook = 256;
@@ -16,11 +17,8 @@ public:
         if (++spins_ % kSpinsPerClockLook)
             return true;
         const uint64_t now = mach_absolute_time();
-        if (!deadline_) {
-            uint64_t timeout = 0;
-            nanoseconds_to_absolutetime(SWITCH_LINUX_SPIN_TIMEOUT_NS, &timeout);
-            deadline_ = now + timeout;
-        }
+        if (!deadline_)
+            deadline_ = now + switch_abs_from_ns(SWITCH_LINUX_SPIN_TIMEOUT_NS);
         return now < deadline_;
     }
 

@@ -177,6 +177,9 @@ typedef struct {
     bool coex_scan_applied;
     uint8_t coex_scan_params[7];
     uint8_t coex_scan_len;
+    bool coex_scan_state_changed;
+    bool coex_scan_enabled;
+    uint8_t coex_scan_filter_dup;
 
     bool afh_withdrawn;
     uint16_t afh_want_mhz;
@@ -467,6 +470,9 @@ SWITCH_BT_HCI_FN void switch_bt_hci_seq_complete(switch_bt_hci_seq *s, switch_le
             s->scan_pending = false;
             return;
         }
+        done->coex_scan_state_changed = true;
+        done->coex_scan_enabled = false;
+        done->coex_scan_filter_dup = 0;
         s->scan_reenable = true;
         s->scan_step = 1u;
         return;
@@ -489,6 +495,11 @@ SWITCH_BT_HCI_FN void switch_bt_hci_seq_complete(switch_bt_hci_seq *s, switch_le
     }
 
     if (kind == SWITCH_BT_INJ_COEX_SCAN_ON) {
+        if (!status) {
+            done->coex_scan_state_changed = true;
+            done->coex_scan_enabled = true;
+            done->coex_scan_filter_dup = s->scan_filter_dup;
+        }
         s->scan_pending = false;
         s->scan_reenable = false;
         return;

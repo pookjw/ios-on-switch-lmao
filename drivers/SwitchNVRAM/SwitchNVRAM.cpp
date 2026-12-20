@@ -39,6 +39,7 @@
 #include <sys/mount.h>
 #include <sys/vnode.h>
 #include "../../kits/SwitchDT/SwitchDTProperty.h"
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "SwitchNVRAM.h"
 #include "SwitchNVRAMStore.h"
 
@@ -117,6 +118,7 @@ class SwitchNVRAM : public IONVRAMController {
     unsigned currentSlot = 1;   // so that the first write goes to slot 0 (writeLock)
     bool hasSaved = false;      // savedDigest matches a persisted slot (writeLock)
     WriteState state = WriteState::Idle;
+    uint32_t resumeGen = 0;
     bool dirty = false;          // committed bank is newer than the file
     bool mounted = false;        // Data is mounted: writes can start
     bool stopRequested = false;  // stop() or paging-off requested: transition to Stopped once active flush finishes
@@ -348,9 +350,10 @@ void SwitchNVRAM::sync()
     case WriteState::Armed:
         break;
     case WriteState::Idle:
-    case WriteState::Suspended:
         if (mounted && !stopRequested)
             armLocked();
+        break;
+    case WriteState::Suspended:
         break;
     }
     IOLockUnlock(lock);
@@ -358,8 +361,7 @@ void SwitchNVRAM::sync()
 
 void SwitchNVRAM::armLocked()
 {
-    if (!mounted || stopRequested || !writeCall || state == WriteState::Stopped || state == WriteState::Flushing ||
-        state == WriteState::FlushingDirty || state == WriteState::Armed)
+    if (!mounted || stopRequested || !writeCall || state != WriteState::Idle)
         return;
     state = WriteState::Armed;
     uint64_t deadline = 0;
@@ -403,6 +405,7 @@ void SwitchNVRAM::powerWorker(thread_call_param_t self, thread_call_param_t)
     for (;;) {
         IOLockLock(controller->lock);
         const bool run = controller->sleepFlushPending;
+        const uint32_t startResumeGen = controller->resumeGen;
         controller->sleepFlushPending = false;
         const bool hasAck = controller->hasPendingPowerAck;
         void *const ackRef = controller->pendingPowerAck;
@@ -415,7 +418,8 @@ void SwitchNVRAM::powerWorker(thread_call_param_t self, thread_call_param_t)
             const int err = controller->flush(false);
             if (err == 0) {
                 IOLockLock(controller->lock);
-                if (controller->state == WriteState::Idle && !controller->dirty && !controller->stopRequested)
+                if (controller->state == WriteState::Idle && controller->resumeGen == startResumeGen &&
+                    !controller->stopRequested)
                     controller->state = WriteState::Suspended;
                 IOLockUnlock(controller->lock);
             }
@@ -610,11 +614,15 @@ int SwitchNVRAM::flush(bool final)
     if (!lock)
         return 0;
     bool flushing = false;
+    bool wasSuspended = false;
+    uint32_t startResumeGen = 0;
     IOLockLock(lock);
     while (state == WriteState::Flushing || state == WriteState::FlushingDirty)
         IOLockSleep(lock, &state, THREAD_UNINT);
     const bool ready = mounted && state != WriteState::Stopped && !stopRequested;
     if (ready) {
+        wasSuspended = (state == WriteState::Suspended);
+        startResumeGen = resumeGen;
         state = WriteState::Flushing;
         flushing = true;
         if (final)
@@ -636,7 +644,15 @@ int SwitchNVRAM::flush(bool final)
             IOLockUnlock(lock);
             continue;
         }
-        state = (final || stopRequested) ? WriteState::Stopped : WriteState::Idle;
+        if (final || stopRequested) {
+            state = WriteState::Stopped;
+        } else if (wasSuspended && resumeGen == startResumeGen) {
+            state = WriteState::Suspended;
+        } else {
+            state = WriteState::Idle;
+            if (dirty && mounted)
+                armLocked();
+        }
         IOLockWakeup(lock, &state, false);
         IOLockUnlock(lock);
         break;
@@ -677,6 +693,7 @@ void SwitchNVRAM::resumeFromSleep()
     if (!lock)
         return;
     IOLockLock(lock);
+    ++resumeGen;
     if (state == WriteState::Suspended) {
         state = WriteState::Idle;
         if (dirty && mounted && !stopRequested)
@@ -697,6 +714,9 @@ IOReturn SwitchNVRAM::powerMessage(void *target, void *, UInt32 type, IOService 
     } else if (type == kIOMessageSystemPagingOff) {
         // Runs on reboot_kernel's thread before vfs_unmountall(); platformHaltRestartApplier ignores returnValue.
         (void)controller->flush(true);
+    } else if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
+        if (switch_can_sleep_context())
+            (void)controller->flush(true);
     }
     return kIOReturnSuccess;
 }

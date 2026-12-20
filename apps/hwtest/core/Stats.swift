@@ -29,4 +29,9 @@ public enum Stats {
         let slowMean = mean(Array(sorted.suffix(tail)))
         return slowMean > 0 ? 1000 / slowMean : 0
     }
+
+    public static func intervalsMs(from times: [Double]) -> [Double] {
+        let sorted = times.filter { $0 > 0 }.sorted()
+        return zip(sorted.dropFirst(), sorted).map { ($0 - $1) * 1000 }
+    }
 }

@@ -23,6 +23,7 @@ struct tgm_coh {
 	uint32_t npages;
 	bool unshared;
 	tgm_tiled *tiled;
+	bool pitchMapped = false;
 };
 
 namespace
@@ -77,6 +78,17 @@ int tgm_coh_unshared(const struct tgm_coh *c)
 {
 	++gUnsharedCalls;
 	return c->unshared ? 1 : 0;
+}
+
+int tgm_coh_pitch_mapped(const struct tgm_coh *c)
+{
+	return c && c->pitchMapped ? 1 : 0;
+}
+
+void tgm_coh_mark_pitch_mapped(struct tgm_coh *c)
+{
+	if (c)
+		c->pitchMapped = true;
 }
 
 int tgm_coh_pinned(const struct tgm_coh *)

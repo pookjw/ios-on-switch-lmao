@@ -13,6 +13,7 @@
 // kClaimed; each is read after the word that published it.
 #pragma once
 #include <stdint.h>
+#include "SwitchDisplayCde.h"
 
 // The claimers' and the gate's waits on kClaimed spin on this.
 inline void switch_flip_relax()
@@ -201,6 +202,7 @@ struct SwitchCompletionFlip : SwitchFlipWord {
         uint8_t writer = kFromCompletion;
         int entry = -1;
         uint32_t start = 0, kind = 0, stride = 0, hOffset = 0;
+        native_planes::CdeState cde = {};
         uint32_t generation = 0;
         bool layout = false;
         uint64_t requestedAt = 0;  // the display's frame ends when it was written
@@ -216,17 +218,20 @@ struct SwitchCompletionFlip : SwitchFlipWord {
     uint8_t writer = kFromCompletion;
     int entry = -1;
     uint32_t start = 0, kind = 0, stride = 0, hOffset = 0;
+    native_planes::CdeState cde = {};
     bool layout = false;
     uint64_t requestedAt = 0, writtenAt = 0, deliveredAt = 0;
 
     // The gate, the flip idle: the frame's entry, START_ADDR and layout, then the word.
-    void arm(int i, uint32_t address, uint32_t surfaceKind, uint32_t lineStride, uint32_t offset)
+    void arm(int i, uint32_t address, uint32_t surfaceKind, uint32_t lineStride, uint32_t offset,
+             const native_planes::CdeState &cdeState = {})
     {
         entry = i;
         start = address;
         kind = surfaceKind;
         stride = lineStride;
         hOffset = offset;
+        cde = cdeState;
         layout = true;
         writer = kFromCompletion;
         SwitchFlipWord::arm();
@@ -271,6 +276,7 @@ struct SwitchCompletionFlip : SwitchFlipWord {
         v.kind = kind;
         v.stride = stride;
         v.hOffset = hOffset;
+        v.cde = cde;
         v.generation = generation();
         v.layout = layout;
         v.requestedAt = requestedAt;

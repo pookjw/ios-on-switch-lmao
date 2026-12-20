@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // See direct.h. What the probe's capture reads of NVK's commands (record.cpp) is read here from what made them: m2v's plan
 // of each probe draw and NVK's rules for the layout and the descriptors (direct_encode.h).
+#include "gm20b_util.h"
 #include "direct.h"
 #include "direct_heap.h"
 #include "direct_nvk.h"
@@ -45,12 +46,9 @@ std::string hex(uint64_t v)
     return b;
 }
 
-uint64_t fnv(const void *p, size_t n, uint64_t h = 0xcbf29ce484222325ull)
+uint64_t fnv(const void *p, size_t n, uint64_t h = kFnvOffset)
 {
-    const uint8_t *b = static_cast<const uint8_t *>(p);
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
+    return fnv1a(p, n, h);
 }
 
 // A compiled stage as the capture names a program (nvdec's: the FNV-1a of its image, then its data)
@@ -313,6 +311,7 @@ bool layout(const NmbDirectDraw &d, std::vector<LayoutEntry> &out, std::string &
                 e.tex = w.viewType == kViewType3D ? Tex::Texture3D : Tex::Slot;
                 e.texSlot = uint8_t(w.slot);
                 e.texArrayView = w.viewType == kViewType2DArray;
+                e.texRawUnorm = w.rawUnorm != 0;
                 if ((w.type == StorageImage || w.type == StorageTexelBuffer) && w.stage == 2) {
                     if (!w.format) {
                         why = "a storage texture at fragment slot " + std::to_string(w.slot) + " of no format";

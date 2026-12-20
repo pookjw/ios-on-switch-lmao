@@ -24,8 +24,13 @@ void reattachDirect()
             savedWindow[i] = kBlockLineStride;
         if (kWindowAState[i] == kWinbufHOffset)
             savedWindow[i] = kBlockHOffset;
+        if (kWindowAState[i] == kWinbufCdeControl)
+            savedWindow[i] = 0;
+        if (kWindowAState[i] == kWinbufCdeCgSwOvr)
+            savedWindow[i] = switch_display_cde::kCgEnable;
     }
     ring.reset(ring.buffers);
+    publishDirectSlotPins();
 }
 
 bool finishResume()
@@ -48,14 +53,26 @@ bool finishResume()
     dc[kDcRegActControl] = savedActControl;
     dc[kDcScratchB] = savedScratchB;
     color->restoreAfterPowerUp();
+#if SWITCH_IPSW_KIND_24B119
+    configureEarlyRelbufPulse(false);
+    lastRelbufSwap = 0;
+#endif
     dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;
     dc[kDcStateControl] = kGeneralActReq | kWinAActReq;
+#if SWITCH_IPSW_KIND_24B119
+    dc[kDcIntStatus] = kVblankInt | kFrameEndInt | vpulse3Mask() | kWinAUnderflowInt;
+    clearUnderflowCounts();
+    dc[kDcIntEnable] = savedIntEnable | vpulse3Mask();
+    dropFrameEndStatus(kVblankInt | kFrameEndInt | kVPulse3Int);
+#else
     dc[kDcIntStatus] = kVblankInt | kFrameEndInt | kWinAUnderflowInt;
     clearUnderflowCounts();
     dc[kDcIntEnable] = savedIntEnable;
     dropFrameEndStatus(kVblankInt | kFrameEndInt);
+#endif
     resumeAsyncAfterResume();
     planesResume();
+    applyUiMemoryPlan();
     resumeIntMask(savedIntMask);
     vblankSource->enable();
     if (rotated) {
@@ -75,8 +92,10 @@ bool finishResume()
         gpuPresentDeferred = false;
         presentGpuCopy();
     }  // likewise a GPU frame copy
-    if (const int held = ring.flipHeld(); held != kNoBuffer)
+    if (const int held = ring.flipHeld(); held != kNoBuffer) {
+        publishDirectSlotPins();
         writeFlip(held);  // a frame held for the flip slot
+    }
     if (kickDeferred) {
         kickDeferred = false;
         kickSwapQueue();

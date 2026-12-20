@@ -78,6 +78,7 @@ UNUSED_SYMBOL(decmpfs_validate_compressed_file)
 
 #include <ptrauth.h>
 #include <switch/prefetch_vm.h>
+#include <switch/decmpfs_native.h>
 
 #pragma mark --- debugging ---
 
@@ -1106,7 +1107,7 @@ register_decmpfs_decompressor(uint32_t compression_type, const decmpfs_registrat
 
 	/* make sure the registration for this type is zero */
 	if (decompressors[compression_type] != NULL) {
-		ret = EEXIST;
+		ret = switch_decmpfs_is_native_reg(decompressors[compression_type]) ? 0 : EEXIST;
 		goto out;
 	}
 	decompressors[compression_type] = registration;
@@ -2411,6 +2412,7 @@ decmpfs_init(void)
 	decmpfs_ctx = vfs_context_create(vfs_context_kernel());
 
 	register_decmpfs_decompressor(CMP_Type1, &Type1Reg);
+	switch_decmpfs_init();
 
 	ktriage_register_subsystem_strings(KDBG_TRIAGE_SUBSYS_DECMPFS, &ktriage_decmpfs_subsystem_strings);
 

@@ -4,17 +4,23 @@
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
 #include <mach/mach_time.h>
 #endif
+#include <errno.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "H264NVENC.h"
+#include "NVENCClient.h"
+#include "../../TegraNVENC/nvidia/nvenc_drv.h"
 
 extern os_log_t gLog;
 
 enum {
     kCompletedRing = 16,
     kItemPool = 16,
+    kDefaultWaitTimeoutMs = 2000,
+    kFallbackWaitUs = 1000000,
 };
 
 typedef struct {
@@ -41,6 +47,8 @@ typedef struct PendingItem {
 } PendingItem;
 
 struct AVEEmitter {
+    NVENCClient *client;
+    uint32_t waitTimeoutMs;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     dispatch_queue_t queue;
@@ -118,6 +126,78 @@ static bool allItemsDoneLocked(const AVEEmitter *e)
             return false;
     }
     return true;
+}
+
+static int waitCondTimedLocked(AVEEmitter *e)
+{
+    const uint32_t ms = e->waitTimeoutMs ? e->waitTimeoutMs : kDefaultWaitTimeoutMs;
+    const struct timespec rel = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
+    return pthread_cond_timedwait_relative_np(&e->cond, &e->lock, &rel);
+}
+
+static void settleFenceUnlocked(NVENCClient *client, uint32_t fence, uint32_t auxHandle, const uint8_t *auxVA,
+                                uint32_t bitsHandle, uint32_t bitsLimit, AVEJobStatus *out)
+{
+    memset(out, 0, sizeof(*out));
+    TegraNVENCWait wait = {.fence = fence, .timeout_us = kFallbackWaitUs};
+    if (auxHandle) {
+        wait.invalidate_count = 1;
+        wait.invalidate[0] = (TegraNVENCRange){auxHandle, 0, sizeof(nvenc_pic_stat_s), 0};
+    }
+    if (nvenc_wait(client, &wait)) {
+        out->result = -5;
+        return;
+    }
+    if (!auxVA)
+        return;
+    const nvenc_pic_stat_s *stat = (const nvenc_pic_stat_s *)auxVA;
+    out->error_status = stat->error_status;
+    out->ucode_error_status = stat->ucode_error_status;
+    out->total_bit_count = stat->total_bit_count;
+    const uint32_t produced = (stat->total_bit_count + 7) / 8;
+    if (bitsHandle && !stat->ucode_error_status && produced && produced <= bitsLimit) {
+        TegraNVENCWait bits = {.fence = fence, .timeout_us = kFallbackWaitUs, .invalidate_count = 1};
+        bits.invalidate[0] = (TegraNVENCRange){bitsHandle, 0, produced, 0};
+        if (nvenc_wait(client, &bits))
+            out->result = -5;
+    }
+}
+
+// Under e->lock, which it drops while the kernel waits. Settles the oldest pending item via nvenc_wait when a Mach
+// completion notification is delayed or dropped.
+static bool settleFirstPendingLocked(AVEEmitter *e)
+{
+    if (!e->client)
+        return false;
+    PendingItem *pending = NULL;
+    for (PendingItem *t = e->head; t; t = t->next) {
+        if (t->slotIndex >= 0 && !t->done) {
+            pending = t;
+            break;
+        }
+    }
+    if (!pending)
+        return false;
+    const uint32_t fence = pending->fence;
+    const int slotIndex = pending->slotIndex;
+    const uint32_t auxHandle = (uint32_t)slotIndex < e->slotCount ? e->slots[slotIndex].auxHandle : 0;
+    const uint8_t *auxVA = (uint32_t)slotIndex < e->slotCount ? e->slots[slotIndex].auxVA : NULL;
+    const uint32_t bitsHandle = (uint32_t)slotIndex < e->slotCount ? e->slots[slotIndex].bitstreamHandle : 0;
+    const uint32_t bitsLimit = e->bitstreamBytes;
+    NVENCClient *client = e->client;
+    pthread_mutex_unlock(&e->lock);
+    AVEJobStatus settled = {0};
+    settleFenceUnlocked(client, fence, auxHandle, auxVA, bitsHandle, bitsLimit, &settled);
+    pthread_mutex_lock(&e->lock);
+    for (PendingItem *t = e->head; t; t = t->next) {
+        if (t->slotIndex >= 0 && t->fence == fence && !t->done) {
+            t->done = true;
+            t->jobStatus = settled;
+            pthread_cond_broadcast(&e->cond);
+            return true;
+        }
+    }
+    return false;
 }
 
 static void dropUnlocked(AVEEmitter *e)
@@ -348,11 +428,13 @@ static void drainItemsLocked(AVEEmitter *e)
     dropUnlocked(e);
 }
 
-AVEEmitter *ave_emitter_create(void)
+AVEEmitter *ave_emitter_create(NVENCClient *client)
 {
     AVEEmitter *e = calloc(1, sizeof(*e));
     if (!e)
         return NULL;
+    e->client = client;
+    e->waitTimeoutMs = kDefaultWaitTimeoutMs;
     e->queue = dispatch_queue_create("com.brunostjohn.switch.ave.completions", DISPATCH_QUEUE_SERIAL);
     if (!e->queue) {
         free(e);
@@ -366,6 +448,15 @@ AVEEmitter *ave_emitter_create(void)
         e->freeItems = &e->itemPool[i];
     }
     return e;
+}
+
+void ave_emitter_set_wait_timeout_ms(AVEEmitter *e, uint32_t timeoutMs)
+{
+    if (!e)
+        return;
+    pthread_mutex_lock(&e->lock);
+    e->waitTimeoutMs = timeoutMs ? timeoutMs : kDefaultWaitTimeoutMs;
+    pthread_mutex_unlock(&e->lock);
 }
 
 void ave_emitter_close(AVEEmitter *e)
@@ -421,12 +512,25 @@ void ave_emitter_completed(void *emitter, uint32_t fence, int result, uint32_t e
     pthread_mutex_unlock(&e->lock);
 }
 
-bool ave_emitter_await(AVEEmitter *e, uint32_t fence, AVEJobStatus *out)
+bool ave_emitter_await(AVEEmitter *e, uint32_t fence, uint32_t auxHandle, const uint8_t *auxVA, uint32_t bitsHandle,
+                       uint32_t bitsLimit, AVEJobStatus *out)
 {
     pthread_mutex_lock(&e->lock);
     CompletedJob *found = NULL;
-    while (!(found = findCompletedLocked(e, fence)) && !e->closed)
-        pthread_cond_wait(&e->cond, &e->lock);
+    while (!(found = findCompletedLocked(e, fence)) && !e->closed) {
+        if (waitCondTimedLocked(e) == ETIMEDOUT && e->client) {
+            NVENCClient *client = e->client;
+            pthread_mutex_unlock(&e->lock);
+            AVEJobStatus settled = {0};
+            settleFenceUnlocked(client, fence, auxHandle, auxVA, bitsHandle, bitsLimit, &settled);
+            pthread_mutex_lock(&e->lock);
+            if ((found = findCompletedLocked(e, fence)))
+                break;
+            *out = settled;
+            pthread_mutex_unlock(&e->lock);
+            return !e->closed;
+        }
+    }
     if (!found) {
         pthread_mutex_unlock(&e->lock);
         return false;
@@ -489,6 +593,7 @@ bool ave_emitter_configure_frames(AVEEmitter *e, VTVideoEncoderSession session, 
 
 static int acquireSlot(AVEEmitter *e, bool checkRecovery)
 {
+    const pthread_t self = pthread_self();
     pthread_mutex_lock(&e->lock);
     for (;;) {
         if (e->closed) {
@@ -506,7 +611,13 @@ static int acquireSlot(AVEEmitter *e, bool checkRecovery)
                 return (int)i;
             }
         }
-        pthread_cond_wait(&e->cond, &e->lock);
+        if (e->head && e->head->done && !e->recoveryNeeded && (!e->draining || pthread_equal(e->drainer, self))) {
+            drainItemsLocked(e);
+            pthread_mutex_lock(&e->lock);
+            continue;
+        }
+        if (waitCondTimedLocked(e) == ETIMEDOUT)
+            (void)settleFirstPendingLocked(e);
     }
 }
 
@@ -635,7 +746,8 @@ void ave_emitter_flush_tiles(AVEEmitter *e)
             pthread_mutex_lock(&e->lock);
             continue;
         }
-        pthread_cond_wait(&e->cond, &e->lock);
+        if (waitCondTimedLocked(e) == ETIMEDOUT)
+            (void)settleFirstPendingLocked(e);
     }
     pthread_mutex_unlock(&e->lock);
 }
@@ -653,7 +765,8 @@ bool ave_emitter_flush_frames(AVEEmitter *e)
             pthread_mutex_lock(&e->lock);
             continue;
         }
-        pthread_cond_wait(&e->cond, &e->lock);
+        if (waitCondTimedLocked(e) == ETIMEDOUT)
+            (void)settleFirstPendingLocked(e);
     }
     const bool needsRecovery = !e->closed && e->recoveryNeeded;
     pthread_mutex_unlock(&e->lock);
@@ -666,8 +779,10 @@ uint32_t ave_emitter_take_recovery_frames(AVEEmitter *e, AVEFrameWork **out)
     if (!e)
         return 0;
     pthread_mutex_lock(&e->lock);
-    while (!e->closed && (e->draining || !allItemsDoneLocked(e)))
-        pthread_cond_wait(&e->cond, &e->lock);
+    while (!e->closed && (e->draining || !allItemsDoneLocked(e))) {
+        if (waitCondTimedLocked(e) == ETIMEDOUT && !e->draining)
+            (void)settleFirstPendingLocked(e);
+    }
     if (e->closed) {
         pthread_mutex_unlock(&e->lock);
         return 0;

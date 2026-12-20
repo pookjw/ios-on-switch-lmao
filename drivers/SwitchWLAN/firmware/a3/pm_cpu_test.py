@@ -65,17 +65,6 @@ SWITCH_STUBS = {
 }
 
 
-def switch_branch(site: int, target: int, link: bool = False) -> bytes:
-    offset = (target & ~1) - site - 4
-    sign = (offset >> 24) & 1
-    j1, j2 = ~((offset >> 23) ^ sign) & 1, ~((offset >> 22) ^ sign) & 1
-    return struct.pack(
-        '<HH',
-        0xF000 | sign << 10 | (offset >> 12) & 0x3FF,
-        (0xD000 if link else 0x9000) | j1 << 13 | j2 << 11 | (offset >> 1) & 0x7FF,
-    )
-
-
 def switch_write(memory, address: int, data: bytes):
     memory.write(f'write {address:#x} {len(data)} 0x{data.hex()}\n'.encode())
     if memory.readline().strip() != b'OK':
@@ -95,7 +84,7 @@ def switch_pm_results(
         for begin, end in SWITCH_RAM_RANGES:
             switch_write(memory, begin, ram[begin - 0x180000 : end - 0x180000])
         for address, stub in SWITCH_STUBS.items():
-            switch_write(memory, address, switch_branch(address, symbols['switch_pm_test_' + stub]))
+            switch_write(memory, address, switch_cpu.switch_thumb_branch(address, symbols['switch_pm_test_' + stub]))
         for address, entry, link, expected in (
             (0x1CF6E6, 'pm_prepare_entry', False, '1b7a53b9'),
             (0x19542C, 'pm_submit_entry', True, 'fff72eff'),
@@ -105,8 +94,12 @@ def switch_pm_results(
             if ram[address - 0x180000 : address - 0x180000 + 4].hex() != expected:
                 raise AssertionError(f'native PM hook signature mismatch at {address:#x}')
             if not original or address != 0x1CF6E6:
-                switch_write(memory, address, switch_branch(address, symbols['switch_a3_' + entry], link))
-        switch_write(memory, 0x196A00, switch_branch(0x196A00, symbols['switch_pm_test_status_return']))
+                switch_write(
+                    memory, address, switch_cpu.switch_thumb_branch(address, symbols['switch_a3_' + entry], link)
+                )
+        switch_write(
+            memory, 0x196A00, switch_cpu.switch_thumb_branch(0x196A00, symbols['switch_pm_test_status_return'])
+        )
         switch_write(memory, symbols['switch_pm_test_original'], struct.pack('<I', int(original)))
         switch_cpu.switch_qmp_command(control, 'cont')
         time.sleep(0.15)
@@ -122,7 +115,7 @@ def switch_pm_results(
 
 class SwitchNativePM(unittest.TestCase):
     def test_captured_native_preparation_packets_and_completion(self):
-        qemu, gcc, nm = (switch_tool(name) for name in ('qemu-system-arm', 'arm-none-eabi-gcc', 'arm-none-eabi-nm'))
+        qemu, gcc = switch_tool('qemu-system-arm'), switch_tool('arm-none-eabi-gcc')
         source = Path(__file__).resolve().parent
         for lto in (False, True):
             with (
@@ -166,11 +159,7 @@ class SwitchNativePM(unittest.TestCase):
                     ],
                     check=True,
                 )
-                symbols = {}
-                for line in subprocess.check_output([nm, str(elf)], text=True).splitlines():
-                    fields = line.split()
-                    if len(fields) == 3:
-                        symbols[fields[2]] = int(fields[0], 16)
+                symbols = switch_cpu.switch_nm_symbols(elf)
                 for original in (True, False):
                     with self.subTest(original=original):
                         results = switch_cpu.switch_run_arm(

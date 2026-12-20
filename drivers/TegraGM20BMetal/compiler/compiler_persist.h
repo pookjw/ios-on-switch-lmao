@@ -62,9 +62,28 @@ public:
         arm(laterDelayNs_);
     }
 
+    void flush()
+    {
+        {
+            std::lock_guard<std::mutex> l(lock_);
+            if (stopped_)
+                return;
+            stopped_ = true;
+            armed_ = false;
+            deadlineNs_ = 0;
+        }
+        dispatch_source_cancel(timer_);
+        dispatch_sync_f(queue_, this, flushSync);
+    }
+
 private:
     static void noop(void *)
     {}
+
+    static void flushSync(void *self)
+    {
+        static_cast<Persister *>(self)->persist_();
+    }
 
     void arm(int64_t delayNs)
     {

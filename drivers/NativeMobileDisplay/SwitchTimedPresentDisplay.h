@@ -36,20 +36,22 @@ void noteUnphasedTaken(const OriginalLegacySwapRequest *request)
 #endif
 }
 
-bool presentNotDue(const OriginalLegacySwapRequest *request)
+bool presentNotDue(const OriginalLegacySwapRequest *request, bool observeOnly = false)
 {
     uint64_t requested = 0;
     memcpy(&requested, reinterpret_cast<const unsigned char *>(request) + swapRequestedPresentation, sizeof(requested));
-    uint64_t horizon = 0;
-    nanoseconds_to_absolutetime(kTimedPresentHorizonNs, &horizon);
+    const uint64_t horizon = switch_abs_from_ns(kTimedPresentHorizonNs);
     const uint64_t lastFrameEnd = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+    const uint64_t phaseBase = lastFrameEnd ? lastFrameEnd + presentationLeadTicks() : 0;
     const uint64_t measuredPeriod = __atomic_load_n(&fePeriodMeasured, __ATOMIC_ACQUIRE);
     const uint64_t nowAbsolute = mach_absolute_time();
     const uint64_t nowContinuous = mach_continuous_time();
     const switch_timed_present::Clock clock = {
-        nowAbsolute, nowContinuous,        lastFrameEnd,    measuredPeriod ? measuredPeriod : vsyncInterval,
+        nowAbsolute, nowContinuous,        phaseBase,       measuredPeriod ? measuredPeriod : vsyncInterval,
         horizon,     submittedAt(request), kPhasedOrdinary, measuredPeriod != 0};
     const auto decision = switch_timed_present::decide(requested, clock);
+    if (observeOnly)
+        return !switch_timed_present::due(decision);
     headHeldForTime = !switch_timed_present::due(decision);
 #if SWITCH_FRAME_TIMELINE
     unphasedRequest = decision == switch_timed_present::Decision::OrdinaryUnphased ? request : nullptr;
@@ -64,11 +66,11 @@ bool presentNotDue(const OriginalLegacySwapRequest *request)
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     if (!timedHoldLogged && decision == switch_timed_present::Decision::Early) {
         timedHoldLogged = true;
-        uint64_t ahead = 0;
-        absolutetime_to_nanoseconds(requested - (clock.nowContinuous - clock.nowAbsolute) - clock.nowAbsolute, &ahead);
+        const uint64_t aheadUs =
+            switch_abs_to_us(requested - (clock.nowContinuous - clock.nowAbsolute) - clock.nowAbsolute);
         IOLog("SwitchDisplay: first swap held for its presentation time, %llu us ahead: it flips at the frame end "
               "before it\n",
-              ahead / 1000);
+              aheadUs);
     }
 #endif
     timedHeldRequest = request;
@@ -83,7 +85,6 @@ bool presentNotDue(const OriginalLegacySwapRequest *request)
 #if SWITCH_FRAME_TIMELINE
 static constexpr unsigned kFrameInfoTimedOids = 4;
 static inline struct sysctl_oid frameInfoTimedOids[kFrameInfoTimedOids] = {};
-static inline bool frameInfoTimedRegistered = false;
 
 static int frameInfoTimedSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
 {
@@ -101,27 +102,16 @@ static int frameInfoTimedSysctl(struct sysctl_oid *, void *, int which, struct s
 
 static void frameInfoTimedRegister()
 {
-    if (frameInfoTimedRegistered)
-        return;
     static const char *const names[kFrameInfoTimedOids] = {"switch_frame_info_shown", "switch_frame_info_unsent",
                                                            "switch_frame_info_early", "switch_frame_info_unphased"};
-    for (unsigned i = 0; i < kFrameInfoTimedOids; ++i) {
-        switch_sysctl_oid(&frameInfoTimedOids[i], &sysctl__kern_children, names[i],
-                          static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), frameInfoTimedSysctl, "I",
-                          "swaps since boot by how their requested presentation went");
-        frameInfoTimedOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&frameInfoTimedOids[i]);
-    }
-    frameInfoTimedRegistered = true;
+    switch_sysctl_register_batch(frameInfoTimedOids, names, static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED),
+                                 frameInfoTimedSysctl, "I",
+                                 "swaps since boot by how their requested presentation went");
 }
 
 static void frameInfoTimedUnregister()
 {
-    if (!frameInfoTimedRegistered)
-        return;
-    for (unsigned i = 0; i < kFrameInfoTimedOids; ++i)
-        sysctl_unregister_oid(&frameInfoTimedOids[i]);
-    frameInfoTimedRegistered = false;
+    switch_sysctl_unregister_batch(frameInfoTimedOids);
 }
 #else
 static void frameInfoTimedRegister()

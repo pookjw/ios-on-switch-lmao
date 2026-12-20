@@ -84,6 +84,7 @@ void eachState(id<MTLDevice> dev, id<MTLLibrary> qc, id<MTLLibrary> own, id<MTLL
         }
         s.library = library;
         s.framework = name;
+        s.libraryPath = path;
         gm20b::CacheKey airKeyed;
         if (framework && name.empty()) {
             const std::string cubic = s.cubic.empty() ? std::string() : s.cubic.key();

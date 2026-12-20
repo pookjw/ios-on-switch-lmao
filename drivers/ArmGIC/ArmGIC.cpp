@@ -67,6 +67,7 @@ constexpr uint8_t kSpiPriority = 0xa0;  // below ArmCpu's timer PPI and IPI SGI 
 // from GICC_IAR; a tie goes to the lowest INTID.
 constexpr uint8_t kPmuPriority = 0x88;     // per-core PMUv3 overflow SPIs: above frames, below timers and IPIs
 constexpr uint8_t kFramePriority = 0x90;   // a late one is a late frame: above all other SPIs
+constexpr uint8_t kInputPriority = 0x94;   // touch GPIO and I2C3: below frames, above generic SPIs
 constexpr uint8_t kSerialPriority = 0xc0;  // high-rate UARTs behind hardware flow control: below all other SPIs
 constexpr uint32_t kPmuIntidFirst = 32 + 144, kPmuIntidLast = 32 + 147;
 // The SPIs a frame waits on: display controller A (frame end, vblank; NativeLegacyDisplay, TegraPanel), the GM20B
@@ -214,6 +215,11 @@ class ArmGIC : public IOInterruptController {
                intid == kGpuNonstallIntid || intid == kHost1xSyncptIntid;
     }
 
+    static bool isPerCoreSpi(uint32_t intid)
+    {
+        return (intid >= kPmuIntidFirst && intid <= kPmuIntidLast) || (intid >= 32 + 176 && intid <= 32 + 179);
+    }
+
     // GICv2 breaks a priority tie by lowest INTID, so with one priority for every SPI the GPU fence lines (189/190)
     // lose CPU0 to any lower-numbered SPI also pending: during A2DP pairing UART-D (122) kept the GPU fence pending
     // for over a second and backboardd's waitFence panicked.
@@ -224,6 +230,9 @@ class ArmGIC : public IOInterruptController {
         if (isFrame(intid))
             return kFramePriority;
         switch (intid) {
+        case 32 + 87:  // GPIO5, Touch/IMU/Vol (TegraGPIO)
+        case 32 + 92:  // I2C3, Touch (SwitchTouch)
+            return kInputPriority;
         case 32 + 37:  // UART-B, Joy-Con (R) rail (SwitchJoyCon)
         case 32 + 46:  // UART-C, Joy-Con (L) rail
         case 32 + 90:  // UART-D, Bluetooth (SwitchBluetooth, BCM4356A3)
@@ -747,12 +756,31 @@ void ArmGIC::resume()
     for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i)
         write32(GICD_ICENABLER + i * 4, 0xffffffffu);
     for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i)
-        write32(GICD_ICPENDR + i * 4, 0xffffffffu);
+        write32(GICD_ICPENDR + i * 4, ~(savedEnable[i] & edge[i]));
     for (uint32_t i = kFirstSpi / 16; i < intids / 16; ++i)
         write32(GICD_ICFGR + i * 4, savedConfig[i]);
-    for (uint32_t i = kFirstSpi / 4; i < intids / 4; ++i) {
+    for (uint32_t i = kFirstSpi / 4; i < intids / 4; ++i)
         write32(GICD_IPRIORITYR + i * 4, savedPriority[i]);
-        write32(GICD_ITARGETSR + i * 4, savedTarget[i]);
+    // Secondaries are still offline here; route shared SPIs to CPU0 until arm_gic_cpu_online() re-steers them.
+    for (uint32_t intid = kFirstSpi; intid < intids; ++intid) {
+        const uint8_t saved = static_cast<uint8_t>((savedTarget[intid / 4] >> ((intid % 4) * 8)) & 0xffu);
+        if (isPerCoreSpi(intid)) {
+            write8(GICD_ITARGETSR + intid, saved);
+            if (programmedTarget[intid] != 0)
+                programmedTarget[intid] = saved;
+            continue;
+        }
+        write8(GICD_ITARGETSR + intid, cpu0Target);
+        if (programmedTarget[intid] == 0)
+            continue;
+        programmedTarget[intid] = cpu0Target;
+        if (steering && (isFrame(intid) || steeredCpu(intid))) {
+            desiredTarget[intid] = 0;
+            setSteerPendingLocked(intid);
+        } else {
+            desiredTarget[intid] = cpu0Target;
+            clearSteerPendingLocked(intid);
+        }
     }
     for (uint32_t bank = 0; lic != nullptr && bank < kLicBanks; ++bank) {
         licWrite(bank, ICTLR_CPU_IEP_CLASS, savedLicClass[bank]);

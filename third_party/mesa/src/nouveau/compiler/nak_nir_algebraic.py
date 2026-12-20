@@ -63,6 +63,14 @@ for f2f16 in ['f2f16', 'f2f16_rtz', 'f2f16_rtne']:
         (('vec2', (f2f16 + '(is_used_once)', 'a@32'), (f2f16 + '(is_used_once)', 'b@32')), (f2f16, ('vec2', a, b)), 'nak->sm >= 86')
     ]
 
+# ios-on-switch-lmao: SM53 defaults fp16 rounding to nearest-even unless RTZ is
+# requested, so undecorated f2f16 matches f2f16_rtne and can feed the SM53 half
+# rules, phi narrowing, and TEXS.F16 folding below.
+algebraic_lowering += [
+    (('f2f16', 'a@32'), ('f2f16_rtne', a),
+     'nak->sm >= 53 && nak->sm < 70 && !' + fp16_round_is_rtz),
+]
+
 # ios-on-switch-lmao: metal2vulkan rounds a float to half precision, on a
 # device without Float16, as fquantize2f16 (which flushes a result below half's
 # smallest normal) and, where that gave zero, the float rounded to a multiple of
@@ -175,6 +183,7 @@ algebraic_lowering += [
     (m2v_half_bits('a@32'), ('u2u32', ('f2f16_rtne', a)), half_denorms_kept),
     (('f2f16_rtne', ('f2f32', 'a@16')), a, half_denorms_kept),
     (('ior', ('u2u32', 'a@16'), ('ishl', ('u2u32', 'b@16'), 16)), ('pack_32_2x16_split', a, b)),
+    (('ior', ('extract_u16', 'a@32', 0), ('ishl', ('extract_u16', a, 1), 16)), a),
 ]
 
 # ios-on-switch-lmao: a half metal2vulkan widens to negate, clamp or select in

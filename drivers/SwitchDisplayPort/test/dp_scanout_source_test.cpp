@@ -4,66 +4,6 @@
 using switch_ios::test::Block;
 using switch_ios::test::SourceText;
 
-namespace {
-std::string stripComments(const std::string &src)
-{
-    std::string out = src;
-
-    enum {
-        kCode,
-        kLine,
-        kBlock,
-        kStr,
-        kChr
-    } st = kCode;
-
-    for (size_t i = 0; i < out.size(); ++i) {
-        const char c = out[i];
-        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
-        switch (st) {
-        case kCode:
-            if (c == '/' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kLine;
-            } else if (c == '/' && next == '*') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kBlock;
-            } else if (c == '"') {
-                st = kStr;
-            } else if (c == '\'') {
-                st = kChr;
-            }
-            break;
-        case kLine:
-            if (c == '\n')
-                st = kCode;
-            else
-                out[i] = ' ';
-            break;
-        case kBlock:
-            if (c == '*' && next == '/') {
-                out[i] = out[i + 1] = ' ';
-                ++i;
-                st = kCode;
-            } else if (c != '\n') {
-                out[i] = ' ';
-            }
-            break;
-        case kStr:
-        case kChr:
-            if (c == '\\')
-                ++i;
-            else if (c == (st == kStr ? '"' : '\'') || c == '\n')
-                st = kCode;
-            break;
-        }
-    }
-    return out;
-}
-}  // namespace
-
 TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuseReuse)
 {
     const auto source = SourceText("../SwitchExternalScanout.cpp");
@@ -200,8 +140,11 @@ TEST(ExternalOwnership, FrontReadLivesUntilReplacementAndGenerationChangesRefuse
     const auto power = Block(lifecycle, "IOReturn SwitchExternalScreen::setPowerState(");
     EXPECT_TRUE(power.has("if (ordinal > 1) return kIOReturnUnsupported;"));
     EXPECT_TRUE(power.has("IOMobileFramebufferLegacy::setPowerState(ordinal, whatDevice)"));
-    EXPECT_TRUE(power.has("self->drainSwapQueue();"));
-    EXPECT_TRUE(power.has("self->kickSwapQueue();"));
+    EXPECT_FALSE(power.has("runAction"));
+    EXPECT_TRUE(power.has("powerSource->interruptOccurred("));
+    const auto powerFired = Block(lifecycle, "void SwitchExternalScreen::powerFired(");
+    EXPECT_TRUE(powerFired.before("self->quiesceFence();", "self->drainSwapQueue();"));
+    EXPECT_TRUE(powerFired.has("self->kickSwapQueue();"));
 
     const auto publish = Block(lifecycle, "bool SwitchExternalScreen::publish(");
     EXPECT_TRUE(publish.before("setProperty(\"IOMFBHotplugKeysChangedKey\", kOSBooleanTrue);",
@@ -320,15 +263,24 @@ TEST(ExternalOwnership, OneFenceOverEveryWindow)
 
 TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
 {
-    const auto source = stripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto source = switch_ios::test::StripComments(SourceText("../SwitchDisplayPort.cpp"));
     const auto apply = Block(source, "void applyAltMode(thread_call_param_t, thread_call_param_t)");
     EXPECT_TRUE(apply.startsWith("if (stopped()) return;"));
+    EXPECT_TRUE(apply.before("__atomic_store_n(&gApplyStarting, true, __ATOMIC_SEQ_CST);",
+                             "const bool started = !stopped() && switch_displayport_start() == 0;"));
+    EXPECT_TRUE(apply.before("const bool started = !stopped() && switch_displayport_start() == 0;",
+                             "__atomic_store_n(&gApplyStarting, false, __ATOMIC_SEQ_CST);"));
     EXPECT_TRUE(apply.has("SwitchDisplayPort *service = retainService();"));
     EXPECT_TRUE(apply.has("service->release();"));
     EXPECT_TRUE(apply.between("runAction(", "setAltLanes(")
                     .startsWith("[](OSObject *owner, void *, void *, void *, "
                                 "void *) -> IOReturn { if (stopped()) return "
                                 "kIOReturnSuccess;"));
+    const auto cancel = Block(source, "void cancelApply()");
+    EXPECT_TRUE(cancel.has("if (!thread_call_cancel(apply) && !__atomic_load_n(&gApplyStarting, __ATOMIC_SEQ_CST))"));
+    EXPECT_TRUE(cancel.has("thread_call_cancel_wait(apply);"));
+    const auto altMode = Block(source, "extern \"C\" void switch_displayport_alt_mode(");
+    EXPECT_TRUE(altMode.has("if (!stopped()) thread_call_enter(apply);"));
     EXPECT_TRUE(Block(source, "bool stopped()")
                     .has("return __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST) || __atomic_load_n(&gSuspended, "
                          "__ATOMIC_SEQ_CST);"));
@@ -340,28 +292,60 @@ TEST(DisplayPortSleep, NoAttachIntoSc7OrHaltAndTheWakeAppliesThePublishedLanes)
     EXPECT_TRUE(sleeping.before("if (!a->entering && __atomic_load_n(&gShuttingDown, __ATOMIC_SEQ_CST)) return "
                                 "kIOReturnSuccess;",
                                 "->beginSleep(a->entering);"));
-    EXPECT_TRUE(sleeping.has("service->waitForOff(kSleepWaitMs);"));
+    EXPECT_TRUE(sleeping.before("if (arg.needWait) service->waitForOff(kSleepWaitMs);", "self->forcePowerOff();"));
     EXPECT_TRUE(sleeping.has("service->release();"));
     EXPECT_TRUE(Block(source, "thread_call_t ensureApplyCall()").has("THREAD_CALL_OPTIONS_ONCE);"));
     EXPECT_TRUE(Block(source, "thread_call_t ensureApplyCall()").has("__atomic_compare_exchange_n(&gApply,"));
 
     const auto suspend = Block(source, "extern \"C\" void switch_displayport_suspend(void)");
     EXPECT_TRUE(suspend.startsWith("if (!__atomic_exchange_n(&gSuspended, true, __ATOMIC_SEQ_CST) && publishedLanes()) "
-                                   "switch_thermal_dock_changed(); setSleeping(true);"));
+                                   "switch_thermal_dock_changed(); cancelApply(); setSleeping(true);"));
     const auto resume = Block(source, "extern \"C\" void switch_displayport_resume(void)");
     EXPECT_TRUE(resume.startsWith("const bool wasSuspended = __atomic_exchange_n(&gSuspended, false, "
                                   "__ATOMIC_SEQ_CST); setSleeping(false);"));
     EXPECT_TRUE(resume.has("if (wasSuspended) switch_thermal_dock_changed();"));
     EXPECT_TRUE(resume.endsWith("thread_call_enter(apply);"));
     const auto shutdown = Block(source, "extern \"C\" void switch_displayport_shutdown(void)");
-    EXPECT_TRUE(shutdown.before("__atomic_store_n(&gShuttingDown, true, __ATOMIC_SEQ_CST);",
-                                "thread_call_cancel_wait(apply);"));
-    EXPECT_TRUE(shutdown.before("thread_call_cancel_wait(apply);", "setSleeping(true);"));
+    EXPECT_TRUE(shutdown.before("__atomic_store_n(&gShuttingDown, true, __ATOMIC_SEQ_CST);", "cancelApply();"));
+    EXPECT_TRUE(shutdown.before("cancelApply();", "setSleeping(true);"));
+}
+
+TEST(DisplayPortSleep, CecReleaseForcePowerOffAndFenceQuiesce)
+{
+    const auto cec = switch_ios::test::StripComments(SourceText("../SwitchDPCEC.cpp"));
+    const auto release = Block(cec, "void SwitchDisplayPort::beginCecRelease()");
+    EXPECT_TRUE(release.has("probePending = modePending = trainNextPending = irqPending = false;"));
+    EXPECT_TRUE(release.has("wakeModeWaiters(true);"));
+
+    const auto service = switch_ios::test::StripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto force = Block(service, "void SwitchDisplayPort::forcePowerOff()");
+    EXPECT_FALSE(force.has("if (stage == Stage::Off && !ldo8InFlight) return;"));
+    EXPECT_TRUE(force.has("switch_displayport_audio_sink(nullptr, 0, false);"));
+    EXPECT_TRUE(force.has("dcb.shutdownAsync();"));
+    EXPECT_TRUE(force.has("sor.powerDownHardware();"));
+    EXPECT_TRUE(force.has("sor.disableLdo8();"));
+    EXPECT_TRUE(force.has("screen->quiesceFence();"));
+    EXPECT_TRUE(force.has("aux.powerDown();"));
+
+    const auto dpaux = switch_ios::test::StripComments(SourceText("../TegraDpaux1.cpp"));
+    const auto auxDown = Block(dpaux, "void TegraDpaux1::powerDown()");
+    EXPECT_TRUE(auxDown.has("switch_car_clock_disable(kClockSorSafe);"));
+    EXPECT_TRUE(auxDown.has("switch_car_write(PLLDP_BASE, (pllDp & ~kPllEnable) | kPllIddq);"));
+    EXPECT_TRUE(auxDown.has("switch_pmc_partition_off(kPartitionSor)"));
+
+    const auto screen = switch_ios::test::StripComments(SourceText("../SwitchExternalScreen.cpp"));
+    const auto quiesce = Block(screen, "void SwitchExternalScreen::quiesceFence()");
+    EXPECT_TRUE(quiesce.has("thread_call_cancel_wait(fenceCall)"));
+    EXPECT_TRUE(quiesce.has("staleExternalFences = externalFences;"));
+    EXPECT_TRUE(quiesce.has("gpuPending = false;"));
+    EXPECT_TRUE(quiesce.has("retire(pending, false);"));
+    EXPECT_TRUE(Block(screen, "void SwitchExternalScreen::releaseEventSources()")
+                    .before("powerSource->disable();", "loop->removeEventSource(powerSource);"));
 }
 
 TEST(DisplayPortAudit, RetainedCallbacksClearedSingletonAndRaceFreeIrqAndTeardown)
 {
-    const auto service = stripComments(SourceText("../SwitchDisplayPort.cpp"));
+    const auto service = switch_ios::test::StripComments(SourceText("../SwitchDisplayPort.cpp"));
     const auto header = SourceText("../SwitchDisplayPortService.h");
     const auto present = SourceText("../SwitchExternalPresent.cpp");
     const auto screen = SourceText("../SwitchExternalScreen.cpp");

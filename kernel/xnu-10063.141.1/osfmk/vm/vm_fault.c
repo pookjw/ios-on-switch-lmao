@@ -103,6 +103,9 @@
 #include <vm/vm_purgeable_internal.h>   /* Needed by some vm_page.h macros */
 #include <vm/vm_shared_region.h>
 #include <switch/prefetch_vm.h>
+#if (DEVELOPMENT || DEBUG) && CONFIG_PHANTOM_CACHE
+#include <vm/vm_phantom_cache.h>
+#endif
 #include <switch/tiled_fault.h>
 #include <switch/pmap_hint.h>
 
@@ -1821,6 +1824,12 @@ vm_fault_page(
 				return VM_FAULT_MEMORY_ERROR;
 			}
 
+#if SWITCH_RESIDENT_COUNTS && CONFIG_PHANTOM_CACHE
+			if (pager->mo_pager_ops == &vnode_pager_ops && switch_vm_resident_thread()) {
+				switch_vm_resident_count_pagein(switch_vm_phantom_evicted(object, vm_object_trunc_page(offset)));
+			}
+#endif
+
 			/*
 			 * We have an absent page in place for the faulting offset,
 			 * so we can release the object lock.
@@ -1843,8 +1852,8 @@ vm_fault_page(
 			bool contig64_active = false;
 			bool contig64_boost_cluster = false;
 			vm_size_t contig64_orig_cluster_size = 0;
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-			if (object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+			if (PAGE_SHIFT == 14 && object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
 				contig64_active = true;
 				uint64_t block_off = 0;
 				if (switch_vm_contig_block_start(vm_object_trunc_page(offset), object->vo_contig_phase,
@@ -3420,6 +3429,7 @@ MACRO_END
 			}
 		}
 	}
+	SWITCH_VM_PAGE_HOT_FAULT(m, page_queues_locked);
 	/* we're done with the page queues lock, if we ever took it */
 	__VM_PAGE_UNLOCK_QUEUES_IF_NEEDED();
 }
@@ -4019,9 +4029,14 @@ vm_fault_enter(
 		}
 
 
-		kr = vm_fault_pmap_enter_with_object_lock(object, pmap, vaddr,
-		    fault_page_size, fault_phys_offset, m,
-		    &prot, caller_prot, fault_type, wired, pmap_options, need_retry, object_lock_type);
+		if (__improbable(change_wiring && pmap != PMAP_NULL && pmap != kernel_pmap &&
+		    switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m)))) {
+			*need_retry = FALSE;
+		} else {
+			kr = vm_fault_pmap_enter_with_object_lock(object, pmap, vaddr,
+			    fault_page_size, fault_phys_offset, m,
+			    &prot, caller_prot, fault_type, wired, pmap_options, need_retry, object_lock_type);
+		}
 	}
 
 	return kr;
@@ -5044,7 +5059,7 @@ FastPmapEnter:
 				}
 				assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p object=%p", m, m_object, object);
 				assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
-				if (__improbable(!caller_pmap && !wired && !change_wiring &&
+				if (__improbable(!caller_pmap && !change_wiring &&
 				    wire_tag == VM_KERN_MEMORY_NONE && physpage_p == NULL &&
 				    map != kernel_map && original_map != kernel_map &&
 				    m->vmp_hashed && !m->vmp_busy &&
@@ -6420,7 +6435,7 @@ handle_copy_delay:
 		}
 		assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p", m, m_object);
 		assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
-		if (__improbable(!caller_pmap && !wired && !change_wiring &&
+		if (__improbable(!caller_pmap && !change_wiring &&
 		    wire_tag == VM_KERN_MEMORY_NONE && physpage_p == NULL &&
 		    map != kernel_map && original_map != kernel_map &&
 		    VM_PAGE_GET_PHYS_PAGE(m) != switch_tiled_checked_pn &&
@@ -7212,6 +7227,10 @@ vm_fault_wire_fast(
 		 */
 		kr = KERN_SUCCESS;
 		goto done;
+	}
+	if (__improbable(pmap != PMAP_NULL && pmap != kernel_pmap &&
+	    switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m)))) {
+		GIVE_UP;
 	}
 
 	/*
@@ -8567,6 +8586,7 @@ vmtc_revalidate_lookup(
 	vm_map_t               real_map = NULL;
 	vm_prot_t              prot;
 	vm_object_t            shadow;
+	unsigned int           restarts = 0;
 
 	/*
 	 * Find the object/offset for the given location/map.
@@ -8602,6 +8622,10 @@ restart:
 		if (page != NULL) {
 			/* restart the lookup */
 			if (page->vmp_restart) {
+				if (++restarts > 32) {
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				vm_object_unlock(object);
 				goto restart;
 			}
@@ -8610,7 +8634,12 @@ restart:
 			 * If this page is busy, we need to wait for it.
 			 */
 			if (page->vmp_busy) {
-				PAGE_SLEEP(object, page, TRUE);
+				/* Aborted threads (e.g. SIGKILL in proc_prepareexit) return THREAD_INTERRUPTED without sleeping. */
+				wait_result_t wait_result = PAGE_SLEEP(object, page, TRUE);
+				if (wait_result != THREAD_AWAKENED || ++restarts > 32) {
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				vm_object_unlock(object);
 				goto restart;
 			}

@@ -1,20 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "tx_timing.h"
+#include "test_support.h"
 
 volatile uint32_t switch_timing_test_results[27];
 static uint8_t switch_frame[112], switch_before[112];
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
-static void switch_store32(uint8_t *bytes, uint32_t value)
-{
-    for (unsigned index = 0; index < 4; ++index)
-        bytes[index] = value >> (index * 8);
-}
+#define switch_store32 switch_a3_wr32
 
 struct switch_timing_case {
     unsigned build_tu, submit_us, expiry_us;

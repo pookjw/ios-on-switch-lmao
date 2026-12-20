@@ -15,13 +15,20 @@ struct DcIntMaskState {
     uint32_t intMask;
 };
 
+static constexpr uint32_t kVPulse3Int = 1u << 4;
 static inline DcIntMaskState intMaskState = {};
 static inline bool frameEndUnmasked = false;
+static inline bool vpulse3Armed = false;
 static inline uint64_t fePeriodMeasured = 0;
 static inline switch_timed_present::PeriodEstimator fePeriodEstimator = {};
 static inline uint32_t intMaskTakes = 0;  // debug kernels: intMaskLock's takes (counted under it), for the stats line
 static inline uint32_t vblankSeq = 0;     // seqlock (odd while vblankFilter writes vblankTime/vblankContinuous)
 static inline uint32_t feDropGen = 0, feSeenDropGen = 0;
+
+static uint32_t vpulse3Mask()
+{
+    return __atomic_load_n(&vpulse3Armed, __ATOMIC_ACQUIRE) ? kVPulse3Int : 0u;
+}
 
 void noteIntMaskLock()
 {
@@ -90,12 +97,14 @@ void unmaskFrameEnd()
     noteIntMaskLock();
     if (intMaskState.intMaskLive && intMaskState.hwClocked && !intMaskState.hwSuspended &&
         !intMaskState.scanoutStopped) {
-        if (!(dc[kDcIntMask] & kFrameEndInt)) {
-            dc[kDcIntStatus] = kFrameEndInt;
-            const uint32_t mask = dc[kDcIntMask] | kFrameEndInt;
+        const uint32_t want = kFrameEndInt | vpulse3Mask();
+        const uint32_t cur = dc[kDcIntMask];
+        if ((cur & want) != want) {
+            dc[kDcIntStatus] = want & ~cur;
+            const uint32_t mask = cur | want;
             dc[kDcIntMask] = mask;
             intMaskState.intMask = mask;
-            woke = true;
+            woke = !(cur & kFrameEndInt);
         }
         __atomic_store_n(&frameEndUnmasked, true, __ATOMIC_RELEASE);
     }
@@ -118,12 +127,13 @@ void maskIdleFrameEnd()
     const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(intMaskLock);
     noteIntMaskLock();
     if (!__atomic_load_n(&gFrameEndHolds, __ATOMIC_ACQUIRE)) {
+        const uint32_t clear = kFrameEndInt | vpulse3Mask();
         if (intMaskState.intMaskLive && intMaskState.hwClocked && !intMaskState.hwSuspended) {
-            const uint32_t mask = dc[kDcIntMask] & ~kFrameEndInt;
+            const uint32_t mask = dc[kDcIntMask] & ~clear;
             dc[kDcIntMask] = mask;
             intMaskState.intMask = mask;
         } else {
-            intMaskState.intMask &= ~kFrameEndInt;
+            intMaskState.intMask &= ~clear;
         }
         __atomic_store_n(&frameEndUnmasked, false, __ATOMIC_RELEASE);
     }
@@ -201,7 +211,7 @@ void readVblankTimes(uint64_t &absTime, uint64_t &contTime) const
 template <class Self> static bool vblankFilter(OSObject *owner, IOFilterInterruptEventSource *source)
 {
     Self self = static_cast<Self>(owner);
-    const uint32_t status = self->dc[kDcIntStatus] & (kVblankInt | kFrameEndInt);
+    const uint32_t status = self->dc[kDcIntStatus] & (kVblankInt | kFrameEndInt | vpulse3Mask());
     if (!status)
         return false;
     self->dc[kDcIntStatus] = status;
@@ -262,6 +272,8 @@ template <class Self> static bool vblankFilter(OSObject *owner, IOFilterInterrup
         bump(self->vblankTaken, 1u);
     if (status & kFrameEndInt)
         bump(self->feTaken, 1u);
+    if (status & kVPulse3Int)
+        bump(self->vpulse3Taken, 1u);
     source->signalInterrupt();
     return false;
 }
@@ -274,8 +286,8 @@ template <typename Count, typename By> static void bump(Count &count, By by)
 }
 
 // What the filter took per cause, and what the gate has handled of it (the gate's own words, read by the console).
-static inline uint32_t feTaken = 0, vblankTaken = 0;
-static inline uint32_t feHandled = 0, vblankHandled = 0;
+static inline uint32_t feTaken = 0, vblankTaken = 0, vpulse3Taken = 0;
+static inline uint32_t feHandled = 0, vblankHandled = 0, vpulse3Handled = 0;
 
 static uint32_t newSince(const uint32_t &taken, uint32_t &handled, uint32_t &folded)
 {
@@ -303,6 +315,8 @@ uint32_t takeFrameEndStatus()
         if (stats)
             stFeFolded += folded;
     }
+    if (newSince(vpulse3Taken, vpulse3Handled, folded))
+        status |= kVPulse3Int;
     return status;
 }
 
@@ -313,7 +327,8 @@ bool frameEndPending(uint32_t bits) const
         return __atomic_load_n(&taken, __ATOMIC_ACQUIRE) != __atomic_load_n(&handled, __ATOMIC_RELAXED);
     };
     return ((bits & kFrameEndInt) && pending(feTaken, feHandled)) ||
-           ((bits & kVblankInt) && pending(vblankTaken, vblankHandled));
+           ((bits & kVblankInt) && pending(vblankTaken, vblankHandled)) ||
+           ((bits & kVPulse3Int) && pending(vpulse3Taken, vpulse3Handled));
 }
 
 // Under the gate: what the filter took of these causes so far is stale (latched while masked, or before a stop).
@@ -327,4 +342,6 @@ void dropFrameEndStatus(uint32_t bits)
     }
     if (bits & kVblankInt)
         (void)newSince(vblankTaken, vblankHandled, folded);
+    if (bits & kVPulse3Int)
+        (void)newSince(vpulse3Taken, vpulse3Handled, folded);
 }

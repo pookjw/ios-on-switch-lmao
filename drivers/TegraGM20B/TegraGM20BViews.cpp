@@ -33,10 +33,22 @@ int drain(tgm_coh *c, tgm_tiled &t);
 constexpr uint32_t kLock = 2, kLockReadOnly = 0x1, kLockAvoidSync = 0x2, kProtWrite = 0x2;
 constexpr uint32_t kUntileMovesPerSec = 2;
 uint32_t gUnlockedWrites;
+uint32_t gScratchMarked;
 #if TGM_STATS
 constexpr uint32_t kBusyLocks =
 	4;  // debug: more locks than this in a second name the surface (a CPU producer)
 #endif
+
+void markScratch(tgm_tiled &t)
+{
+	if (t.scratchMarked || !t.scratch)
+		return;
+	tgm_relayout_pages rows;
+	tgm_scratch_pages(t.scratch, &rows);
+	__atomic_store_n(&t.scratchMarked, 1, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&gScratchMarked, 1u, __ATOMIC_ACQ_REL);
+	tgm_tiled_mark_pages(rows.pas, rows.npages);
+}
 
 void unmarkScratch(tgm_tiled &t)
 {
@@ -46,6 +58,7 @@ void unmarkScratch(tgm_tiled &t)
 	tgm_scratch_pages(t.scratch, &rows);
 	tgm_tiled_unmark_pages(rows.pas, rows.npages);
 	__atomic_store_n(&t.scratchMarked, 0, __ATOMIC_RELEASE);
+	__atomic_sub_fetch(&gScratchMarked, 1u, __ATOMIC_ACQ_REL);
 }
 
 void markUnlockedWrite(tgm_tiled &t)
@@ -665,6 +678,21 @@ void flushUnlockedWrite(tgm_coh *c)
 }
 }  // namespace
 
+extern "C" int tgm_views_job_writes_needed(struct tgm_coh *const *written, uint32_t count)
+{
+	if (__builtin_expect(__atomic_load_n(&gUnlockedWrites, __ATOMIC_ACQUIRE) != 0u, 0))
+		return 1;
+	for (uint32_t i = 0; i < count; ++i) {
+		const tgm_tiled *seen =
+			written[i] ? __atomic_load_n(tgm_coh_tiled(written[i]), __ATOMIC_ACQUIRE)
+				   : nullptr;
+		if (seen && (__atomic_load_n(&seen->locks, __ATOMIC_ACQUIRE) ||
+			     __atomic_load_n(&seen->unlockedViews, __ATOMIC_ACQUIRE)))
+			return 1;
+	}
+	return 0;
+}
+
 extern "C" void tgm_views_job_writes(struct tgm_coh *const *written, uint32_t count)
 {
 	if (__builtin_expect(__atomic_load_n(&gUnlockedWrites, __ATOMIC_ACQUIRE) != 0u, 0))
@@ -756,16 +784,7 @@ extern "C" int tegra_gm20b_tiled_cpu_fault(void *task, uint64_t vaddr, uint64_t 
 						if (prot & kProtWrite) {
 							markUnlockedWrite(*t);
 						} else if (!t->wrote) {
-							if (!t->scratchMarked) {
-								tgm_relayout_pages rows;
-								tgm_scratch_pages(t->scratch,
-										  &rows);
-								tgm_tiled_mark_pages(rows.pas,
-										     rows.npages);
-								__atomic_store_n(&t->scratchMarked,
-										 1,
-										 __ATOMIC_RELEASE);
-							}
+							markScratch(*t);
 							tgm_cpu_view_protect_ro(&t->views[i].view);
 							result = 2;
 						}
@@ -786,7 +805,8 @@ extern "C" int tegra_gm20b_tiled_cpu_fault(void *task, uint64_t vaddr, uint64_t 
 		tgm_coherency_put(c);
 		return result;
 	}
-	if (!(prot & kProtWrite))
+	if (!(prot & kProtWrite) ||
+	    __builtin_expect(__atomic_load_n(&gScratchMarked, __ATOMIC_ACQUIRE) == 0u, 1))
 		return 0;
 	c = tgm_coh_find_tiled_scratch_pa(pa);
 	if (!c)

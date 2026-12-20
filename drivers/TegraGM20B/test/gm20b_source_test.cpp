@@ -254,6 +254,17 @@ TEST(GM20BPoolPolicySource, SmmuCompressibleLimitsStayBounded)
 {
 	EXPECT_TRUE(clientCode().has("constexpr tgm_pool::SmmuCompLimits kSmmuCompLimits = {256ULL "
 				     "<< 20, 96ULL << 20, 64ULL << 20};"));
+	const CodeText alloc = Block(client(), "IOReturn AGXDeviceUserClient::boAlloc(");
+	const CodeText chunks = alloc.between("if (!ret && compressible) {",
+					      "if (!ret && (in->flags & TegraGM20BBoCoherent)) {");
+	EXPECT_TRUE(chunks.has("spareTake(in->bytes, SWITCH_GPU_SPARE_CACHED, charge.critical)"))
+		<< "SMMU compressible fallback must draw from cached spares before CPU zero-fill";
+	EXPECT_TRUE(alloc.has("switch_gpu_pin_cached(bo->pas, bo->backing_pages, bo->npages, "
+			      "smmuBuf, SWITCH_GPU_SPARE_CACHED, smmuMap)"))
+		<< "SMMU compressible buffers recycle through the cached spare pool";
+	const CodeText submit = Block(client(), "IOReturn AGXDeviceUserClient::runJob(");
+	EXPECT_TRUE(submit.has("__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE)"))
+		<< "SubmitJob exit only wakes retirement when a retired binding waits on this slot";
 }
 
 TEST(GM20BPoolScrubSource, NoCpuClearOfTheReservedPool)
@@ -567,9 +578,10 @@ TEST(GM20BPresentSource, ReadbackRidesTheFramesPresent)
 
 	const CodeText scanout = Block(client(), "extern \"C\" int tegra_gm20b_scanout_copy(");
 	EXPECT_TRUE(scanout.before("#if TGM_DEBUG_PROBES tgm_present_read reads",
-				   "#else gPresentSnapshot.done = presentDone; ret = watch ? "
-				   "presentWatched() : 1; if (ret "
-				   "== 1) ret = tgm_present_copy_dependencies("));
+				   "#else gPresentSnapshot.done = presentDone; if (cdeNeeded) { "
+				   "ret = switch_gpu_cde_present("));
+	EXPECT_TRUE(scanout.before("ret = watch ? presentWatched() : 1;",
+				   "if (ret == 1) ret = tgm_present_copy_dependencies("));
 	EXPECT_TRUE(scanout.has("nreads ? tgm_readback_done : presentDone"));
 	EXPECT_TRUE(scanout.has("if (ret && nreads) tgm_readback_refused();"));
 
@@ -592,8 +604,9 @@ TEST(GM20BPresentSource, LiveReadbackRereadsTheFrameShownBefore)
 				"int armed = TegraGM20BReadbackArmed;"));
 	EXPECT_TRUE(take.before("gShown.sequence = copy->sequence;",
 				"int armed = TegraGM20BReadbackArmed;"));
-	EXPECT_TRUE(take.has("gShown.read = direct ? tgm_present_read{source,"));
-	EXPECT_TRUE(take.has(": tgm_present_read{target,"));
+	EXPECT_TRUE(take.has("const tgm_present_read sourceRead = {source,"));
+	EXPECT_TRUE(take.has("const tgm_present_read targetRead = {target,"));
+	EXPECT_TRUE(take.has("gShown.read = direct ? sourceRead : targetRead;"));
 	EXPECT_TRUE(take.before("reads[1] = before.read;", "reads[1].dst_va = bufferVa(1);"));
 	EXPECT_TRUE(take.has("r.live && before.read.src_va && before.read.width == copy->width"));
 	const CodeText call = Block(readback, "IOReturn tgm_readback_call(");
@@ -727,7 +740,9 @@ TEST(GM20BKillSource, AKilledChannelLeavesItsConnectionWorking)
 	EXPECT_TRUE(
 		killed.before("switch_gpu_timeline_failed(", "__atomic_store_n(chan->fence_cpu"));
 	const CodeText freed = Block(gpu(), "static void chan_free(struct tgm_chan *chan)");
-	EXPECT_TRUE(freed.before("nvif_event_dtor(&chan->kill)", "switch_gpu_timeline_close("));
+	EXPECT_TRUE(freed.before("chan_release_hw(chan);", "switch_gpu_timeline_close("));
+	EXPECT_TRUE(Block(gpu(), "static void chan_release_hw(struct tgm_chan *chan)")
+			    .has("nvif_event_dtor(&chan->kill)"));
 	EXPECT_TRUE(Block(client(), "bool AGXDeviceUserClient::bindingIdle(")
 			    .has("!tgm_chan_error(chans_[slot])"));
 }
@@ -742,7 +757,11 @@ TEST(GM20BKillSource, KillPublishesTimelineFailureBeforeChannelError)
 	EXPECT_TRUE(killed.before("switch_gpu_timeline_failed(", "switch_gpu_live_dir_error("));
 	EXPECT_TRUE(Block(gpu(), "int tgm_writer_done(")
 			    .has("switch_gpu_live_dir_find(&tgm_live_dir, uid, &info)"));
-	EXPECT_TRUE(Block(gpu(), "int tgm_writer_done(").has("if (info.error) return 1;"));
+	EXPECT_TRUE(
+		Block(gpu(), "int tgm_writer_done(").has("switch_gpu_live_dir_info_done(&info,"));
+	EXPECT_TRUE(Block(SourceText("../SwitchGpuLiveDir.h"),
+			  "static inline int switch_gpu_live_dir_info_done(")
+			    .has("if (info->error) return 1;"));
 	EXPECT_FALSE(Block(gpu(), "int tgm_writer_done(").has("tgm_live_lock"));
 	EXPECT_TRUE(Block(gpu(), "static void chan_abandon(")
 			    .has("__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE)"));
@@ -968,8 +987,9 @@ TEST(GM20BVisibilitySource, AJobWritingCreatorMemoryIsExternal)
 {
 	const CodeText imported = Block(client(), "IOReturn AGXDeviceUserClient::boImport(");
 	EXPECT_TRUE(imported.before(
-		"bo->surface = switch_gpu_surface_hold(",
+		"bo->surface = switch_gpu_surface_hold_existing(",
 		"bo->unlockedReads = switch_gpu_surface_client_memory(bo->surface) != 0;"));
+	EXPECT_TRUE(imported.has("if (!in->surface_id) tgm_coherency_rows_at(bo->pas[0]);"));
 	const CodeText job = Block(client(), "IOReturn AGXDeviceUserClient::runJobUses(");
 	EXPECT_TRUE(job.before("if (access & TegraGM20BSurfaceWrite) {",
 			       "unlockedWrites |= bo->unlockedReads;"));
@@ -995,25 +1015,29 @@ TEST(GM20BVisibilitySource, AJobWritingAScannedBackingIsExternal)
 			.has("__atomic_load_n(&backing->scanout_holds, __ATOMIC_ACQUIRE) != 0"));
 }
 
-// Only a connection's maps skip the CPU's L2 and TLB maintenance; every removal keeps it (TegraGM20BTlb.h).
-TEST(GM20BTlbSource, MapsOrderedOnTheGpuRemovalsSynchronous)
+// Claimed spaces order both maps and unmaps on the GPU; freed page tables are quarantined until a GPU PDB_ALL TLB flush.
+TEST(GM20BTlbSource, MapsAndClaimedUnmapsOrderedOnTheGpuWithPtQuarantine)
 {
 	EXPECT_TRUE(clientCode().has("switch_gpu_vm_map_volatile(vm_, op.va"));
 	EXPECT_EQ(clientCode().count("tgm_vm_map("), 0u);
-	EXPECT_EQ(gpuCode().count("nvxnu_gpu_ordered_begin();"), 3u);
+	EXPECT_EQ(gpuCode().count("nvxnu_gpu_ordered_begin();"), 5u);
 	const CodeText map = Block(gpu(), "int tgm_vm_map_raw(");
-	EXPECT_TRUE(map.before("nvxnu_gpu_ordered_end(ordered_scope);", "nvif_vmm_raw_put("));
+	EXPECT_TRUE(map.before("nvif_vmm_raw_put(", "nvxnu_gpu_ordered_end(ordered_scope);"));
 	const CodeText mixed = Block(gpu(), "int switch_gpu_vm_map_volatile(");
-	EXPECT_TRUE(mixed.before("nvxnu_gpu_ordered_end(ordered_scope);", "nvif_vmm_raw_unmap("));
+	EXPECT_TRUE(mixed.before("nvif_vmm_raw_unmap(", "nvxnu_gpu_ordered_end(ordered_scope);"));
 	EXPECT_TRUE(mixed.has("entry->va, entry->bytes, entry->shift"));
 	const CodeText unmap = Block(gpu(), "void switch_gpu_vm_unmap(");
-	EXPECT_FALSE(unmap.has("gpu_ordered"));
+	EXPECT_TRUE(unmap.has("nvxnu_gpu_ordered_begin();"));
+	EXPECT_TRUE(unmap.has("tgm_tlb_unmapped(&vm->tlb);"));
 	EXPECT_TRUE(unmap.has("entry->va, entry->bytes, entry->shift"));
 	EXPECT_TRUE(Block(gpu(), "void tgm_vm_del(").has("mmu_invalidate_pdb(pd_addr);"));
-	// a cut changes no PTE; what it leaves pending is installed GPU-ordered, its failures put outside that scope
 	EXPECT_FALSE(Block(gpu(), "int switch_gpu_vm_split(").has("nvif_vmm_raw"));
 	const CodeText install = Block(gpu(), "int switch_gpu_vm_install(");
-	EXPECT_TRUE(install.before("nvxnu_gpu_ordered_end(ordered_scope);", "nvif_vmm_raw_put("));
+	EXPECT_TRUE(install.before("nvif_vmm_raw_put(", "nvxnu_gpu_ordered_end(ordered_scope);"));
+	const CodeText ptcPut = Block(SourceText("../nouveau/nvkm/subdev/mmu/base.c"),
+				      "nvkm_mmu_ptc_put(struct nvkm_mmu *mmu");
+	EXPECT_TRUE(ptcPut.has("nvxnu_gpu_ordered()"));
+	EXPECT_TRUE(ptcPut.has("mmu->quarantine.pending"));
 }
 
 // Rail-gating (TegraGM20BRail.h): every other tgm_gpu.lock taker goes through tgm_gpu_lock(), which wakes a rail-gated GPU in
@@ -1021,9 +1045,9 @@ TEST(GM20BTlbSource, MapsOrderedOnTheGpuRemovalsSynchronous)
 // GPU up never has its close undone (gm20b_rail_test's model).
 TEST(GM20BRailSource, GpuLockWakesARailGatedGpu)
 {
-	EXPECT_EQ(gpuCode().count("mutex_lock(&tgm_gpu.lock);"), 7u)
+	EXPECT_EQ(gpuCode().count("mutex_lock(&tgm_gpu.lock);"), 8u)
 		<< "gpu_lock, tgm_timestamp_ns, tgm_zbc_release_owner, tgm_sleep, tgm_rail_down, "
-		   "tgm_rail_up, tgm_rail_sc7_hold";
+		   "tgm_rail_up, tgm_rail_sc7_hold, tegra_gm20b_shutdown";
 	EXPECT_TRUE(Block(gpu(), "noinline void tgm_gpu_lock(void)")
 			    .has("if (unlikely(tgm_gpu.railed)) "
 				 "tgm_rail_up_locked(__builtin_return_address(0));"));
@@ -1108,12 +1132,24 @@ TEST(GM20BSleepSource, SleepAndWakeOrder)
 	// the boot's order: the GPCPLL relock (tgm_clk_raise) before ACR, the PMU and GR (tgm_m2_device_init); interrupts on before
 	// nvkm's first init that may wait for one
 	const CodeText wake = Block(gpu(), "void tgm_wake(void)").after("case TGM_SLEEP_FULL:");
-	EXPECT_TRUE(wake.before("wake_power_up();", "wake_m1();"));
-	EXPECT_TRUE(wake.before("wake_m1();", "wake_clock();"));
-	EXPECT_TRUE(wake.before("wake_clock();", "wake_device();"));
-	EXPECT_TRUE(wake.before("wake_device();", "wake_nvkm();"));
-	EXPECT_TRUE(wake.before("wake_nvkm();", "wake_fence();"));
+	EXPECT_TRUE(
+		wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_POWER);", "wake_power_up();"));
+	EXPECT_TRUE(wake.before("wake_power_up();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_M1);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_M1);", "wake_m1();"));
+	EXPECT_TRUE(wake.before("wake_m1();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_CLOCK);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_CLOCK);", "wake_clock();"));
+	EXPECT_TRUE(
+		wake.before("wake_clock();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_DEVICE);"));
+	EXPECT_TRUE(
+		wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_DEVICE);", "wake_device();"));
+	EXPECT_TRUE(wake.before("wake_device();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_NVKM);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_NVKM);", "wake_nvkm();"));
+	EXPECT_TRUE(wake.before("wake_nvkm();", "switch_sleep_mark(SWITCH_STEP_GPU_WAKE_FENCE);"));
+	EXPECT_TRUE(wake.before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_FENCE);", "wake_fence();"));
 	EXPECT_TRUE(wake.before("wake_fence();", "wake_open();"));
+	EXPECT_TRUE(Block(gpu(), "static void wake_open(void)")
+			    .before("switch_sleep_mark(SWITCH_STEP_GPU_WAKE_OPEN);",
+				    "wake_open_locked();"));
 	EXPECT_TRUE(Block(gpu(), "static void wake_power_up(void)")
 			    .before("tegra_gm20b_rail_ungate(", "nvxnu_irq_resume();"));
 	EXPECT_TRUE(
@@ -1206,7 +1242,13 @@ TEST(GM20BAcquireSource, EveryChannelIsArmedBeforeItsFirstKickAndReArmedWhenIdle
 	EXPECT_TRUE(Block(gpu(), "void tgm_chan_ramfc_due(struct tgm_chan *chan)")
 			    .has("tgm_sched_ramfc(tgm_gpu.device, chan->chid, ramfc_due_write, "
 				 "&due, 0)"));
-	EXPECT_EQ(gpuCode().count("tgm_chan_ramfc_due(chan);"), 2u);
+	EXPECT_TRUE(Block(gpu(), "static void ramfc_due_work(void *arg)")
+			    .has("tgm_chan_ramfc_due(target);"));
+	EXPECT_EQ(gpuCode().count("tgm_chan_ramfc_kick(chan);"), 3u);
+	EXPECT_FALSE(Block(gpu(), "void switch_gpu_chan_submit_enter(struct tgm_chan *chan)")
+			     .has("tgm_chan_ramfc_due("));
+	EXPECT_FALSE(
+		Block(gpu(), "chan_exec_body(struct tgm_chan *chan,").has("tgm_chan_ramfc_due("));
 }
 
 // A late wait and an acquire timeout blame by what the candidates' RAMFC says they wait on, and a check that finds a
@@ -1451,8 +1493,8 @@ TEST(GM20BRelayoutSource, KernelCopiesOrderOnTheGpu)
 TEST(GM20BSurfaceIdentitySource, ImportedSurfaceIdentityOutlivesLegacyCoherency)
 {
 	const CodeText imported = Block(client(), "IOReturn AGXDeviceUserClient::boImport(");
-	EXPECT_TRUE(
-		imported.before("bo->surface = switch_gpu_surface_hold(", "tgm_coherency_add("));
+	EXPECT_TRUE(imported.before("bo->surface = switch_gpu_surface_hold_existing(",
+				    "tgm_coherency_add("));
 	const CodeText released = Block(client(), "void AGXDeviceUserClient::releaseBo(Bo *bo)");
 	EXPECT_TRUE(
 		released.before("tgm_coherency_put(bo->coh);", "OSSafeReleaseNULL(bo->surface);"));
@@ -1635,7 +1677,15 @@ TEST(GM20BPresentSource, TheCopyResetHookCutsTwiceThroughTheKernelStallRuleAndNe
 	const std::string hook = SourceText("../gpu_copy_reset.c");
 	EXPECT_TRUE(Block(hook, "static void copy_reset_mark(")
 			    .has("again == AGAIN_REDO, 0, 0, &killed);"));
+	EXPECT_TRUE(Block(hook, "static void copy_reset_work(")
+			    .has("if (reset) __atomic_compare_exchange_n(&copy_reset.again, "
+				 "&second, AGAIN_OFF,"));
 	EXPECT_FALSE(CodeText(hook).has("nvxnu_panic("));
+	EXPECT_TRUE(Block(SourceText("../recover_held.c"), "int tgm_recover_resident(")
+			    .has("tgm_engine_contexts_held("));
+	const std::string recover = SourceText("../recover.c");
+	EXPECT_TRUE(Block(recover, "int tgm_recover_copy_reset(").has("tgm_engine_holds_context("));
+	EXPECT_TRUE(Block(recover, "static void ctxsw_work(").has("tgm_engine_holds_context("));
 	const CodeText redo = Block(gpu(), "void tgm_present_redo_work(");
 	EXPECT_TRUE(
 		redo.before("#if TGM_DEBUG_PROBES again = (u32)tgm_copy_reset_again_take(); #endif",
@@ -1701,7 +1751,7 @@ TEST(GM20BPresentSource, ExactFrameSkipsLiveChannelEnumerationEvenWithoutGpuToke
 TEST(GM20BVmSource, MappingSerializesPerAddressSpaceWithSuspendAdmission)
 {
 	for (const char *signature :
-	     {"int tgm_vm_map_raw(", "int tgm_vm_unmap_pages(", "int switch_gpu_vm_map_volatile(",
+	     {"int tgm_vm_map_raw(", "static int vm_unmap_raw(", "int switch_gpu_vm_map_volatile(",
 	      "void switch_gpu_vm_unmap(", "int tgm_vm_kmap_raw("}) {
 		const CodeText body = Block(gpu(), signature);
 		EXPECT_TRUE(body.before("gate_enter();", "mutex_lock(&vm->map_lock);"));
@@ -1805,7 +1855,9 @@ TEST(GM20BVisibilitySource, InternalFenceKeepsExecutionOrderAndExternalFencePubl
 		"job = switch_gpu_jobs_kick_waits(&chan->jobs, first, next, chan->submit_ns, "
 		"!announce, waits);",
 		"chan_push_nopost(chan);"));
-	for (const char *signature : {"int tgm_vm_unmap_pages(", "void switch_gpu_vm_unmap("}) {
+	EXPECT_TRUE(Block(gpu(), "int tgm_vm_unmap_pages(")
+			    .has("vm_unmap_raw(vm, va, range, page_shift, true)"));
+	for (const char *signature : {"static int vm_unmap_raw(", "void switch_gpu_vm_unmap("}) {
 		const CodeText unmap = Block(gpu(), signature);
 		EXPECT_TRUE(
 			unmap.before("nvkm_ltc_flush(tgm_gpu.device->ltc)", "nvif_vmm_raw_unmap("));
@@ -1960,7 +2012,7 @@ TEST(GM20BParkedBoSource, LockOrderAndOffLockVmCalls)
 	const CodeText take = Block(
 		client(),
 		"Spare *spareTake(uint64_t bytes, switch_gpu_spare_kind kind, bool critical)");
-	EXPECT_TRUE(take.before("IOLockUnlock(p->lock);", "parkedNotifyDemand("));
+	EXPECT_FALSE(take.has("parkedNotifyDemand("));
 	EXPECT_TRUE(take.before("IOLockUnlock(p->lock);", "parkedHasAny()"));
 
 	const CodeText stats = Block(client(), "extern \"C\" unsigned long tgm_owner_stats(");
@@ -2252,5 +2304,169 @@ TEST(GM20BInstmemBatchSource, HardwareHandoffsSyncAndFlushInstobjLtcState)
 
 	const CodeText dtorDma = Block(SourceText("../nouveau/nvkm/subdev/instmem/gk20a.c"),
 				       "gk20a_instobj_dtor_dma(struct nvkm_memory *memory)");
+	EXPECT_TRUE(dtorDma.before("gk20a_instobj_batch_defer_dma_free(&imem->base, node)",
+				   "nvkm_ltc_invalidate(device->ltc);"));
 	EXPECT_TRUE(dtorDma.before("nvkm_ltc_invalidate(device->ltc);", "dma_free_attrs("));
+
+	const CodeText batchFlush = Block(SourceText("../nouveau/nvkm/subdev/instmem/gk20a.c"),
+					  "nvkm_instobj_batch_flush(struct nvkm_device *device,");
+	EXPECT_TRUE(batchFlush.before("nvkm_ltc_invalidate(device->ltc);",
+				      "nvkm_instobj_batch_release(batch);"));
+
+	const CodeText kmapRaw = Block(gpu(), "int tgm_vm_kmap_raw(");
+	EXPECT_TRUE(kmapRaw.before("mutex_lock(&vm->map_lock);",
+				   "nvkm_instobj_batch_begin(tgm_gpu.device);"));
+	EXPECT_TRUE(kmapRaw.before("ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);",
+				   "mutex_unlock(&vm->map_lock);"));
+	EXPECT_TRUE(kmapRaw.afterLast("mutex_unlock(&vm->map_lock);")
+			    .before("nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);",
+				    "gate_leave();"));
+
+	const CodeText takeRetired =
+		Block(SourceText("../SwitchGpuClientRetirement.h"),
+		      "void AGXDeviceUserClient::takeRetiredOverlaps(uint64_t va, uint64_t bytes)");
+	EXPECT_TRUE(takeRetired.before("record->needsL2Flush = true;",
+				       "switch_gpu_mapping_mark_l2_flushed(record->mapping);"));
+	EXPECT_TRUE(takeRetired.before("switch_gpu_mapping_mark_l2_flushed(record->mapping);",
+				       "switch_gpu_vm_unmap(vm_, &record->mapping);"));
+
+	const CodeText cutOverlaps = Block(SourceText("../SwitchGpuClientBinds.h"),
+					   "IOReturn AGXDeviceUserClient::cutOverlaps(");
+	EXPECT_TRUE(cutOverlaps.before("record->needsL2Flush = true;",
+				       "switch_gpu_mapping_mark_l2_flushed(record->mapping);"));
+	EXPECT_TRUE(cutOverlaps.before("switch_gpu_mapping_mark_l2_flushed(record->mapping);",
+				       "switch_gpu_vm_unmap(vm_, &record->mapping);"));
+
+	const std::string fifoRunl = SourceText("../nouveau/nvkm/engine/fifo/runl.c");
+	for (const char *sig : {"nvkm_chan_preempt(struct nvkm_chan *chan, bool wait)",
+				"nvkm_chan_remove(struct nvkm_chan *chan, bool preempt)",
+				"nvkm_chan_insert(struct nvkm_chan *chan)"}) {
+		const CodeText fn = Block(fifoChan, sig);
+		EXPECT_TRUE(
+			fn.afterLast("mutex_unlock(&runl->mutex);").has("tgm_sched_runl_unlocked("))
+			<< sig;
+	}
+	const CodeText runlWork = Block(fifoRunl, "nvkm_runl_work(struct work_struct *work)");
+	EXPECT_TRUE(
+		runlWork.afterLast("mutex_unlock(&runl->mutex);").has("tgm_sched_runl_unlocked("));
+}
+
+TEST(GM20BBindsAndViewsHotPathSource, OverlapScansBinarySearchAndScratchScanGuardsCount)
+{
+	const std::string bindsH = SourceText("../SwitchGpuClientBinds.h");
+	const CodeText cutOverlaps = Block(bindsH, "IOReturn AGXDeviceUserClient::cutOverlaps(");
+	EXPECT_TRUE(cutOverlaps.has("switch_gpu_binding_first_overlap("));
+	EXPECT_FALSE(cutOverlaps.has("for (uint32_t i = 0; i < nbinds_;"));
+
+	const CodeText workQueued = Block(bindsH, "bool AGXDeviceUserClient::workQueued(");
+	EXPECT_TRUE(workQueued.has("switch_gpu_binding_first_overlap("));
+	EXPECT_FALSE(workQueued.has("for (uint32_t i = 0; i < nbinds_"));
+
+	const std::string retireH = SourceText("../SwitchGpuClientRetirement.h");
+	const CodeText unbindOverlaps = Block(retireH, "void AGXDeviceUserClient::unbindOverlaps(");
+	EXPECT_TRUE(unbindOverlaps.has("switch_gpu_binding_first_overlap("));
+	EXPECT_FALSE(unbindOverlaps.has("for (uint32_t i = 0; i < nbinds_;"));
+
+	const CodeText freeBo = Block(retireH, "IOReturn AGXDeviceUserClient::freeBo(");
+	EXPECT_TRUE(freeBo.has("if (bo->bindings)"));
+	EXPECT_TRUE(freeBo.has("if (bound)"));
+
+	const CodeText bindOp = Block(SourceText("../TegraGM20BUserClientChannel.cpp"),
+				      "IOReturn AGXDeviceUserClient::bindOp(");
+	EXPECT_TRUE(bindOp.has("switch_gpu_binding_first_overlap("));
+
+	const std::string viewsSrc = SourceText("../TegraGM20BViews.cpp");
+	const CodeText faultFn = Block(viewsSrc, "extern \"C\" int tegra_gm20b_tiled_cpu_fault(");
+	EXPECT_TRUE(faultFn.before("__atomic_load_n(&gScratchMarked, __ATOMIC_ACQUIRE)",
+				   "tgm_coh_find_tiled_scratch_pa(pa);"));
+	EXPECT_EQ(CodeText(viewsSrc).count("t.scratchMarked"), 4u);
+	EXPECT_EQ(CodeText(viewsSrc).count("t->scratchMarked"), 0u);
+}
+
+TEST(GM20BShutdownAndPowerSource, ShutdownDrainsAndGatesIdempotentlyWithoutBar0Races)
+{
+	const CodeText shutdown = Block(gpu(), "void tegra_gm20b_shutdown(void)");
+	EXPECT_TRUE(
+		shutdown.before("__atomic_exchange_n(&tgm_gpu.shutting_down, 1, __ATOMIC_SEQ_CST)",
+				"tgm_rail_shutdown_begin();"));
+	EXPECT_TRUE(shutdown.before("tgm_rail_shutdown_begin();", "switch_gpu_pack_shutdown();"));
+	EXPECT_TRUE(shutdown.before("switch_gpu_compiler_shutdown();", "sleep_gate();"));
+	EXPECT_TRUE(shutdown.before("sleep_gate();", "sleep_fences();"));
+	EXPECT_TRUE(shutdown.before("sleep_fences();", "sleep_timers_cancel(1);"));
+	EXPECT_TRUE(shutdown.before("sleep_timers_cancel(1);", "mutex_lock(&tgm_gpu.lock);"));
+	const CodeText shutdownFull = shutdown.after("else if (!was_railed)");
+	EXPECT_TRUE(shutdownFull.before("sleep_nvkm();", "sleep_power_down();"));
+	EXPECT_TRUE(shutdownFull.before("sleep_power_down();",
+					"__atomic_store_n(&tgm_gpu.railed, 1, __ATOMIC_SEQ_CST);"));
+
+	const CodeText recover = Block(gpu(), "void tgm_acquire_recover_failed(const char *why)");
+	EXPECT_TRUE(recover.before("__atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_ACQUIRE)",
+				   "gate_try()"));
+	EXPECT_TRUE(recover.before("if (!gate_try())", "gate_leave();"));
+
+	const CodeText gateEnter = Block(gpu(), "void tgm_gate_enter(void)");
+	EXPECT_TRUE(
+		gateEnter.has("READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down)"));
+}
+
+TEST(GM20BShutdownAndPowerSource, Sc7AndRailGateHardeningInvariants)
+{
+	const CodeText wakeClk = Block(gpu(), "static void wake_clock(void)");
+	EXPECT_TRUE(wakeClk.has("tgm_wake_clock_floor_khz("));
+	EXPECT_TRUE(wakeClk.has("tgm_napll_cfg_running(cfg, dvfs1)"));
+	EXPECT_TRUE(wakeClk.has("!(vco & 1)"));
+	EXPECT_TRUE(wakeClk.before("ceiling_ret = tgm_clock_ceiling_restore();",
+				   "tgm_wake_clock_floor_khz("));
+
+	EXPECT_FALSE(Block(gpu(), "static void present_deliver(").has("gate_leave();"));
+	EXPECT_TRUE(Block(gpu(), "static void present_watch_flush(")
+			    .before("if (!gate_try())", "gate_leave();"));
+	EXPECT_TRUE(Block(gpu(), "void tgm_present_redo_work(")
+			    .before("if (!gate_try())", "gate_leave();"));
+
+	const CodeText sleep = Block(gpu(), "void tgm_sleep(void)").after("case TGM_SLEEP_FULL:");
+	EXPECT_TRUE(sleep.before("switch_gpu_pack_sleep_begin();", "sleep_gate();"));
+	EXPECT_TRUE(sleep.before("sleep_fences();", "sleep_timers_cancel(1);"));
+	const CodeText wake = Block(gpu(), "void tgm_wake(void)").after("case TGM_SLEEP_FULL:");
+	EXPECT_TRUE(wake.before("wake_open();", "switch_gpu_pack_sleep_end();"));
+	EXPECT_TRUE(wake.before("wake_open();", "switch_gpu_backing_resume();"));
+
+	const CodeText railDown = Block(gpu(), "int tgm_rail_down(void)");
+	EXPECT_TRUE(railDown.before("switch_gpu_pack_sleep_begin();", "sleep_gate();"));
+	EXPECT_TRUE(railDown.before("sleep_fences();", "sleep_timers_cancel(0);"));
+	const CodeText railUp = Block(gpu(), "void tgm_rail_up_locked(const void *site)");
+	EXPECT_TRUE(railUp.before("gate_open();", "switch_gpu_pack_sleep_end();"));
+	EXPECT_TRUE(railUp.before("gate_open();", "switch_gpu_backing_resume();"));
+
+	EXPECT_TRUE(Block(gpu(), "static void sleep_fences(void)").has("nvxnu_irq_drain();"));
+	const CodeText nvkm = Block(gpu(), "static void sleep_nvkm(void)");
+	EXPECT_TRUE(nvkm.before("nvxnu_irq_suspend();", "tgm_recover_suspend();"));
+	EXPECT_TRUE(
+		nvkm.before("tgm_recover_suspend();", "nvkm_device_fini(device, NVKM_SUSPEND)"));
+
+	const CodeText timers = Block(gpu(), "static void sleep_timers_cancel(int full_quiesce)");
+	for (const char *call :
+	     {"tgm_iso_suspend();", "tgm_scrub_suspend();", "tgm_present_suspend();",
+	      "switch_gpu_bridge_suspend();", "switch_gpu_cached_zero_suspend();",
+	      "switch_gpu_vm_compress_suspend();", "switch_gpu_cde_suspend();",
+	      "switch_gpu_backing_suspend();", "tgm_promise_quiesce();"})
+		EXPECT_TRUE(timers.has(call)) << call;
+
+	const CodeText idleCancel = Block(gpu(), "static void sleep_idle_workers_cancel(void)");
+	EXPECT_TRUE(idleCancel.has("nvxnu_work_cancel_wait(tgm_idle.settle_w);"));
+	EXPECT_TRUE(idleCancel.has("nvxnu_work_cancel_wait(tgm_idle.drop_w);"));
+	EXPECT_TRUE(idleCancel.has("nvxnu_work_cancel_wait(tgm_idle.raise_w);"));
+
+	const std::string pub = SourceText("../TegraGM20B.cpp");
+	EXPECT_TRUE(Block(pub, "extern \"C\" void tegra_gm20b_suspend(void)")
+			    .has("thread_call_cancel_wait(gRailCall);"));
+	EXPECT_TRUE(Block(pub, "extern \"C\" int tgm_rail_shutdown_begin(void)")
+			    .has("thread_call_cancel_wait(gRailCall);"));
+
+	const CodeText sc7Hold = Block(gpu(), "int tgm_rail_sc7_hold(void)");
+	EXPECT_TRUE(sc7Hold.has("tgm_promise_quiesce();"));
+	EXPECT_TRUE(sc7Hold.has("switch_gpu_backing_suspend();"));
+	const CodeText sc7Rel = Block(gpu(), "void tgm_rail_sc7_release(void)");
+	EXPECT_TRUE(sc7Rel.has("tgm_promise_unquiesce();"));
+	EXPECT_TRUE(sc7Rel.has("switch_gpu_backing_resume();"));
 }

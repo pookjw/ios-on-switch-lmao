@@ -164,6 +164,7 @@ static inline int swlan_sta_describe(const struct swlan_sta *was, const struct s
 // the first frame the access point sends after 2 s of silence waits for the next beacon (at most ~100 ms).
 enum {
     SWLAN_PM_OFF = 0,
+    SWLAN_PM_MAX = 1,
     SWLAN_PM_FAST = 2
 };
 

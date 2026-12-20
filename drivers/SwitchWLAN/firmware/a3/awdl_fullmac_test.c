@@ -6,18 +6,11 @@
 #include "timer.h"
 #include "tx.h"
 #include "tx_timing.h"
-#include "util.h"
+#include "test_support.h"
 
 extern uint16_t switch_a3_awdl_fm_social_map(void);
 
-#define SWITCH_REQUIRE(cond) \
-    do {                     \
-        if (!(cond))         \
-            return __LINE__; \
-    } while (0)
-
-__attribute__((used)) volatile uint32_t switch_control_test_results[22];
-volatile uint32_t switch_control_test_done;
+SWITCH_A3_CONTROL_RESULTS(22);
 
 static uint32_t test_wlc[16];
 static uint64_t test_now, test_anchor, test_admit_until;
@@ -41,48 +34,12 @@ static uint64_t test_timer_due;
 static uint32_t test_timer_sess, test_timer_epoch;
 static switch_a3_timer_callback test_timer_cb;
 static void *test_timer_ctx;
-static uint8_t test_heap[4096] __attribute__((aligned(8)));
-static size_t test_heap_used;
 
-static void t_zero(void *p, size_t n)
-{
-    uint8_t *b = p;
-    for (size_t i = 0; i < n; ++i)
-        b[i] = 0;
-}
+#define t_zero switch_test_zero
+#define t_copy switch_test_copy
 
-static void t_copy(void *d, const void *s, size_t n)
-{
-    uint8_t *out = d;
-    const uint8_t *in = s;
-    for (size_t i = 0; i < n; ++i)
-        out[i] = in[i];
-}
-
-__attribute__((used)) void *memset(void *d, int v, size_t n)
-{
-    uint8_t *b = d;
-    for (size_t i = 0; i < n; ++i)
-        b[i] = (uint8_t)v;
-    return d;
-}
-
-__attribute__((used)) void *memcpy(void *d, const void *s, size_t n)
-{
-    t_copy(d, s, n);
-    return d;
-}
-
-void *switch_a3_malloc_zero(uint32_t length)
-{
-    const size_t aligned = ((size_t)length + 7u) & ~7u;
-    if (test_heap_used + aligned > sizeof test_heap)
-        return NULL;
-    void *ptr = test_heap + test_heap_used;
-    test_heap_used += aligned;
-    t_zero(ptr, length);
-    return ptr;
-}
+SWITCH_A3_DEFINE_MEM_FUNCS()
+SWITCH_A3_DEFINE_TEST_HEAP(4096)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {

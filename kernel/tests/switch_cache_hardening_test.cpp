@@ -215,9 +215,9 @@ TEST(SwitchCacheHardeningSource, XnuCacheAndCoherencyBothTrees)
     // xnu-12377 batches non-UPL page lists in pmap_batch_set_cache_attributes.
     const std::string pmap12377 = SourceText("../xnu-12377.121.6/osfmk/arm/pmap/pmap.c");
     const std::string batchFn =
-        Between(pmap12377, "\npmap_batch_set_cache_attributes(\n", "\npmap_flush_tlb_for_paddr_locked_async(");
+        Between(pmap12377, "\npmap_batch_set_cache_attributes(\n", "\npmap_flush_tlb_for_paddr_locked_batched_async(");
     EXPECT_NE(batchFn.find("pmap_update_cache_attributes_locked(pn, attr, false)"), std::string::npos);
-    EXPECT_NE(batchFn.find("pmap_flush_tlb_for_paddr_locked_async(paddr)"), std::string::npos);
+    EXPECT_NE(batchFn.find("pmap_flush_tlb_for_paddr_locked_batched_async(paddr, &tlb_batch)"), std::string::npos);
     EXPECT_NE(batchFn.find("FlushPoC_DcacheRegion_nobarrier(phystokv(paddr), PAGE_SIZE)"), std::string::npos);
 }
 
@@ -269,9 +269,34 @@ TEST(SwitchCacheHardeningSource, PretranslatedLocksAndPrefetchAtomics)
     const std::string psave = SourceText("../switch/vm/prefetch_save.c");
 
     EXPECT_EQ(pace.find("__ATOMIC_SEQ_CST"), std::string::npos);
-    EXPECT_EQ(pvm.find("__ATOMIC_SEQ_CST"), std::string::npos);
+    // One, once a boot: the fence between the user replay's re-arm and its read of the shutdown request.
+    const size_t fence = pvm.find("__atomic_thread_fence(__ATOMIC_SEQ_CST);");
+    ASSERT_NE(fence, std::string::npos);
+    const size_t token = pvm.find("__ATOMIC_SEQ_CST");
+    EXPECT_GT(token, fence);
+    EXPECT_EQ(pvm.find("__ATOMIC_SEQ_CST", token + 1), std::string::npos);
+    EXPECT_GT(fence, pvm.find("bool switch_vm_prefetch_begin_user("));
+    EXPECT_LT(fence, pvm.find("void switch_vm_prefetch_end_replay(void)"));
     EXPECT_NE(pvm.find("switch_vm_prefetch_wait_save_delay("), std::string::npos);
     EXPECT_NE(psave.find("switch_vm_prefetch_wait_save_delay("), std::string::npos);
+}
+
+TEST(SwitchCacheHardeningSource, IOMemoryMapUnmapDoesNotRetainFreeingMemory)
+{
+    for (const char *path : {
+             "../xnu-12377.121.6/iokit/Kernel/IOMemoryDescriptor.cpp",
+             "../xnu-10063.141.1/iokit/Kernel/IOMemoryDescriptor.cpp",
+         }) {
+        SCOPED_TRACE(path);
+        const std::string src = SourceText(path);
+        const std::string unmap = Between(src, "IOMemoryMap::unmap( void )", "IOMemoryMap::taskDied( void )");
+        ASSERT_FALSE(unmap.empty());
+        EXPECT_EQ(unmap.find("OSSharedPtr<IOMemoryDescriptor>"), std::string::npos);
+        EXPECT_EQ(unmap.find("memory = fMemory;"), std::string::npos);
+        EXPECT_NE(unmap.find("memory = fMemory.get();"), std::string::npos);
+        EXPECT_NE(unmap.find("memoryFlags = memory->getFlags();"), std::string::npos);
+        EXPECT_NE(unmap.find("switchDoUnmapDetached(memoryFlags,"), std::string::npos);
+    }
 }
 
 }  // namespace

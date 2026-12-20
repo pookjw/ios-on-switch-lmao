@@ -23,6 +23,8 @@ static_assert(TEGRA_APBDMA_REQ_UARTD == 19);
 static_assert(TEGRA_APBDMA_REQ_I2C3 == 23);  // tegra210.dtsi i2c@7000c500 dmas
 
 // The calls the UART drivers use, with the signatures they were written against.
+static_assert(std::is_same_v<decltype(&tegra_apbdma_start_rx_words),
+                             bool (*)(tegra_apbdma_channel *, uint32_t, unsigned, uint32_t, uint32_t)>);
 static_assert(std::is_same_v<decltype(&tegra_apbdma_start_rx_words_ring),
                              void (*)(tegra_apbdma_channel *, uint32_t, unsigned, uint32_t, uint32_t)>);
 static_assert(std::is_same_v<decltype(&tegra_apbdma_start_once),
@@ -53,7 +55,8 @@ TEST(TegraAPBDMA, RxWordsProgrammedAsLinux)
     EXPECT_THAT(rx, HasSubstr("switch_mmio_write32_publish(ch->regs, CSR, csr | CSR_ENB)"));
     EXPECT_THAT(source, HasSubstr("APBSEQ_BUS_WIDTH_32 = 2u << 28"));
     // A transfer once; the ring the same, continuous.
-    EXPECT_THAT(Body(source, "void tegra_apbdma_start_rx_words("), HasSubstr("CSR_ONCE)"));
+    EXPECT_THAT(Body(source, "bool tegra_apbdma_start_rx_words("), HasSubstr("return startRxWords("));
+    EXPECT_THAT(Body(source, "bool tegra_apbdma_start_rx_words("), HasSubstr("CSR_ONCE)"));
     EXPECT_THAT(Body(source, "void tegra_apbdma_start_rx_words_ring("), HasSubstr("size, 0)"));
 }
 

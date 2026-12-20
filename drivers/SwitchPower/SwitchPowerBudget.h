@@ -64,7 +64,7 @@ static inline void switch_power_budget_step(uint8_t prev_tier, const struct swit
 {
     static const uint32_t kCpuTierKhz[SWITCH_BUDGET_TIER_MAX + 1] = {1785000u, 1581000u, 1428000u, 1122000u};
     static const uint32_t kGpuTierKhz[SWITCH_BUDGET_TIER_MAX + 1] = {SWITCH_BUDGET_GPU_STOCK_KHZ,
-                                                                     SWITCH_BUDGET_GPU_STOCK_KHZ, 384000u, 153600u};
+                                                                     SWITCH_BUDGET_GPU_STOCK_KHZ, 460800u, 153600u};
 
     const uint8_t tier = switch_power_budget_tier(prev_tier, in->soc_mc, in->skin_mc);
     uint32_t cpu = kCpuTierKhz[tier];

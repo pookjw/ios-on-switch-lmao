@@ -115,7 +115,7 @@ void SwitchXUDC::portEvent()
     }
     if (change.disconnected && speed != kSpeedNone) {
         ep0Cancel(kIOReturnAborted);
-        speed = kSpeedNone;
+        __atomic_store_n(&speed, kSpeedNone, __ATOMIC_RELEASE);
         handleUSBReset();  // the family drops the configuration (deactivateEndpoint for every pipe)
     }
     if (change.disconnected && hostPresent) {
@@ -127,7 +127,7 @@ void SwitchXUDC::portEvent()
         stage = Stage::Idle;
         suspended = false;
         handleUSBReset();
-        speed = change.speed;
+        __atomic_store_n(&speed, change.speed, __ATOMIC_RELEASE);
         handleUSBConnectionDone();
         if (!hostPresent) {
             setHostPresent(true);

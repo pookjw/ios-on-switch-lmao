@@ -88,6 +88,7 @@
 #include "../TegraSPI/TegraSPI.h"
 #include "SwitchMotion.h"
 #include "SwitchMotionFusion.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define SWITCH_MOTION_STATS 1
 #include "SwitchMotionStats.h"
@@ -467,9 +468,7 @@ SwitchMotionReport deviceReport(const FamilyInfo &info, Sensor sensor, const int
 
 uint64_t msToAbs(uint32_t ms)
 {
-    uint64_t abs = 0;
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000, &abs);
-    return abs;
+    return switch_abs_from_ms(ms);
 }
 
 constexpr uint64_t packConfig(uint32_t intervalUS, uint32_t batchUS)
@@ -1416,7 +1415,7 @@ void SwitchMotion::finishAsyncIdle()
         return;
     if (pendingGiveUpOff) {
         pendingGiveUpOff = false;
-        if (!busError) {
+        if (!busError && !suspended && !suspending) {
             seqHead = seqTail = 0;
             enqueueProgram(false, false, 0, 1);
             startSeq(SeqDone::ApplyOff);
@@ -1477,6 +1476,31 @@ void SwitchMotion::giveUp()
     on[Accel] = on[Gyro] = false;
     irq->disable();
     watchdog->cancelTimeout();
+    bool transferActive = false;
+    if (spiLock) {
+        IOLockLock(spiLock);
+        transferActive = spiInFlight || spiDone;
+        IOLockUnlock(spiLock);
+    }
+    if (!transferActive) {
+        seqHead = seqTail = 0;
+        seqRmwWritePhase = false;
+        seqDone = SeqDone::None;
+        asyncMode = AsyncMode::Idle;
+    } else if (asyncMode == AsyncMode::Seq) {
+        seqHead = seqTail = 0;
+        seqDone = SeqDone::None;
+    }
+    if (suspended) {
+        pendingGiveUpOff = false;
+        return;
+    }
+    if (suspending) {
+        pendingGiveUpOff = false;
+        if (asyncMode == AsyncMode::Idle)
+            finishAsyncIdle();
+        return;
+    }
     if (wasConverting && !busError) {
         if (asyncMode == AsyncMode::Idle) {
             seqHead = seqTail = 0;
@@ -1611,7 +1635,7 @@ void SwitchMotion::apply(bool allowStepDown)
             on[Accel] = want[Accel];
             on[Gyro] = want[Gyro];
             rate = next;
-            nanoseconds_to_absolutetime(1000000000000ULL / info->rates[rate].milliHz, &periodAbs);
+            periodAbs = switch_abs_from_ns(1000000000000ULL / info->rates[rate].milliHz);
             pendingLogProgram = true;
             pendingLogBatch = batch;
             pendingLogInterval[Accel] = interval[Accel];
@@ -1690,11 +1714,9 @@ void SwitchMotion::fuse(Sensor sensor, const SwitchMotionReport &report, uint64_
         fusion.addAccel(sample);
         return;
     }
-    uint64_t gapNS = 0;
-    if (lastGyro && now > lastGyro)
-        absolutetime_to_nanoseconds(now - lastGyro, &gapNS);
+    const uint64_t gapUS = (lastGyro && now > lastGyro) ? switch_abs_to_us(now - lastGyro) : 0;
     lastGyro = now;
-    fusion.addGyro(sample, switchGyroGapMicros(gapNS / 1000, periodUS));
+    fusion.addGyro(sample, switchGyroGapMicros(gapUS, periodUS));
     if (++motionCount < motionEvery)
         return;
     motionCount = 0;
@@ -2349,7 +2371,13 @@ void SwitchMotion::suspend()
                     self->converting = false;
                     self->on[Accel] = self->on[Gyro] = false;
                     self->suspending = false;
-                    self->suspended = true;
+                    if (self->spiLock) {
+                        IOLockLock(self->spiLock);
+                        self->suspended = true;
+                        IOLockUnlock(self->spiLock);
+                    } else {
+                        self->suspended = true;
+                    }
                 }
             }
             return kIOReturnSuccess;
@@ -2363,6 +2391,7 @@ void SwitchMotion::suspend()
             if (IOLockSleepDeadline(spiLock, &spiInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
                 break;
         }
+        suspended = true;
         IOLockUnlock(spiLock);
     }
     tegra_spi_suspend(kBus);

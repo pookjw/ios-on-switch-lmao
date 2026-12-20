@@ -73,6 +73,10 @@ unsigned switch_wake_bt_controllers(uint16_t *handles, unsigned max);
 // SwitchSuspend, after a wake by the Bluetooth host wake: the next controller to connect within
 // SWITCH_BT_RECONNECT_MS presses the console's Home (SwitchWakeSources.h). Any context.
 void switch_wake_bt_slept(void);
+// SwitchBluetooth, when an incoming paired gamepad ACL link completes: if the panel is off within the
+// post-Bluetooth-wake reconnect window, click console Home immediately rather than waiting for L2CAP HID
+// reports (which a seated Joy-Con's rail re-attach can preempt before the first BT report arrives).
+void switch_wake_bt_gamepad_connect(uint16_t handle);
 
 // The wake guarantee fired (SwitchBacklight, which lights the panel): a stackshot of every task (kernel and user frames,
 // wait info) is written to /private/var/Switch/wake-<UTC>.kcdata and, for `idevicecrashreport`, to mobile's

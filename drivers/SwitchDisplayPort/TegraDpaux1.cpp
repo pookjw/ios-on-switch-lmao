@@ -105,12 +105,14 @@ bool TegraDpaux1::powerUpBegin(char *why, size_t size)
         return false;
     }
     if (!startPllDp(why, size)) {
+        powerDown();
         return false;
     }
     switch_car_reset_assert(kClockDpaux1);
     switch_car_clock_enable(kClockSorSafe);
     switch_car_clock_enable(kClockDpaux1);
     if (!switch_car_clock_enabled(kClockSorSafe) || !switch_car_clock_enabled(kClockDpaux1)) {
+        powerDown();
         snprintf(why, size, "DPAUX1 or SOR_SAFE clock did not enable");
         return false;
     }
@@ -144,14 +146,25 @@ bool TegraDpaux1::powerUp(char *why, size_t size)
 
 void TegraDpaux1::powerDown()
 {
-    if (base == nullptr || !switch_car_clock_enabled(kClockDpaux1)) {
+    if (base == nullptr)
         return;
+    if (switch_car_clock_enabled(kClockDpaux1)) {
+        write(SWITCH_DPAUX_INTR_EN_AUX, 0);
+        write(SWITCH_DPAUX_INTR_AUX, kAllInterrupts);
+        write(SWITCH_DPAUX_HYBRID_SPARE, read(SWITCH_DPAUX_HYBRID_SPARE) | 1u);
+        switch_car_reset_assert(kClockDpaux1);
+        switch_car_clock_disable(kClockDpaux1);
     }
-    write(SWITCH_DPAUX_INTR_EN_AUX, 0);
-    write(SWITCH_DPAUX_INTR_AUX, kAllInterrupts);
-    write(SWITCH_DPAUX_HYBRID_SPARE, read(SWITCH_DPAUX_HYBRID_SPARE) | 1u);
-    switch_car_reset_assert(kClockDpaux1);
-    switch_car_clock_disable(kClockDpaux1);
+    if (switch_car_clock_enabled(kClockSorSafe))
+        switch_car_clock_disable(kClockSorSafe);
+    const uint32_t pllDp = switch_car_read(PLLDP_BASE);
+    if ((pllDp & kPllEnable) != 0u || (pllDp & kPllIddq) == 0u) {
+        switch_car_rmw(PLLDP_SS_CFG, 1u << 30, 0);
+        IODelay(1);
+        switch_car_write(PLLDP_BASE, (pllDp & ~kPllEnable) | kPllIddq);
+    }
+    if (switch_pmc_partition_is_on(kPartitionSor))
+        (void)switch_pmc_partition_off(kPartitionSor);
 }
 
 bool TegraDpaux1::hpdHigh() const

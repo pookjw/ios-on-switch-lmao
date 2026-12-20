@@ -24,6 +24,38 @@ void checkStationPauseDone()
 
 }  // namespace switch_a3_host
 
+namespace {
+
+void resetRateAdaptation()
+{
+    gDataRateIndex = kDataRateInitial;
+    gDataAckStreak = 0;
+    gDataMissStreak = 0;
+}
+
+void resetTransportQueues()
+{
+    switch_wlan_a3_exchange_cancel();
+    gControlInFlight = false;
+    resetScheduleUpdate();
+    ++gLifetime;
+    gCount = gHead = 0;
+    gTxCount = gTxHead = 0;
+    resetRateAdaptation();
+    gArmedTxExpiryNs = 0;
+    memset(gPending, 0, sizeof gPending);
+    armTxExpiry();
+    gClockQueued = false;
+    gVerifyState = false;
+    gCancelCount = 0;
+    gConfigured = false;
+    gRetryAfterNs = 0;
+    __atomic_store_n(&gDrainDmaWait, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDmaBlocked, false, __ATOMIC_RELEASE);
+}
+
+}  // namespace
+
 void switch_wlan_a3_radio_attach(const switch_a3_caps *caps, const uint8_t mac[6], int d11n, uint16_t firstRing,
                                  unsigned ringCount)
 {
@@ -32,33 +64,18 @@ void switch_wlan_a3_radio_attach(const switch_a3_caps *caps, const uint8_t mac[6
         ringCount > UINT16_MAX || static_cast<uint32_t>(firstRing) + ringCount > 65536u)
         return;
     gInitialized = true;
-    switch_wlan_a3_exchange_cancel();
-    gControlInFlight = false;
 #if DEVELOPMENT || DEBUG
     gDiagnostics = {};
 #endif
     gStationPaused = gPauseReady = false;
     gScheduleRejected = false;
-    resetScheduleUpdate();
     gAttached = true;
     gRecoveryRequired = false;
     gPowered = true;
-    ++gLifetime;
     if (++gSession == 0)
         ++gSession;
-    gCount = gHead = 0;
-    gTxCount = gTxHead = 0;
-    gDataRateIndex = kDataRateInitial;
-    gDataAckStreak = 0;
-    gDataMissStreak = 0;
-    gArmedTxExpiryNs = 0;
-    memset(gPending, 0, sizeof gPending);
-    armTxExpiry();
-    gClockQueued = false;
-    gVerifyState = false;
+    resetTransportQueues();
     gConfiguration = gApplied = gSchedule = gAddressGeneration = gFirmwareGeneration = 0;
-    gCancelCount = 0;
-    gConfigured = false;
     gFirmwareOwnerGeneration = 0;
     gStateRevision = gObservedEpoch = 0;
     gBound = 0;
@@ -67,7 +84,6 @@ void switch_wlan_a3_radio_attach(const switch_a3_caps *caps, const uint8_t mac[6
     const bool replay = gHaveConfiguration && !gClosing;
     gDrainPending = replay;
     gDrainDeadlineNs = 0;
-    gRetryAfterNs = 0;
     armTxExpiry();
     gStopped = false;
     gDrainWaitEvent = false;
@@ -75,8 +91,6 @@ void switch_wlan_a3_radio_attach(const switch_a3_caps *caps, const uint8_t mac[6
     gKnownEpoch = 0;
     gClockError = 0;
     gRetireError = 0;
-    __atomic_store_n(&gDrainDmaWait, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDmaBlocked, false, __ATOMIC_RELEASE);
     gState = {};
     gState.version = SWLAN_AWDL_STATE_VERSION;
     gState.generation = gSession;
@@ -94,28 +108,10 @@ void switch_wlan_a3_radio_lost(void)
 {
     if (!gInitialized)
         return;
-    switch_wlan_a3_exchange_cancel();
-    gControlInFlight = false;
-    resetScheduleUpdate();
     gAttached = false;
     gPowered = false;
-    ++gLifetime;
-    gCancelCount = 0;
-    gConfigured = false;
     gDrainPending = gDrainWaitEvent = false;
-    gRetryAfterNs = 0;
-    __atomic_store_n(&gDrainDmaWait, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDmaBlocked, false, __ATOMIC_RELEASE);
-    gCount = gHead = 0;
-    gTxCount = gTxHead = 0;
-    gDataRateIndex = kDataRateInitial;
-    gDataAckStreak = 0;
-    gDataMissStreak = 0;
-    gArmedTxExpiryNs = 0;
-    memset(gPending, 0, sizeof gPending);
-    armTxExpiry();
-    gClockQueued = false;
-    gVerifyState = false;
+    resetTransportQueues();
     gApplied = gSchedule = gBound = 0;
     gState.ready = 0;
     gState.tx_credits = 0;
@@ -143,11 +139,8 @@ void switch_wlan_a3_radio_power(bool on)
     gState.social_channels_valid = 0;
     gApplied = gSchedule = 0;
     gConfigured = false;
-    if (on) {
-        gDataRateIndex = kDataRateInitial;
-        gDataAckStreak = 0;
-        gDataMissStreak = 0;
-    }
+    if (on)
+        resetRateAdaptation();
     const bool replay = on && (gFirmwareOwnerGeneration || (gHaveConfiguration && !gClosing && !gStationPaused));
     gDrainPending = replay;
     gDrainDeadlineNs = 0;

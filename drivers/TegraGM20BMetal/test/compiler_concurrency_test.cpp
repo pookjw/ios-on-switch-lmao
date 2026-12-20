@@ -12,6 +12,7 @@
 #include "../compiler/compiler_libraries.h"
 #include "../compiler/compiler_record.h"
 #include "../compiler/compiler_stages.h"
+#include "TegraGM20BCompilerABI.h"
 #include "../TegraGM20BMetalDirect.h"
 #include "../TegraGM20BMetalOffline.h"
 #include "../pack.h"

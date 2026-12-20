@@ -84,6 +84,30 @@ TEST(SwitchJoyConRailLifecycle, OffloadsHidAndPairingServicesOffRailWorkLoop)
     EXPECT_THAT(Body(rail, "void SwitchJoyConRail::free()"), HasSubstr("IOService::free();"));
 }
 
+TEST(SwitchJoyConRailLifecycle, SuspendNonBlockingHidTxIdleAndUnboundedRetireQueue)
+{
+    const std::string rail = SourceText("../SwitchJoyConRail.cpp");
+    const std::string suspend = Body(rail, "void SwitchJoyConRail::suspend()");
+    ASSERT_FALSE(suspend.empty());
+    EXPECT_THAT(suspend, Not(HasSubstr("drainHidWork(")));
+    EXPECT_THAT(suspend, Not(HasSubstr("thread_call_cancel_wait(")));
+    EXPECT_THAT(suspend, HasSubstr("quiesceHidWork(s);"));
+    EXPECT_THAT(suspend, HasSubstr("if (txIdle(*side))"));
+    EXPECT_THAT(suspend, HasSubstr("!txIdle(s)"));
+    EXPECT_LT(suspend.find("if (txIdle(*side))"), suspend.find("sendSubcommand(*side, kSubHciState"));
+
+    const std::string quiesceHid = Body(rail, "void SwitchJoyConRail::quiesceHidWork(");
+    ASSERT_FALSE(quiesceHid.empty());
+    EXPECT_THAT(quiesceHid, Not(HasSubstr("thread_call_cancel_wait(")));
+    EXPECT_THAT(quiesceHid, Not(HasSubstr("switch_joycon_hid_destroy(")));
+    EXPECT_THAT(quiesceHid, HasSubstr("thread_call_enter(s.hidCall)"));
+
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::teardown()"), HasSubstr("drainHidWork(s, true);"));
+    EXPECT_THAT(rail, Not(HasSubstr("kRetireCapacity")));
+    EXPECT_THAT(rail, Not(HasSubstr("hidRetire[")));
+    EXPECT_THAT(Body(rail, "void SwitchJoyConRail::retireHidDevice("), HasSubstr("pushRetireNodeLocked(s, node);"));
+}
+
 TEST(SwitchJoyConRailLifecycle, SerializesUartMmioBoundsDrainsAndUsesAsyncSettle)
 {
     const std::string rail = SourceText("../SwitchJoyConRail.cpp");
@@ -151,6 +175,22 @@ TEST(SwitchJoyConRailPairing, RailKeysHandedToBluetoothAndSupersededRecordsSkipp
 
     const std::string plist = SourceText("../helper/com.brunostjohn.switch.joyconpaird.plist");
     EXPECT_THAT(plist, HasSubstr("<key>ProcessType</key>\n\t<string>Interactive</string>"));
+}
+
+TEST(SwitchJoyConRailLifecycle, DisplayOffSleepsLeftRailAndPollsRightFastEnoughForHome)
+{
+    const std::string rail = SourceText("../SwitchJoyConRail.cpp");
+    EXPECT_THAT(rail, HasSubstr("constexpr uint32_t kScreenOffPollMS = 50, kScreenOffLeewayMS = 10;"));
+
+    const std::string displayPower = Body(rail, "void SwitchJoyConRail::displayPower(");
+    ASSERT_FALSE(displayPower.empty());
+    EXPECT_THAT(displayPower, HasSubstr("sendSubcommand(*side, kSubHciState"));
+    EXPECT_THAT(displayPower, HasSubstr("uartTemt(s)"));
+    EXPECT_LT(displayPower.find("sendSubcommand(*side, kSubHciState"), displayPower.rfind("SwitchJoyConRail::pause(*side);"));
+
+    const std::string suspend = Body(rail, "void SwitchJoyConRail::suspend()");
+    EXPECT_THAT(suspend, HasSubstr("tegra_gpio_sample(s.cfg->txPin + 3"));
+    EXPECT_LT(suspend.find("SwitchJoyConRail::quiesce(*side)"), suspend.find("tegra_gpio_sample(s.cfg->txPin + 3"));
 }
 
 }  // namespace

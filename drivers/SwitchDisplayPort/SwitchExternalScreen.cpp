@@ -17,6 +17,7 @@
 #include "../TegraGM20B/TegraGM20BLayout.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *);
@@ -38,9 +39,7 @@ void setIdentityMatrix(int64_t matrix[9])
 uint64_t periodTicks(uint64_t period)
 {
     const uint64_t ns = (period >> 32) * 1000000000u + ((uint64_t(uint32_t(period)) * 1000000000u) >> 32);
-    uint64_t ticks = 0;
-    nanoseconds_to_absolutetime(ns, &ticks);
-    return ticks;
+    return switch_abs_from_ns(ns);
 }
 
 IOService *createPlatformNub()
@@ -145,6 +144,12 @@ void SwitchExternalScreen::releaseEventSources()
             loop->removeEventSource(readySource);
         OSSafeReleaseNULL(readySource);
     }
+    if (powerSource) {
+        powerSource->disable();
+        if (loop)
+            loop->removeEventSource(powerSource);
+        OSSafeReleaseNULL(powerSource);
+    }
     if (completion) {
         completion->disable();
         if (loop)
@@ -173,6 +178,8 @@ void SwitchExternalScreen::stop(IOService *provider)
                 auto *self = static_cast<SwitchExternalScreen *>(owner);
                 self->transport = nullptr;
                 switch_gpu_ready_cancel(&self->ready);
+                self->quiesceFence();
+                self->drainSwapQueue();
                 return kIOReturnSuccess;
             },
             this);
@@ -256,7 +263,10 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
     callbackLock = IOLockAlloc();
     completion = IOInterruptEventSource::interruptEventSource(this, &completionFired);
     readySource = IOInterruptEventSource::interruptEventSource(this, &readyFired);
+    powerSource = IOInterruptEventSource::interruptEventSource(this, &powerFired);
     fenceStopping = false;
+    fenceQuiescing = false;
+    completionPending = false;
     fenceCall = thread_call_allocate_with_options(
         [](thread_call_param_t owner, thread_call_param_t) {
             auto *self = static_cast<SwitchExternalScreen *>(owner);
@@ -264,8 +274,9 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
             self->release();
         },
         this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-    if (!colorLock || !callbackLock || !completion || !readySource || !fenceCall ||
-        loop->addEventSource(completion) != kIOReturnSuccess || loop->addEventSource(readySource) != kIOReturnSuccess) {
+    if (!colorLock || !callbackLock || !completion || !readySource || !powerSource || !fenceCall ||
+        loop->addEventSource(completion) != kIOReturnSuccess || loop->addEventSource(readySource) != kIOReturnSuccess ||
+        loop->addEventSource(powerSource) != kIOReturnSuccess) {
         releaseEventSources();
         return false;
     }
@@ -316,32 +327,84 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
     return true;
 }
 
+// Never call loop->runAction() here: IOPM calls setPowerState() under the PM lock, which would AB-BA deadlock with
+// work-loop threads waiting on IOPM transitions (e.g. PMstop / begin).
 IOReturn SwitchExternalScreen::setPowerState(unsigned long ordinal, IOService *whatDevice)
 {
     if (ordinal > 1)
         return kIOReturnUnsupported;
     const IOReturn status = IOMobileFramebufferLegacy::setPowerState(ordinal, whatDevice);
-    if (whatDevice != nullptr && status >= 0 && loop != nullptr) {
-        loop->runAction(
-            [](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
-                auto *self = static_cast<SwitchExternalScreen *>(owner);
-                const auto state = reinterpret_cast<uintptr_t>(argument);
-                if (state == 0) {
-                    self->drainSwapQueue();
-                } else if (self->dcb != nullptr) {
-                    struct {
-                        uint32_t skipRequested, requested, skipPowered, powered;
-                        uint8_t changed;
-                        uint8_t pad[11];
-                    } power = {1, 0, 0, 1, 1, {}};
-                    self->setDisplayPowerState(&power, false);
-                    self->kickSwapQueue();
-                }
-                return kIOReturnSuccess;
-            },
-            this, reinterpret_cast<void *>(static_cast<uintptr_t>(ordinal)));
+    if (whatDevice != nullptr && status >= 0 && callbackLock != nullptr) {
+        IOLockLock(callbackLock);
+        if (!__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE) && powerSource != nullptr) {
+            __atomic_store_n(&pendingPowerState, ordinal == 0 ? 1u : 2u, __ATOMIC_RELEASE);
+            powerSource->interruptOccurred(nullptr, nullptr, 0);
+        }
+        IOLockUnlock(callbackLock);
     }
     return status;
+}
+
+void SwitchExternalScreen::powerFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *self = static_cast<SwitchExternalScreen *>(owner);
+    const uint32_t state = __atomic_exchange_n(&self->pendingPowerState, 0u, __ATOMIC_ACQ_REL);
+    if (state == 1u) {
+        self->quiesceFence();
+        self->drainSwapQueue();
+    } else if (state == 2u && self->dcb != nullptr) {
+        struct {
+            uint32_t skipRequested, requested, skipPowered, powered;
+            uint8_t changed;
+            uint8_t pad[11];
+        } power = {1, 0, 0, 1, 1, {}};
+
+        self->setDisplayPowerState(&power, false);
+        self->kickSwapQueue();
+    }
+}
+
+void SwitchExternalScreen::quiesceFence()
+{
+    switch_gpu_ready_cancel(&ready);
+    if (callbackLock) {
+        IOLockLock(callbackLock);
+        __atomic_store_n(&fenceQuiescing, true, __ATOMIC_RELEASE);
+        IOLockUnlock(callbackLock);
+    } else {
+        __atomic_store_n(&fenceQuiescing, true, __ATOMIC_RELEASE);
+    }
+    if (fenceCall && thread_call_cancel_wait(fenceCall))
+        release();
+    if (callbackLock) {
+        IOLockLock(callbackLock);
+        staleExternalFences = externalFences;
+        __atomic_store_n(&completionPending, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&fenceQuiescing, false, __ATOMIC_RELEASE);
+        IOLockUnlock(callbackLock);
+    } else {
+        __atomic_store_n(&completionPending, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&fenceQuiescing, false, __ATOMIC_RELEASE);
+    }
+    if (gpuPending) {
+        gpuPending = false;
+        ++linkGeneration;
+        const bool gone = !connected;
+        for (unsigned w = 0; w < kWindows; ++w) {
+            const int k = drawing[w];
+            drawing[w] = -1;
+            if (k < 0 || slotShown(k))
+                continue;
+            if (gone)
+                releaseSlot(static_cast<unsigned>(k));
+            else
+                releaseRead(static_cast<unsigned>(k));
+        }
+        if (pending) {
+            retire(pending, false);
+            pending = nullptr;
+        }
+    }
 }
 
 namespace {

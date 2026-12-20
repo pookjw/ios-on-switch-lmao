@@ -1496,6 +1496,36 @@ int main(void)
            fallbackWaits);
     gAsyncListen = true;
 
+    // Timed-wait ioctl settlement fallback: if Mach notifications stop arriving, ave_emitter_await falls back to
+    // nvenc_wait instead of hanging indefinitely.
+    {
+        NVENCClient *c = nvenc_open(NULL);
+        EXPECT(c != NULL, "fallback emitter open");
+        if (c) {
+            uint32_t auxHandle = 0, bitsHandle = 0;
+            void *auxVA = NULL, *bitsVA = NULL;
+            EXPECT(nvenc_alloc(c, 65536, &auxHandle, &auxVA) == 0 && nvenc_alloc(c, 65536, &bitsHandle, &bitsVA) == 0,
+                   "fallback emitter alloc");
+            nvenc_pic_stat_s *stat = (nvenc_pic_stat_s *)auxVA;
+            stat->error_status = 0;
+            stat->ucode_error_status = 0;
+            stat->total_bit_count = 640;
+            AVEEmitter *em = ave_emitter_create(c);
+            EXPECT(em != NULL, "fallback emitter create");
+            if (em) {
+                ave_emitter_set_wait_timeout_ms(em, 15);
+                const int waitsBefore = gWaits;
+                AVEJobStatus got = {0};
+                const bool ok = ave_emitter_await(em, 77, auxHandle, (const uint8_t *)auxVA, bitsHandle, 65536, &got);
+                EXPECT(ok && got.result == 0 && got.total_bit_count == 640 && gWaits == waitsBefore + 2,
+                       "timed fallback settled dropped completion via nvenc_wait (ok=%d bits=%u waits=%d)", ok,
+                       got.total_bit_count, gWaits - waitsBefore);
+                ave_emitter_destroy(em);
+            }
+            nvenc_close(c);
+        }
+    }
+
     CFRelease(spec);
     gSurfaceInput = false;
     gRefuseSurfaces = 0;

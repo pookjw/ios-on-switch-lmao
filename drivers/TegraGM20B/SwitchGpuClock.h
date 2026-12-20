@@ -18,6 +18,19 @@ int switch_gpu_clock_ceiling(uint32_t requested_khz, uint32_t *applied_khz);
 void switch_gpu_power_policy(uint32_t max_khz, int boost_allowed, int gpu_temp_c);
 void switch_gpu_cltm_ceiling_pct(unsigned int percent);
 
+/* Lowest GPC rate accepted on wake: policy/thermal caps or NAPLL->fixed fallback may sit below pre-sleep. */
+static inline int tgm_wake_clock_floor_khz(int pre_sleep_khz, int raised_khz,
+					   int policy_ceiling_khz, int boot_khz)
+{
+	int floor = pre_sleep_khz > 0 ? pre_sleep_khz : boot_khz;
+
+	if (raised_khz > 0 && raised_khz < floor)
+		floor = raised_khz;
+	if (policy_ceiling_khz > 0 && policy_ceiling_khz < floor)
+		floor = policy_ceiling_khz;
+	return floor > 0 ? floor : boot_khz;
+}
+
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 struct switch_gpu_dvfs_snapshot {
 	uint32_t active_khz;

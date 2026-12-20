@@ -43,7 +43,7 @@ import table
 from ucode import half_value
 
 from tools.benchloop.blend_models import store
-from tools.gpu.maxwell import isa, nakstat, rop
+from tools.gpu.maxwell import floats, isa, nakstat, rop
 from tools.gpu.maxwell.interp import Inputs, UnsupportedError
 from tools.gpu.maxwell.quad import LANES, run_quad
 
@@ -58,12 +58,8 @@ GENERIC = 0x80
 RGBA16_FLOAT = 115  # MTLPixelFormatRGBA16Float
 
 
-def f32(x: float) -> int:
-    return struct.unpack('<I', struct.pack('<f', x))[0]
-
-
-def value(word: int) -> float:
-    return struct.unpack('<f', struct.pack('<I', word))[0]
+f32 = floats.f32_bits
+value = floats.f32_value
 
 
 def half_pair(rng: random.Random) -> int:

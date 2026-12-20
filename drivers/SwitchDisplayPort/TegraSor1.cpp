@@ -659,18 +659,28 @@ TegraSor1::PollStatus TegraSor1::powerDownHardwareStep()
     return PollStatus::Done;
 }
 
+void TegraSor1::powerDownHardware()
+{
+    if (downState == DownStep::Idle && powerDownHardwareBegin() == PollStatus::Done)
+        return;
+    while (powerDownHardwareStep() == PollStatus::Pending)
+        IOSleep(kPollIntervalMs);
+}
+
+void TegraSor1::disableLdo8()
+{
+    const uint8_t off = kLdo8Off;
+    (void)tegra_i2c_write(kPmicBus, kPmicAddr, kLdo8Reg, &off, 1);
+}
+
 void TegraSor1::powerDown()
 {
     if (base == nullptr || !switch_car_clock_enabled(kClockSor1)) {
         headAttached = false;
         return;
     }
-    if (powerDownHardwareBegin() == PollStatus::Pending) {
-        while (powerDownHardwareStep() == PollStatus::Pending)
-            IOSleep(kPollIntervalMs);
-    }
-    const uint8_t off = kLdo8Off;
-    (void)tegra_i2c_write(kPmicBus, kPmicAddr, kLdo8Reg, &off, 1);
+    powerDownHardware();
+    disableLdo8();
 }
 
 bool TegraSor1::audioFormat(uint32_t rate, uint32_t channels, uint32_t bits)

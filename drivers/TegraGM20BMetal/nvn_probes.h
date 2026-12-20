@@ -39,6 +39,8 @@ constexpr uint32_t discardColour(uint32_t target)
     return (target & 7) << 4;
 }
 
+uint32_t nvnEmitColorDiscards(Push &p, const PassDesc &pass);
+uint32_t nvnEmitZetaEnd(Push &p, const PassDesc &pass, ZcullPass &zcull, bool allowDiscard = true);
 uint32_t nvnEmitPassEnd(Push &p, const PassDesc &pass, ZcullPass &zcull);
 bool nvnEmitZcullFormats(Push &p, const DepthStencilAttachment &zs, bool stencilOn, uint32_t &regionFormat,
                          uint32_t &zFormat);

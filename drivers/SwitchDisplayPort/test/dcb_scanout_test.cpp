@@ -616,6 +616,10 @@ TEST(DisplayB, CombinedTeardownKeepsPllD2RunningThroughDcbPowerDown)
     EXPECT_LT(disp2ClkOff, pllD2Off);
 
     aux.powerDown();
+    EXPECT_EQ(r[kCar + 0x298] & ((1u << 15) | (1u << 30)), 0u);
+    EXPECT_EQ(r[kPllDp] & (1u << 30), 0u);
+    EXPECT_NE(r[kPllDp] & (1u << 18), 0u);
+    EXPECT_EQ(r[kPmc + 0x038] & (1u << 17), 0u);
     model.log.clear();
     aux.powerDown();
     EXPECT_TRUE(model.log.empty());
